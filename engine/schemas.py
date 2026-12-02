@@ -1,0 +1,110 @@
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+
+@dataclass(slots=True)
+class BoundingBox:
+    """Axis-aligned bounding box in pixel coordinates."""
+
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+
+    @property
+    def width(self) -> float:
+        return max(0.0, self.x2 - self.x1)
+
+    @property
+    def height(self) -> float:
+        return max(0.0, self.y2 - self.y1)
+
+    @property
+    def center_y(self) -> float:
+        return (self.y1 + self.y2) / 2.0
+
+    @classmethod
+    def from_polygon(cls, poly: list[list[float]] | tuple[Any, ...]) -> "BoundingBox":
+        xs = [float(p[0]) for p in poly]
+        ys = [float(p[1]) for p in poly]
+        return cls(x1=min(xs), y1=min(ys), x2=max(xs), y2=max(ys))
+
+
+@dataclass(slots=True)
+class OcrToken:
+    """Single recognized text segment with coordinates and confidence."""
+
+    text: str
+    confidence: float
+    bbox: BoundingBox
+    page: int = 1
+
+
+@dataclass(slots=True)
+class OcrLine:
+    """Tokens grouped into a single horizontal reading line."""
+
+    tokens: list[OcrToken]
+    page: int = 1
+
+    @property
+    def text(self) -> str:
+        return " ".join(t.text for t in self.tokens if t.text)
+
+    @property
+    def avg_confidence(self) -> float:
+        if not self.tokens:
+            return 0.0
+        return sum(t.confidence for t in self.tokens) / len(self.tokens)
+
+    @property
+    def bbox(self) -> BoundingBox:
+        return BoundingBox(
+            x1=min(t.bbox.x1 for t in self.tokens),
+            y1=min(t.bbox.y1 for t in self.tokens),
+            x2=max(t.bbox.x2 for t in self.tokens),
+            y2=max(t.bbox.y2 for t in self.tokens),
+        )
+
+
+@dataclass(slots=True)
+class LineItem:
+    """Parsed receipt line item."""
+
+    name: str
+    quantity: int = 1
+    unit_price: int | None = None
+    amount: int = 0
+    confidence: float = 1.0
+    raw_line: str = ""
+    bbox: BoundingBox | None = None
+
+
+@dataclass(slots=True)
+class ReceiptValidation:
+    """Arithmetic and confidence validation summary."""
+
+    items_sum: int
+    expected_total: int | None
+    diff_amount: int
+    is_balanced: bool
+    has_low_confidence: bool
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ReceiptData:
+    """Structured receipt extraction result (GUI & SaaS API shared schema)."""
+
+    merchant_name: str = ""
+    business_number: str = ""
+    transaction_date: str = ""
+    subtotal: int | None = None
+    tax: int | None = None
+    total_amount: int | None = None
+    items: list[LineItem] = field(default_factory=list)
+    validation: ReceiptValidation | None = None
+    raw_lines: list[OcrLine] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)

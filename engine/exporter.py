@@ -1,0 +1,89 @@
+from io import BytesIO
+from pathlib import Path
+
+import xlsxwriter
+
+from .schemas import ReceiptData
+
+
+def export_excel(
+    receipts: list[ReceiptData],
+    output_path: str | Path | None = None,
+) -> bytes:
+    """Export one or more ReceiptData records to an Excel workbook.
+
+    Produces two sheets:
+    - 요약 (Summary): one row per receipt with validation status.
+    - 품목상세 (LineItems): all line items linked by receipt index.
+
+    Returns the workbook bytes (useful for SaaS HTTP responses), and also
+    writes to disk if ``output_path`` is provided.
+    """
+    buffer = BytesIO()
+    workbook = xlsxwriter.Workbook(buffer, {"in_memory": True})
+
+    header_fmt = workbook.add_format({"bold": True, "bg_color": "#EEF2F7", "border": 1})
+    money_fmt = workbook.add_format({"num_format": "#,##0"})
+
+    summary_ws = workbook.add_worksheet("요약")
+    summary_headers = [
+        "번호",
+        "가맹점명",
+        "사업자번호",
+        "거래일시",
+        "공급가액",
+        "부가세",
+        "총합계",
+        "품목합계",
+        "검산일치",
+        "차액",
+    ]
+    for col, title in enumerate(summary_headers):
+        summary_ws.write(0, col, title, header_fmt)
+
+    items_ws = workbook.add_worksheet("품목상세")
+    item_headers = [
+        "영수증번호",
+        "가맹점명",
+        "품목명",
+        "수량",
+        "단가",
+        "금액",
+        "신뢰도",
+    ]
+    for col, title in enumerate(item_headers):
+        items_ws.write(0, col, title, header_fmt)
+
+    item_row = 1
+    for idx, receipt in enumerate(receipts, start=1):
+        val = receipt.validation
+        summary_ws.write(idx, 0, idx)
+        summary_ws.write(idx, 1, receipt.merchant_name)
+        summary_ws.write(idx, 2, receipt.business_number)
+        summary_ws.write(idx, 3, receipt.transaction_date)
+        summary_ws.write(idx, 4, receipt.subtotal if receipt.subtotal is not None else "", money_fmt)
+        summary_ws.write(idx, 5, receipt.tax if receipt.tax is not None else "", money_fmt)
+        summary_ws.write(idx, 6, receipt.total_amount if receipt.total_amount is not None else "", money_fmt)
+        summary_ws.write(idx, 7, val.items_sum if val else "", money_fmt)
+        summary_ws.write(idx, 8, "OK" if (val and val.is_balanced) else "CHECK")
+        summary_ws.write(idx, 9, val.diff_amount if val else "", money_fmt)
+
+        for item in receipt.items:
+            items_ws.write(item_row, 0, idx)
+            items_ws.write(item_row, 1, receipt.merchant_name)
+            items_ws.write(item_row, 2, item.name)
+            items_ws.write(item_row, 3, item.quantity)
+            items_ws.write(item_row, 4, item.unit_price if item.unit_price is not None else "", money_fmt)
+            items_ws.write(item_row, 5, item.amount, money_fmt)
+            items_ws.write(item_row, 6, round(item.confidence, 3))
+            item_row += 1
+
+    workbook.close()
+    excel_bytes = buffer.getvalue()
+
+    if output_path is not None:
+        dest = Path(output_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(excel_bytes)
+
+    return excel_bytes
