@@ -26,6 +26,46 @@ def _is_pdf_bytes(data: bytes) -> bool:
     return data.lstrip().startswith(b"%PDF")
 
 
+def _render_pdf_with_pypdfium2(
+    source: str | Path | bytes,
+    *,
+    dpi: int,
+    max_side: int,
+) -> list[np.ndarray]:
+    import pypdfium2 as pdfium
+
+    doc_input: str | bytes = str(source) if isinstance(source, Path) else source
+    pdf = pdfium.PdfDocument(doc_input)
+    scale = dpi / 72.0
+    pages: list[np.ndarray] = []
+    try:
+        for page in pdf:
+            bitmap = page.render(scale=scale)
+            pil_img = bitmap.to_pil()
+            pages.append(_pil_to_rgb_array(pil_img, max_side=max_side))
+    finally:
+        pdf.close()
+    return pages
+
+
+def _render_pdf(
+    source: str | Path | bytes,
+    *,
+    dpi: int,
+    max_side: int,
+) -> list[np.ndarray]:
+    try:
+        return _render_pdf_with_pypdfium2(source, dpi=dpi, max_side=max_side)
+    except ImportError:
+        from pdf2image import convert_from_bytes, convert_from_path
+
+        if isinstance(source, (bytes, bytearray)):
+            pil_pages: list[Any] = convert_from_bytes(bytes(source), dpi=dpi)
+        else:
+            pil_pages = convert_from_path(str(source), dpi=dpi)
+        return [_pil_to_rgb_array(page, max_side=max_side) for page in pil_pages]
+
+
 def load_images(
     source: str | Path | bytes,
     *,
@@ -47,20 +87,14 @@ def load_images(
         if not path.exists():
             raise FileNotFoundError(f"Input file not found: {path}")
         if path.suffix.lower() == ".pdf":
-            from pdf2image import convert_from_path
-
-            pages: list[Any] = convert_from_path(str(path), dpi=pdf_dpi)
-            return [_pil_to_rgb_array(page, max_side=max_side) for page in pages]
+            return _render_pdf(path, dpi=pdf_dpi, max_side=max_side)
         with Image.open(path) as img:
             return [_pil_to_rgb_array(img, max_side=max_side)]
 
     if isinstance(source, (bytes, bytearray)):
         raw = bytes(source)
         if _is_pdf_bytes(raw):
-            from pdf2image import convert_from_bytes
-
-            pages = convert_from_bytes(raw, dpi=pdf_dpi)
-            return [_pil_to_rgb_array(page, max_side=max_side) for page in pages]
+            return _render_pdf(raw, dpi=pdf_dpi, max_side=max_side)
         with Image.open(BytesIO(raw)) as img:
             return [_pil_to_rgb_array(img, max_side=max_side)]
 
