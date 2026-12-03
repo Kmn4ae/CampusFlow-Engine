@@ -155,9 +155,16 @@ class ReceiptNormalizer:
         merchant_items: list[CatalogItemEntry],
         global_items: list[CatalogItemEntry],
     ) -> None:
-        # Tier 1: Exact barcode match (~100% precision)
+        # Tier 1: Exact barcode / POS product-code match (~100% precision)
+        # Short POS codes (4-7 digits) are scoped to the same merchant to avoid cross-store collisions;
+        # standard 8-14 digit EAN/JAN barcodes can match globally across stores.
         if item.barcode:
-            hit = self.store.find_by_barcode(item.barcode)
+            hit = next(
+                (e for e in merchant_items if e.barcode and e.barcode == item.barcode),
+                None,
+            )
+            if hit is None and len(item.barcode) >= 8:
+                hit = self.store.find_by_barcode(item.barcode)
             if hit is not None and hit.canonical_name:
                 item.name = hit.canonical_name
                 item.suggested_name = ""

@@ -306,6 +306,64 @@ class TestReceiptParser(unittest.TestCase):
         self.assertTrue(receipt.validation.is_balanced)
         self.assertEqual(receipt.validation.warnings, [])
 
+    def test_statement_header_skip_and_bracketed_pos_code_preservation(self) -> None:
+        tokens = [
+            _tok("[ 중간계산서 ]", 20, 10, 220, 30),
+            _tok("샘플식당", 20, 38, 160, 58),
+            _tok("101-81-00016 TEL: 02)111-2222", 20, 66, 300, 86),
+            _tok("메뉴 단가 수량 금액", 20, 96, 340, 116),
+            _tok("샘플상품A 5,000 1 5,000", 20, 124, 340, 144),
+            _tok("[1065598]", 20, 150, 140, 170),
+            _tok("샘플상품B 2,000 2 4,000", 20, 178, 340, 198),
+            _tok("[1081579]", 20, 204, 140, 224),
+            _tok("합 계: 9,000", 20, 236, 340, 256),
+        ]
+        receipt = ReceiptParser().parse(group_tokens_into_lines(tokens))
+
+        self.assertEqual(receipt.merchant_name, "샘플식당")
+        self.assertEqual(receipt.business_number, "101-81-00016")
+        self.assertEqual(len(receipt.items), 2)
+        self.assertEqual(receipt.items[0].barcode, "1065598")
+        self.assertEqual(receipt.items[1].barcode, "1081579")
+        assert receipt.validation is not None
+        self.assertTrue(receipt.validation.is_balanced)
+        self.assertTrue(receipt.validation.business_number_valid)
+
+    def test_unlabeled_biz_phone_strip_footer_discount_digit_repair_and_timestamp_upgrade(self) -> None:
+        tokens = [
+            _tok("샘플편의점 강남점 0212345678", 20, 10, 320, 30),
+            _tok("홍길동 1018100016", 20, 38, 280, 58),
+            _tok("2025/10/31 직원", 20, 66, 260, 86),
+            # Simulate thermal 0->9 and 0->8 OCR digit confusions (2,100->2,109, 3,300->3,380)
+            _tok("스낵A 1 2,109", 20, 110, 340, 130),
+            _tok("음료B 1 3,380", 20, 138, 340, 158),
+            _tok("음료C 1 2,100", 20, 166, 340, 186),
+            _tok("합계수량/금액 3 7,509", 20, 194, 340, 214),
+            _tok("행사할인 -420", 20, 222, 340, 242),
+            _tok("과세 매출 6,436", 20, 254, 340, 274),
+            _tok("부가세 644", 20, 282, 340, 302),
+            _tok("합 계 7,080", 20, 310, 340, 330),
+            _tok("신용 카드 7,080", 20, 338, 340, 358),
+            _tok("25/10/3122:23:19", 20, 366, 260, 386),
+        ]
+        receipt = ReceiptParser().parse(group_tokens_into_lines(tokens))
+
+        self.assertEqual(receipt.merchant_name, "샘플편의점 강남점")
+        self.assertEqual(receipt.business_number, "101-81-00016")
+        self.assertEqual(receipt.transaction_date, "2025/10/31 22:23:19")
+        self.assertEqual(receipt.total_amount, 7080)
+        self.assertEqual([(it.name, it.amount) for it in receipt.items], [
+            ("스낵A", 2100),
+            ("음료B", 3300),
+            ("음료C", 2100),
+            ("행사할인", -420),
+        ])
+        assert receipt.validation is not None
+        self.assertTrue(receipt.validation.is_balanced)
+        self.assertTrue(receipt.validation.tax_consistent)
+        self.assertTrue(receipt.validation.business_number_valid)
+        self.assertTrue(any("Auto-repaired OCR digit confusion" in w for w in receipt.validation.warnings))
+
 
 if __name__ == "__main__":
     unittest.main()

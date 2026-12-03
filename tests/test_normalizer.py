@@ -111,6 +111,42 @@ class TestReceiptNormalizer(unittest.TestCase):
 
         self.assertEqual(new_store.items[0].name, "아이스아메리카노")
 
+    def test_short_pos_code_is_merchant_scoped_while_ean_is_global(self) -> None:
+        store_a = ReceiptData(
+            merchant_name="스토어A",
+            business_number="220-81-62517",
+            items=[
+                LineItem(name="수면양말(핑크)", quantity=1, unit_price=2000, amount=2000, barcode="1081579"),
+                LineItem(name="공통라면", quantity=1, unit_price=1200, amount=1200, barcode="8801000000099"),
+            ],
+        )
+        self.normalizer.learn(store_a)
+
+        # Same store A: 7-digit POS code fixes OCR typo with 100% precision
+        same_store = ReceiptData(
+            merchant_name="스토어A",
+            business_number="220-81-62517",
+            items=[
+                LineItem(name="수면양말(핑그", quantity=1, unit_price=2000, amount=2000, barcode="1081579"),
+            ],
+        )
+        self.normalizer.normalize(same_store)
+        self.assertEqual(same_store.items[0].name, "수면양말(핑크)")
+        self.assertEqual(same_store.items[0].match_score, 1.0)
+
+        # Different store B: 7-digit POS code must NOT collide across stores, while 13-digit EAN still matches
+        other_store = ReceiptData(
+            merchant_name="스토어B",
+            business_number="101-81-00016",
+            items=[
+                LineItem(name="전혀다른물품", quantity=1, unit_price=9000, amount=9000, barcode="1081579"),
+                LineItem(name="공통라먼", quantity=1, unit_price=1200, amount=1200, barcode="8801000000099"),
+            ],
+        )
+        self.normalizer.normalize(other_store)
+        self.assertEqual(other_store.items[0].name, "전혀다른물품")
+        self.assertEqual(other_store.items[1].name, "공통라면")
+
 
 if __name__ == "__main__":
     unittest.main()

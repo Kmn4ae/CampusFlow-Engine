@@ -68,6 +68,7 @@ _HEADER_SKIP_KEYWORDS = (
     "포스",
     "pos",
     "receipt",
+    "계산서",
 )
 _TABLE_HEADER_KEYWORDS = ("상품명", "품명", "품목", "메뉴", "단가", "수량", "할인", "금액")
 
@@ -363,6 +364,83 @@ def _spaced_label_regex(label: str) -> str:
     return r"\s*".join(re.escape(ch) for ch in label)
 
 
+def _strip_trailing_phone(text: str) -> str:
+    """Remove a trailing phone number glued to a store name (e.g. 'OO점 0313321182')."""
+    return re.sub(r"\s+(?:0\d{8,10}|0\d{1,2}[-)]\d{3,4}-\d{4})\s*$", "", text).strip()
+
+
+# Thermal/dot-matrix digit confusions (both directions listed explicitly)
+_DIGIT_CONFUSIONS: dict[str, tuple[str, ...]] = {
+    "0": ("8", "9", "6"),
+    "8": ("0", "3", "6", "9"),
+    "9": ("0", "8"),
+    "6": ("0", "8", "5"),
+    "3": ("8",),
+    "5": ("6",),
+    "1": ("7",),
+    "7": ("1",),
+}
+
+
+def _digit_variants(value: int) -> list[tuple[int, str]]:
+    """All values reachable by one confusable digit substitution: [(new_value, position_key)]."""
+    if value <= 0:
+        return []
+    s = str(value)
+    out: list[tuple[int, str]] = []
+    for pos, ch in enumerate(s):
+        for alt in _DIGIT_CONFUSIONS.get(ch, ()):
+            if pos == 0 and alt == "0":
+                continue
+            out.append((int(s[:pos] + alt + s[pos + 1 :]), str(pos)))
+    return out
+
+
+def _repair_confused_digits(items: list[LineItem], target_sum: int) -> list[tuple[int, int, int]] | None:
+    """Find the unique minimal (<=2) confusable-digit edits on item amounts so they sum to target.
+
+    Returns [(item_index, old_amount, new_amount), ...] or None if no unique fix exists.
+    """
+    delta_needed = target_sum - sum(it.amount for it in items)
+    if delta_needed == 0:
+        return None
+
+    singles: list[tuple[int, str, int]] = []  # (item_idx, pos_key, new_amount)
+    for idx, it in enumerate(items):
+        for new_amt, pos in _digit_variants(it.amount):
+            qty = max(1, it.quantity)
+            if qty > 1 and new_amt % qty != 0:
+                continue
+            singles.append((idx, pos, new_amt))
+
+    def _delta(edit: tuple[int, str, int]) -> int:
+        return edit[2] - items[edit[0]].amount
+
+    one = [e for e in singles if _delta(e) == delta_needed]
+    if len(one) == 1:
+        e = one[0]
+        return [(e[0], items[e[0]].amount, e[2])]
+    if one:
+        return None
+
+    if len(singles) > 400:
+        return None
+    two: list[tuple[tuple[int, str, int], tuple[int, str, int]]] = []
+    for a in range(len(singles)):
+        for b in range(a + 1, len(singles)):
+            ea, eb = singles[a], singles[b]
+            if ea[0] == eb[0]:
+                continue  # keep it simple: at most one edit per item
+            if _delta(ea) + _delta(eb) == delta_needed:
+                two.append((ea, eb))
+                if len(two) > 1:
+                    return None
+    if len(two) == 1:
+        ea, eb = two[0]
+        return [(ea[0], items[ea[0]].amount, ea[2]), (eb[0], items[eb[0]].amount, eb[2])]
+    return None
+
+
 def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
     # Stop scanning once the item table header or payment footer starts
     header_limit = min(len(lines), 8)
@@ -414,11 +492,11 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
         if not _is_quoted_slogan(cand) and any(
             k in cand for k in ("(주)", "주식회사", "호점", "지점", "점", "마트", "카페", "편의점")
         ):
-            return cand, conf
+            return _strip_trailing_phone(cand), conf
 
     for cand, conf in candidates:
         if not _is_quoted_slogan(cand):
-            return cand, conf
+            return _strip_trailing_phone(cand), conf
 
     return candidates[0] if candidates else ("", 1.0)
 
@@ -623,6 +701,7 @@ class ReceiptParser:
         primary_totals: list[tuple[int, float]] = []
         secondary_totals: list[tuple[int, float]] = []
         footer_amounts: list[int] = []
+        pending_discounts: list[LineItem] = []
         pending_name_line: OcrLine | None = None
         pending_num_line: tuple[OcrLine, tuple[int, int | None, int]] | None = None
 
@@ -656,9 +735,13 @@ class ReceiptParser:
                     if not data.transaction_date:
                         data.transaction_date = dt
                         field_confidences.append(line.avg_confidence)
-                    elif ":" in dt and dt.split()[0] == data.transaction_date.split()[0]:
-                        data.transaction_date = dt
-                        field_confidences.append(line.avg_confidence)
+                    elif ":" in dt:
+                        cur_d = re.sub(r"\D", "", data.transaction_date.split()[0])
+                        new_parts = dt.split(maxsplit=1)
+                        new_d = re.sub(r"\D", "", new_parts[0])
+                        if new_d == cur_d or (len(cur_d) == 8 and len(new_d) == 6 and cur_d.endswith(new_d)):
+                            data.transaction_date = f"{data.transaction_date.split()[0]} {new_parts[1]}"
+                            field_confidences.append(line.avg_confidence)
 
             # 2. Table header detection (e.g., 상품명 단가 수량 금액 / 상품명 수량 할인 금액)
             is_hdr, detected_unit_first, detected_discount = _is_table_header(text)
@@ -757,6 +840,31 @@ class ReceiptParser:
                 continue
 
             if in_footer:
+                # Footer discount line before VAT summary (e.g. '판촉/팝 할인 -420'); applied later only if it helps balance
+                parts_f = _split_line_parts(line)
+                if (
+                    data.items
+                    and data.subtotal is None
+                    and data.tax is None
+                    and len(parts_f) >= 2
+                    and re.fullmatch(r"-\d{1,3}(?:,\d{3})*|-\d{2,7}", parts_f[-1])
+                    and "*" not in text
+                ):
+                    disc = _parse_int_token(parts_f[-1])
+                    if disc is not None and disc < 0:
+                        pending_discounts.append(
+                            LineItem(
+                                name=_clean_item_name(" ".join(parts_f[:-1])) or "할인",
+                                quantity=1,
+                                unit_price=disc,
+                                amount=disc,
+                                confidence=line.avg_confidence,
+                                raw_line=text,
+                                bbox=line.bbox,
+                            )
+                        )
+                        i += 1
+                        continue
                 amt = _extract_last_amount(text)
                 if amt is not None:
                     footer_amounts.append(amt)
@@ -888,8 +996,11 @@ class ReceiptParser:
                     i += 1
                     continue
 
-                # Skip bracketed item codes like [1065598]
-                if re.fullmatch(r"\[\d+\]", text):
+                # Bracketed POS product codes like [1065598] belong to the item right above
+                m_code = re.fullmatch(r"\[(\d{4,14})\]", text)
+                if m_code:
+                    if data.items and not data.items[-1].barcode:
+                        data.items[-1].barcode = m_code.group(1)
                     pending_name_line = None
                     i += 1
                     continue
@@ -906,6 +1017,18 @@ class ReceiptParser:
                     pending_name_line = None
 
             i += 1
+
+        # 4e. Unlabeled business number: checksum-valid 10-digit number in header (phones start with 0)
+        if not data.business_number:
+            for hdr_line in lines[:8]:
+                for m_c in _BIZ_NO_COMPACT_RE.finditer(hdr_line.text):
+                    cand = f"{m_c.group(1)}-{m_c.group(2)}-{m_c.group(3)}"
+                    if not cand.startswith("0") and is_valid_korean_biz_number(cand):
+                        data.business_number = cand
+                        field_confidences.append(hdr_line.avg_confidence)
+                        break
+                if data.business_number:
+                    break
 
         # 5. Select best total_amount using arithmetic agreement & OCR confidence
         items_sum = sum(item.amount for item in data.items)
@@ -939,6 +1062,32 @@ class ReceiptParser:
         elif tax_sum is not None:
             data.total_amount = tax_sum
 
+        # 5b. Apply footer discounts only when they move the item sum closer to the total
+        if pending_discounts and data.total_amount is not None:
+            disc_sum = sum(d.amount for d in pending_discounts)
+            cur_sum = sum(it.amount for it in data.items)
+            if abs(cur_sum + disc_sum - data.total_amount) < abs(cur_sum - data.total_amount):
+                data.items.extend(pending_discounts)
+
+        # 5c. Repair thermal digit confusions (0<->8/9, 1<->7 ...) when the total is independently confirmed
+        repair_notes: list[str] = []
+        if data.items and data.total_amount is not None:
+            all_totals = [a for a, _ in primary_totals + secondary_totals]
+            total_confirmed = (
+                tax_sum is not None and tax_sum == data.total_amount
+            ) or all_totals.count(data.total_amount) >= 2
+            if total_confirmed and sum(it.amount for it in data.items) != data.total_amount:
+                fixes = _repair_confused_digits(data.items, data.total_amount)
+                if fixes:
+                    for idx, old_amt, new_amt in fixes:
+                        it = data.items[idx]
+                        it.amount = new_amt
+                        if it.quantity <= 1 or it.unit_price is None or it.unit_price == old_amt:
+                            it.unit_price = new_amt // max(1, it.quantity)
+                        elif it.unit_price * it.quantity != new_amt:
+                            it.unit_price = new_amt // it.quantity
+                        repair_notes.append(f"{it.name}: {old_amt:,}→{new_amt:,}")
+
         # 6. Recover tax/subtotal/exempt amount via exact arithmetic if noise corrupted one label
         if data.total_amount is not None:
             if data.subtotal is not None and data.tax is None:
@@ -957,6 +1106,10 @@ class ReceiptParser:
                     data.subtotal += missing_exempt
 
         data.validation = self._validate(data, lines, field_confidences)
+        if repair_notes:
+            data.validation.warnings.append(
+                "Auto-repaired OCR digit confusion using total arithmetic: " + "; ".join(repair_notes)
+            )
         return data
 
     def _validate(
