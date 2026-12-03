@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .catalog import CatalogItemEntry, MerchantEntry
+from .catalog import AliasEntry, CatalogItemEntry, MerchantEntry
 from .schemas import ReceiptData
 
 DEFAULT_STORAGE_BUCKET = "receipt-images"
@@ -101,6 +101,7 @@ class SaveReceiptResult:
     duplicate_reason: str = ""
     image_path: str = ""
     image_backfilled: bool = False
+    updated_existing: bool = False
 
 
 def load_dotenv(env_path: str | Path = ".env") -> dict[str, str]:
@@ -192,6 +193,14 @@ class _PostgrestBase:
         data = resp.json()
         return data if isinstance(data, list) else [data]
 
+    def _delete(self, table: str, params: dict[str, str]) -> None:
+        resp = self._client.delete(
+            f"/{table}",
+            params=params,
+            headers={"Prefer": "return=minimal"},
+        )
+        resp.raise_for_status()
+
     def _patch(
         self,
         table: str,
@@ -209,6 +218,14 @@ class _PostgrestBase:
             return []
         data = resp.json()
         return data if isinstance(data, list) else [data]
+
+    def _delete(self, table: str, params: dict[str, str]) -> None:
+        resp = self._client.delete(
+            f"/{table}",
+            params=params,
+            headers={"Prefer": "return=minimal"},
+        )
+        resp.raise_for_status()
 
 
 class SupabaseCatalogStore(_PostgrestBase):
@@ -381,6 +398,104 @@ class SupabaseCatalogStore(_PostgrestBase):
                 },
             )
 
+    def delete_item_by_name(self, business_number: str, canonical_name: str) -> None:
+        biz = business_number.strip()
+        name = canonical_name.strip()
+        if not name:
+            return
+        self._delete(
+            "catalog_items",
+            {"business_number": f"eq.{biz}", "canonical_name": f"eq.{name}"},
+        )
+
+    def find_alias(self, business_number: str, raw_text: str) -> AliasEntry | None:
+        raw = raw_text.strip()
+        if not raw:
+            return None
+        biz = business_number.strip()
+        if biz:
+            rows = self._get(
+                "catalog_aliases",
+                {
+                    "select": "business_number,raw_text,canonical_name,confirm_count,updated_at",
+                    "business_number": f"eq.{biz}",
+                    "raw_text": f"eq.{raw}",
+                    "limit": "1",
+                },
+            )
+            if rows:
+                return self._row_to_alias(rows[0])
+        rows = self._get(
+            "catalog_aliases",
+            {
+                "select": "business_number,raw_text,canonical_name,confirm_count,updated_at",
+                "business_number": "eq.",
+                "raw_text": f"eq.{raw}",
+                "limit": "1",
+            },
+        )
+        return self._row_to_alias(rows[0]) if rows else None
+
+    def upsert_alias(
+        self,
+        business_number: str,
+        raw_text: str,
+        canonical_name: str,
+    ) -> None:
+        biz = business_number.strip()
+        raw = raw_text.strip()
+        name = canonical_name.strip()
+        if not raw or not name or raw == name:
+            return
+        now = _utc_now_iso()
+        existing = self._get(
+            "catalog_aliases",
+            {
+                "select": "id,canonical_name,confirm_count",
+                "business_number": f"eq.{biz}",
+                "raw_text": f"eq.{raw}",
+                "limit": "1",
+            },
+        )
+        if not existing:
+            self._post(
+                "catalog_aliases",
+                {
+                    "business_number": biz,
+                    "raw_text": raw,
+                    "canonical_name": name,
+                    "confirm_count": 1,
+                    "updated_at": now,
+                },
+                prefer="return=minimal",
+            )
+        else:
+            row = existing[0]
+            new_count = (
+                int(row.get("confirm_count", 1)) + 1
+                if str(row.get("canonical_name", "")) == name
+                else 1
+            )
+            self._patch(
+                "catalog_aliases",
+                {"id": f"eq.{row['id']}"},
+                {
+                    "canonical_name": name,
+                    "confirm_count": new_count,
+                    "updated_at": now,
+                },
+            )
+
+    @staticmethod
+    def _row_to_alias(row: dict[str, Any]) -> AliasEntry:
+        return AliasEntry(
+            business_number=str(row.get("business_number", "")),
+            raw_text=str(row["raw_text"]),
+            canonical_name=str(row["canonical_name"]),
+            confirm_count=int(row.get("confirm_count", 1)),
+            updated_at=str(row.get("updated_at", "")),
+        )
+
     @staticmethod
     def _row_to_item(row: dict[str, Any]) -> CatalogItemEntry:
         return CatalogItemEntry(
@@ -443,6 +558,73 @@ class SupabaseReceiptStore(_PostgrestBase):
             {"id": f"eq.{receipt_id}"},
             {"image_path": image_path.strip(), "updated_at": _utc_now_iso()},
         )
+
+    def update_receipt(
+        self,
+        receipt_id: int,
+        receipt: ReceiptData,
+        *,
+        source_filename: str | None = None,
+        image_path: str | None = None,
+    ) -> int:
+        """Update an existing receipt header and replace its line items with human-edited values."""
+        items_sum = sum(it.amount for it in receipt.items)
+        is_balanced = receipt.total_amount is not None and items_sum == receipt.total_amount
+        tax_consistent = (
+            abs((receipt.subtotal + receipt.tax) - receipt.total_amount) <= 10
+            if (
+                receipt.subtotal is not None
+                and receipt.tax is not None
+                and receipt.total_amount is not None
+            )
+            else None
+        )
+        fp = (
+            receipt.receipt_fingerprint
+            or compute_receipt_fingerprint(
+                receipt.business_number,
+                receipt.transaction_date,
+                receipt.total_amount,
+            )
+        ).strip()
+
+        patch_payload: dict[str, Any] = {
+            "merchant_name": receipt.merchant_name,
+            "business_number": receipt.business_number,
+            "transaction_date": receipt.transaction_date,
+            "receipt_fingerprint": fp,
+            "subtotal": receipt.subtotal,
+            "tax": receipt.tax,
+            "total_amount": receipt.total_amount,
+            "items_sum": items_sum,
+            "is_balanced": is_balanced,
+            "tax_consistent": tax_consistent,
+            "updated_at": _utc_now_iso(),
+        }
+        if source_filename is not None and source_filename.strip():
+            patch_payload["source_filename"] = source_filename.strip()
+        if image_path is not None and image_path.strip():
+            patch_payload["image_path"] = image_path.strip()
+
+        self._patch("receipts", {"id": f"eq.{receipt_id}"}, patch_payload)
+        self._delete("receipt_items", {"receipt_id": f"eq.{receipt_id}"})
+        if receipt.items:
+            item_rows = [
+                {
+                    "receipt_id": receipt_id,
+                    "line_order": idx,
+                    "name": item.name,
+                    "barcode": item.barcode,
+                    "quantity": item.quantity,
+                    "unit_price": item.unit_price,
+                    "amount": item.amount,
+                    "confidence": round(item.confidence, 4),
+                    "raw_line": item.raw_line,
+                }
+                for idx, item in enumerate(receipt.items, start=1)
+            ]
+            self._post("receipt_items", item_rows, prefer="return=minimal")
+        return receipt_id
 
     def save_receipt(
         self,

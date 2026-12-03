@@ -32,6 +32,7 @@ class _FakeHttpClient:
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
         self.merchants: dict[str, dict[str, Any]] = {}
         self.items: list[dict[str, Any]] = []
+        self.aliases: list[dict[str, Any]] = []
         self.receipts: list[dict[str, Any]] = []
         self.receipt_items: list[dict[str, Any]] = []
         self.objects: dict[str, tuple[bytes, dict[str, str]]] = {}
@@ -57,6 +58,15 @@ class _FakeHttpClient:
             if "confirm_count" in params:
                 min_c = int(params["confirm_count"].removeprefix("gte."))
                 rows = [r for r in rows if r["confirm_count"] >= min_c]
+            return _FakeResponse(rows)
+        if path == "/catalog_aliases":
+            rows = list(self.aliases)
+            if "business_number" in params:
+                biz = params["business_number"].removeprefix("eq.")
+                rows = [r for r in rows if r["business_number"] == biz]
+            if "raw_text" in params:
+                raw = params["raw_text"].removeprefix("eq.")
+                rows = [r for r in rows if r["raw_text"] == raw]
             return _FakeResponse(rows)
         if path == "/receipts":
             rows = list(self.receipts)
@@ -99,6 +109,11 @@ class _FakeHttpClient:
             row["id"] = len(self.items) + 1
             self.items.append(row)
             return _FakeResponse([row])
+        if path == "/catalog_aliases":
+            row = dict(json)
+            row["id"] = len(self.aliases) + 1
+            self.aliases.append(row)
+            return _FakeResponse([row])
         if path == "/receipts":
             row = dict(json)
             row["id"] = len(self.receipts) + 1
@@ -129,6 +144,12 @@ class _FakeHttpClient:
                 if r["id"] == item_id:
                     r.update(json)
                     return _FakeResponse([r])
+        if path == "/catalog_aliases":
+            aid = int(params["id"].removeprefix("eq."))
+            for r in self.aliases:
+                if r["id"] == aid:
+                    r.update(json)
+                    return _FakeResponse([r])
         if path == "/receipts":
             rid = int(params["id"].removeprefix("eq."))
             for r in self.receipts:
@@ -136,6 +157,26 @@ class _FakeHttpClient:
                     r.update(json)
                     return _FakeResponse([r])
         return _FakeResponse([])
+
+    def delete(
+        self,
+        path: str,
+        params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> _FakeResponse:
+        params = params or {}
+        self.calls.append(("DELETE", path, params))
+        if path == "/catalog_items":
+            biz = params.get("business_number", "").removeprefix("eq.")
+            name = params.get("canonical_name", "").removeprefix("eq.")
+            self.items = [
+                r for r in self.items
+                if not (r["business_number"] == biz and r["canonical_name"] == name)
+            ]
+        elif path == "/receipt_items":
+            rid = int(params["receipt_id"].removeprefix("eq."))
+            self.receipt_items = [r for r in self.receipt_items if r["receipt_id"] != rid]
+        return _FakeResponse(None)
 
 
 class TestSupabaseStore(unittest.TestCase):
@@ -334,6 +375,76 @@ class TestSupabaseStore(unittest.TestCase):
         self.assertTrue(res3.is_duplicate)
         self.assertFalse(res3.image_backfilled)
         self.assertEqual(len(fake.receipts), 1)
+
+    def test_engine_learn_updates_existing_receipt_and_learns_alias(self) -> None:
+        fake = _FakeHttpClient()
+        c_store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        r_store = SupabaseReceiptStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        s_store = SupabaseStorageStore("https://example.supabase.co", "sb_secret_test", client=fake)
+
+        eng = object.__new__(ReceiptOcrEngine)
+        eng.config = EngineConfig()
+        eng.catalog_store = c_store
+        eng.receipt_store = r_store
+        eng.storage_store = s_store
+        eng.normalizer = ReceiptNormalizer(c_store)
+
+        img_bytes = b"fake-jpeg-bytes"
+        fhash = compute_file_hash(img_bytes)
+
+        # Initial noisy save
+        noisy = ReceiptData(
+            merchant_name="샘플식딩",
+            business_number="220-81-62517",
+            transaction_date="2026-12-04 12:00",
+            total_amount=12000,
+            items=[LineItem(name="쪽비빔만두", quantity=1, unit_price=12000, amount=12000)],
+            file_hash=fhash,
+        )
+        r1 = eng.learn(noisy, source_filename="meal.jpg", upload_image=False)
+        assert r1 is not None
+        self.assertEqual(r1.receipt_id, 1)
+
+        # Human fixes typos in GUI and clicks "수정 확정 (DB 반영)" -> update_if_duplicate=True
+        edited = ReceiptData(
+            merchant_name="샘플식당",
+            raw_merchant_name="샘플식딩",
+            business_number="220-81-62517",
+            transaction_date="2026-12-04 12:00",
+            total_amount=12000,
+            items=[
+                LineItem(
+                    name="쫄비빔만두",
+                    raw_name="쪽비빔만두",
+                    quantity=1,
+                    unit_price=12000,
+                    amount=12000,
+                )
+            ],
+            file_hash=fhash,
+        )
+        r2 = eng.learn(
+            edited,
+            source_filename="meal.jpg",
+            source_file=img_bytes,
+            update_if_duplicate=True,
+        )
+        assert r2 is not None
+        self.assertTrue(r2.is_duplicate)
+        self.assertTrue(r2.updated_existing)
+        self.assertTrue(r2.image_backfilled)
+        self.assertEqual(len(fake.receipts), 1)
+        self.assertEqual(fake.receipts[0]["merchant_name"], "샘플식당")
+        self.assertEqual(len(fake.receipt_items), 1)
+        self.assertEqual(fake.receipt_items[0]["name"], "쫄비빔만두")
+
+        # Alias recorded and stale typo removed from catalog_items
+        alias = c_store.find_alias("220-81-62517", "쪽비빔만두")
+        self.assertIsNotNone(alias)
+        assert alias is not None
+        self.assertEqual(alias.canonical_name, "쫄비빔만두")
+        remaining_names = [e.canonical_name for e in c_store.list_merchant_items("220-81-62517")]
+        self.assertEqual(remaining_names, ["쫄비빔만두"])
 
 
 if __name__ == "__main__":

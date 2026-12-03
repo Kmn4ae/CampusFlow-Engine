@@ -1,9 +1,45 @@
+from dataclasses import dataclass
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
+from typing import Any
 
-from engine import EngineConfig, LineItem, ReceiptData, ReceiptOcrEngine, export_excel
+from PIL import Image, ImageOps, ImageTk
+
+from engine import (
+    EngineConfig,
+    LineItem,
+    ReceiptData,
+    ReceiptOcrEngine,
+    SaveReceiptResult,
+    export_excel,
+    get_supabase_credentials,
+    load_images,
+)
+
+
+@dataclass
+class _ItemRowWidgets:
+    frame: tk.Frame
+    e_name: tk.Entry
+    e_qty: tk.Entry
+    e_unit: tk.Entry
+    e_amt: tk.Entry
+    barcode: str
+    raw_name: str
+    confidence: float
+    raw_line: str
+
+
+def _parse_int_safe(val: str) -> int | None:
+    cleaned = val.replace(",", "").strip()
+    if not cleaned:
+        return None
+    try:
+        return int(cleaned)
+    except ValueError:
+        return None
 
 
 class ReceiptReviewApp:
@@ -12,7 +48,7 @@ class ReceiptReviewApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("CampusFlow Receipt OCR & Excel Settlement")
-        self.root.geometry("1100x700")
+        self.root.geometry("1260x760")
 
         self.auto_crop_var = tk.BooleanVar(value=True)
         self.lighting_var = tk.BooleanVar(value=True)
@@ -24,9 +60,14 @@ class ReceiptReviewApp:
         self.engine: ReceiptOcrEngine | None = None
         self.current_file: Path | None = None
         self.current_receipt: ReceiptData | None = None
-        self.item_entries: list[tuple[tk.Entry, tk.Entry, tk.Entry, tk.Entry, str]] = []
+        self.item_rows: list[_ItemRowWidgets] = []
+
+        self._preview_pil: Image.Image | None = None
+        self._preview_photo: Any = None
+        self._preview_zoom: float = 1.0
 
         self._build_ui()
+        self._refresh_db_badge()
 
     def _get_engine(self) -> ReceiptOcrEngine:
         key = (
@@ -46,7 +87,18 @@ class ReceiptReviewApp:
             )
             self.engine = ReceiptOcrEngine(cfg)
             self._engine_cache_key = key
+            self._refresh_db_badge()
         return self.engine
+
+    def _refresh_db_badge(self) -> None:
+        if self.engine is not None:
+            label = self.engine.storage_backend_label
+            is_supa = self.engine.receipt_store is not None
+        else:
+            is_supa = get_supabase_credentials() is not None
+            label = "Supabase DB" if is_supa else "로컬 SQLite (~/.campusflow/catalog.db)"
+        color = "#047857" if is_supa else "#6B7280"
+        self.db_badge.config(text=f"[저장 DB: {label}]", fg=color)
 
     def _build_ui(self) -> None:
         top = tk.Frame(self.root, padx=10, pady=8)
@@ -54,7 +106,13 @@ class ReceiptReviewApp:
 
         tk.Button(top, text="영수증 열기 (PDF/이미지)", command=self.open_file).pack(side="left")
         tk.Button(top, text="다시 인식", command=self.reprocess_current).pack(side="left", padx=6)
-        tk.Button(top, text="엑셀 저장", command=self.save_excel, fg="green").pack(
+        tk.Button(
+            top,
+            text="수정 확정 (DB 반영)",
+            command=self.confirm_to_db,
+            fg="#1D4ED8",
+        ).pack(side="left", padx=6)
+        tk.Button(top, text="엑셀 저장", command=self.save_excel, fg="#047857").pack(
             side="left", padx=6
         )
 
@@ -74,15 +132,19 @@ class ReceiptReviewApp:
             side="left", padx=4
         )
 
-        self.status_label = tk.Label(self.root, text="파일을 선택해 주세요.", fg="#555", anchor="w", padx=12)
-        self.status_label.pack(fill="x")
+        status_bar = tk.Frame(self.root, padx=12)
+        status_bar.pack(fill="x")
+        self.status_label = tk.Label(status_bar, text="파일을 선택해 주세요.", fg="#555", anchor="w")
+        self.status_label.pack(side="left", fill="x", expand=True)
+        self.db_badge = tk.Label(status_bar, text="", anchor="e", font=("TkDefaultFont", 10, "bold"))
+        self.db_badge.pack(side="right")
 
         body = tk.PanedWindow(self.root, orient=tk.HORIZONTAL, sashwidth=6)
         body.pack(fill="both", expand=True, padx=10, pady=6)
 
-        # Left pane: structured metadata + editable items
+        # Left pane: structured metadata + live balance + scrollable editable items
         left_pane = tk.Frame(body)
-        body.add(left_pane, minsize=540)
+        body.add(left_pane, minsize=640)
 
         meta_frame = tk.LabelFrame(left_pane, text="영수증 기본 정보", padx=10, pady=8)
         meta_frame.pack(fill="x", pady=4)
@@ -102,18 +164,151 @@ class ReceiptReviewApp:
             )
             entry = tk.Entry(meta_frame, width=38)
             entry.grid(row=row_idx, column=1, pady=2, sticky="ew")
+            if key == "total_amount":
+                entry.bind("<KeyRelease>", lambda _e: self._update_live_balance())
             self.meta_entries[key] = entry
+        self.merchant_hint_label = tk.Label(meta_frame, text="", fg="#047857", anchor="w")
+        self.merchant_hint_label.grid(row=0, column=2, padx=6, sticky="w")
         meta_frame.columnconfigure(1, weight=1)
 
-        self.items_frame = tk.LabelFrame(left_pane, text="품목 내역 (수정 가능)", padx=10, pady=8)
-        self.items_frame.pack(fill="both", expand=True, pady=6)
+        # Live arithmetic summary strip
+        self.balance_label = tk.Label(
+            left_pane,
+            text="품목 합계: 0원 | 총합계: - | 차액: -",
+            anchor="w",
+            padx=6,
+            pady=3,
+            fg="#374151",
+            font=("TkDefaultFont", 10, "bold"),
+        )
+        self.balance_label.pack(fill="x")
 
-        # Right pane: Raw OCR output viewer for transparency & debugging
-        right_pane = tk.LabelFrame(body, text="OCR 인식 원문 (줄 번호 / 신뢰도 / 텍스트)", padx=8, pady=8)
-        body.add(right_pane, minsize=360)
+        items_outer = tk.LabelFrame(left_pane, text="품목 내역 (직접 수정 · 행 추가/삭제 가능)", padx=6, pady=6)
+        items_outer.pack(fill="both", expand=True, pady=4)
 
-        self.raw_text = ScrolledText(right_pane, wrap="none", font=("Menlo", 11))
+        header = tk.Frame(items_outer)
+        header.pack(fill="x", padx=2)
+        for text, width in [
+            ("품목명", 26),
+            ("수량", 5),
+            ("단가", 9),
+            ("금액", 10),
+            ("교정 / 추천", 18),
+            ("", 4),
+        ]:
+            tk.Label(header, text=text, width=width, anchor="w", font=("TkDefaultFont", 10, "bold")).pack(
+                side="left", padx=2
+            )
+
+        scroll_container = tk.Frame(items_outer)
+        scroll_container.pack(fill="both", expand=True)
+
+        self.items_canvas = tk.Canvas(scroll_container, highlightthickness=0)
+        items_sb = tk.Scrollbar(scroll_container, orient="vertical", command=self.items_canvas.yview)
+        self.items_inner = tk.Frame(self.items_canvas)
+        self.items_inner.bind(
+            "<Configure>",
+            lambda _e: self.items_canvas.configure(scrollregion=self.items_canvas.bbox("all")),
+        )
+        self._items_window = self.items_canvas.create_window(
+            (0, 0), window=self.items_inner, anchor="nw"
+        )
+        self.items_canvas.bind(
+            "<Configure>",
+            lambda e: self.items_canvas.itemconfigure(self._items_window, width=e.width),
+        )
+        self.items_canvas.configure(yscrollcommand=items_sb.set)
+        self.items_canvas.pack(side="left", fill="both", expand=True)
+        items_sb.pack(side="right", fill="y")
+
+        items_footer = tk.Frame(items_outer, pady=4)
+        items_footer.pack(fill="x")
+        tk.Button(items_footer, text="+ 품목 추가", command=self._add_blank_item_row).pack(side="left")
+
+        # Right pane: tabbed Original Image Viewer + Raw OCR Output
+        right_pane = ttk.Notebook(body)
+        body.add(right_pane, minsize=440)
+
+        # Tab 1: Original Receipt Image
+        img_tab = tk.Frame(right_pane)
+        right_pane.add(img_tab, text="원본 영수증 사진")
+
+        img_ctrl = tk.Frame(img_tab, padx=6, pady=4)
+        img_ctrl.pack(fill="x")
+        tk.Button(img_ctrl, text="확대 (+)", command=lambda: self._zoom_preview(1.25)).pack(side="left")
+        tk.Button(img_ctrl, text="축소 (-)", command=lambda: self._zoom_preview(0.8)).pack(
+            side="left", padx=4
+        )
+        tk.Button(img_ctrl, text="창 맞춤", command=self._fit_preview).pack(side="left", padx=4)
+        self.zoom_label = tk.Label(img_ctrl, text="", fg="#555")
+        self.zoom_label.pack(side="right")
+
+        img_canvas_wrap = tk.Frame(img_tab)
+        img_canvas_wrap.pack(fill="both", expand=True)
+        self.img_canvas = tk.Canvas(img_canvas_wrap, bg="#1F2937", highlightthickness=0)
+        img_vbar = tk.Scrollbar(img_canvas_wrap, orient="vertical", command=self.img_canvas.yview)
+        img_hbar = tk.Scrollbar(img_canvas_wrap, orient="horizontal", command=self.img_canvas.xview)
+        self.img_canvas.configure(yscrollcommand=img_vbar.set, xscrollcommand=img_hbar.set)
+        img_vbar.pack(side="right", fill="y")
+        img_hbar.pack(side="bottom", fill="x")
+        self.img_canvas.pack(side="left", fill="both", expand=True)
+
+        # Tab 2: Raw OCR text
+        raw_tab = tk.Frame(right_pane)
+        right_pane.add(raw_tab, text="OCR 인식 원문")
+        self.raw_text = ScrolledText(raw_tab, wrap="none", font=("Menlo", 11))
         self.raw_text.pack(fill="both", expand=True)
+
+    def _load_preview_image(self, file_path: Path) -> None:
+        self._preview_pil = None
+        self._preview_photo = None
+        self.img_canvas.delete("all")
+        try:
+            if file_path.suffix.lower() == ".pdf":
+                pages = load_images(
+                    file_path,
+                    max_side=1800,
+                    auto_crop_receipt=False,
+                    normalize_lighting=False,
+                )
+                if pages:
+                    rgb = pages[0][:, :, ::-1]
+                    self._preview_pil = Image.fromarray(rgb)
+            else:
+                with Image.open(file_path) as im:
+                    self._preview_pil = ImageOps.exif_transpose(im).convert("RGB")
+        except Exception:
+            self._preview_pil = None
+        if self._preview_pil is not None:
+            self._fit_preview()
+
+    def _fit_preview(self) -> None:
+        if self._preview_pil is None:
+            return
+        self.root.update_idletasks()
+        cw = max(380, self.img_canvas.winfo_width() - 16)
+        w, _ = self._preview_pil.size
+        self._preview_zoom = min(1.0, cw / float(max(1, w)))
+        self._render_preview()
+
+    def _zoom_preview(self, factor: float) -> None:
+        if self._preview_pil is None:
+            return
+        self._preview_zoom = max(0.15, min(3.0, self._preview_zoom * factor))
+        self._render_preview()
+
+    def _render_preview(self) -> None:
+        if self._preview_pil is None:
+            return
+        w, h = self._preview_pil.size
+        nw = max(1, int(round(w * self._preview_zoom)))
+        nh = max(1, int(round(h * self._preview_zoom)))
+        resized = self._preview_pil.resize((nw, nh), Image.Resampling.LANCZOS)
+        self._preview_photo = ImageTk.PhotoImage(resized)
+        self.img_canvas.delete("all")
+        self.img_canvas.create_image(8, 8, anchor="nw", image=self._preview_photo)
+        self.img_canvas.configure(scrollregion=(0, 0, nw + 16, nh + 16))
+        self.zoom_label.config(text=f"{int(round(self._preview_zoom * 100))}%")
 
     def open_file(self) -> None:
         path = filedialog.askopenfilename(
@@ -126,6 +321,7 @@ class ReceiptReviewApp:
         if not path:
             return
         self.current_file = Path(path)
+        self._load_preview_image(self.current_file)
         self.reprocess_current()
 
     def reprocess_current(self) -> None:
@@ -143,6 +339,124 @@ class ReceiptReviewApp:
             self.status_label.config(text=f"오류: {exc}", fg="red")
             messagebox.showerror("OCR 오류", str(exc))
 
+    def _add_item_row(
+        self,
+        *,
+        name: str = "",
+        quantity: int = 1,
+        unit_price: int | None = None,
+        amount: int = 0,
+        barcode: str = "",
+        raw_name: str = "",
+        suggested_name: str = "",
+        confidence: float = 1.0,
+        raw_line: str = "",
+    ) -> None:
+        low_thresh = self.engine.config.low_confidence_threshold if self.engine else 0.80
+        auto_corrected = bool(raw_name and name and raw_name.strip() != name.strip())
+
+        if auto_corrected:
+            bg = "#E8F5E9"
+        elif confidence < low_thresh:
+            bg = "#FFF3CD"
+        else:
+            bg = "white"
+
+        row_frame = tk.Frame(self.items_inner, pady=1)
+        row_frame.pack(fill="x", padx=2)
+
+        e_name = tk.Entry(row_frame, width=26, bg=bg)
+        e_qty = tk.Entry(row_frame, width=5, bg=bg)
+        e_unit = tk.Entry(row_frame, width=9, bg=bg)
+        e_amt = tk.Entry(row_frame, width=10, bg=bg)
+
+        e_name.insert(0, name)
+        e_qty.insert(0, str(quantity))
+        e_unit.insert(0, "" if unit_price is None else str(unit_price))
+        e_amt.insert(0, str(amount))
+
+        e_name.pack(side="left", padx=2)
+        e_qty.pack(side="left", padx=2)
+        e_unit.pack(side="left", padx=2)
+        e_amt.pack(side="left", padx=2)
+
+        for widget in (e_qty, e_unit, e_amt):
+            widget.bind("<KeyRelease>", lambda _e: self._update_live_balance())
+
+        hint_frame = tk.Frame(row_frame, width=140)
+        hint_frame.pack(side="left", padx=2)
+        if suggested_name:
+            def _apply_suggestion(entry: tk.Entry = e_name, sug: str = suggested_name) -> None:
+                entry.delete(0, tk.END)
+                entry.insert(0, sug)
+                entry.config(bg="#E8F5E9")
+
+            tk.Button(
+                hint_frame,
+                text=f"→ {suggested_name}",
+                fg="#1D4ED8",
+                command=_apply_suggestion,
+            ).pack(side="left")
+        elif auto_corrected:
+            tk.Label(
+                hint_frame,
+                text=f"교정←{raw_name}",
+                fg="#047857",
+                font=("TkDefaultFont", 9),
+            ).pack(side="left")
+
+        row_obj = _ItemRowWidgets(
+            frame=row_frame,
+            e_name=e_name,
+            e_qty=e_qty,
+            e_unit=e_unit,
+            e_amt=e_amt,
+            barcode=barcode,
+            raw_name=raw_name or name,
+            confidence=confidence,
+            raw_line=raw_line,
+        )
+
+        def _delete_row(target: _ItemRowWidgets = row_obj) -> None:
+            if target in self.item_rows:
+                self.item_rows.remove(target)
+            target.frame.destroy()
+            self._update_live_balance()
+
+        tk.Button(row_frame, text="-", width=2, fg="#B91C1C", command=_delete_row).pack(
+            side="right", padx=2
+        )
+        self.item_rows.append(row_obj)
+
+    def _add_blank_item_row(self) -> None:
+        self._add_item_row(name="", quantity=1, unit_price=0, amount=0)
+        self._update_live_balance()
+
+    def _update_live_balance(self) -> None:
+        items_sum = 0
+        for row in self.item_rows:
+            amt = _parse_int_safe(row.e_amt.get())
+            if amt is not None:
+                items_sum += amt
+        total_val = _parse_int_safe(self.meta_entries["total_amount"].get())
+        if total_val is None:
+            self.balance_label.config(
+                text=f"품목 합계: {items_sum:,}원 | 총합계: 미입력",
+                fg="#6B7280",
+            )
+            return
+        diff = total_val - items_sum
+        if diff == 0:
+            self.balance_label.config(
+                text=f"품목 합계: {items_sum:,}원 | 총합계: {total_val:,}원 | 차액: 0원 (일치)",
+                fg="#047857",
+            )
+        else:
+            self.balance_label.config(
+                text=f"품목 합계: {items_sum:,}원 | 총합계: {total_val:,}원 | 차액: {diff:+,}원 (확인 필요)",
+                fg="#B91C1C",
+            )
+
     def _populate(self, receipt: ReceiptData) -> None:
         values = {
             "merchant_name": receipt.merchant_name,
@@ -156,47 +470,33 @@ class ReceiptReviewApp:
             entry.delete(0, tk.END)
             entry.insert(0, values[key])
 
-        for widget in self.items_frame.winfo_children():
-            widget.destroy()
-        self.item_entries.clear()
+        if (
+            receipt.raw_merchant_name
+            and receipt.merchant_name
+            and receipt.raw_merchant_name.strip() != receipt.merchant_name.strip()
+        ):
+            self.merchant_hint_label.config(text=f"교정←{receipt.raw_merchant_name}")
+        else:
+            self.merchant_hint_label.config(text="")
 
-        for col, title in enumerate(["품목명", "수량", "단가", "금액", "추천 교정"]):
-            tk.Label(self.items_frame, text=title, font=("TkDefaultFont", 10, "bold")).grid(
-                row=0, column=col, padx=4, pady=2
+        for row in self.item_rows:
+            row.frame.destroy()
+        self.item_rows.clear()
+
+        for item in receipt.items:
+            self._add_item_row(
+                name=item.name,
+                quantity=item.quantity,
+                unit_price=item.unit_price,
+                amount=item.amount,
+                barcode=item.barcode,
+                raw_name=item.raw_name or item.name,
+                suggested_name=item.suggested_name,
+                confidence=item.confidence,
+                raw_line=item.raw_line,
             )
 
-        low_thresh = self.engine.config.low_confidence_threshold if self.engine else 0.80
-        for row_idx, item in enumerate(receipt.items, start=1):
-            bg = "#FFF3CD" if item.confidence < low_thresh else "white"
-            e_name = tk.Entry(self.items_frame, width=28, bg=bg)
-            e_qty = tk.Entry(self.items_frame, width=6, bg=bg)
-            e_unit = tk.Entry(self.items_frame, width=10, bg=bg)
-            e_amt = tk.Entry(self.items_frame, width=12, bg=bg)
-
-            e_name.insert(0, item.name)
-            e_qty.insert(0, str(item.quantity))
-            e_unit.insert(0, "" if item.unit_price is None else str(item.unit_price))
-            e_amt.insert(0, str(item.amount))
-
-            e_name.grid(row=row_idx, column=0, padx=3, pady=2, sticky="ew")
-            e_qty.grid(row=row_idx, column=1, padx=3, pady=2)
-            e_unit.grid(row=row_idx, column=2, padx=3, pady=2)
-            e_amt.grid(row=row_idx, column=3, padx=3, pady=2)
-
-            if item.suggested_name:
-                def _apply_suggestion(entry: tk.Entry = e_name, sug: str = item.suggested_name) -> None:
-                    entry.delete(0, tk.END)
-                    entry.insert(0, sug)
-
-                tk.Button(
-                    self.items_frame,
-                    text=f"→ {item.suggested_name}",
-                    fg="#1D4ED8",
-                    command=_apply_suggestion,
-                ).grid(row=row_idx, column=4, padx=3, pady=2, sticky="w")
-
-            self.item_entries.append((e_name, e_qty, e_unit, e_amt, item.barcode))
-        self.items_frame.columnconfigure(0, weight=1)
+        self._update_live_balance()
 
         # Populate Raw OCR viewer
         self.raw_text.delete("1.0", tk.END)
@@ -209,7 +509,7 @@ class ReceiptReviewApp:
         val = receipt.validation
         if val and val.is_balanced and not val.warnings:
             self.status_label.config(
-                text=f"완료 ({len(receipt.items)}건 품목) — 검산 일치 (OK)", fg="green"
+                text=f"완료 ({len(receipt.items)}건 품목) — 검산 일치 (OK)", fg="#047857"
             )
         elif val and val.is_balanced and val.warnings:
             warn = " / ".join(val.warnings)
@@ -219,36 +519,38 @@ class ReceiptReviewApp:
         elif val:
             warn = " / ".join(val.warnings) if val.warnings else f"차액: {val.diff_amount:,}"
             self.status_label.config(
-                text=f"검산 확인 필요 ({len(receipt.items)}건 품목) — {warn}", fg="red"
+                text=f"검산 확인 필요 ({len(receipt.items)}건 품목) — {warn}", fg="#B91C1C"
             )
 
     def _collect_edited_receipt(self) -> ReceiptData:
-        def _to_int(val: str) -> int | None:
-            cleaned = val.replace(",", "").strip()
-            return int(cleaned) if cleaned else None
-
         items: list[LineItem] = []
-        for e_name, e_qty, e_unit, e_amt, barcode in self.item_entries:
-            name = e_name.get().strip()
+        for row in self.item_rows:
+            name = row.e_name.get().strip()
             if not name:
                 continue
             items.append(
                 LineItem(
                     name=name,
-                    quantity=_to_int(e_qty.get()) or 1,
-                    unit_price=_to_int(e_unit.get()),
-                    amount=_to_int(e_amt.get()) or 0,
-                    barcode=barcode,
+                    quantity=_parse_int_safe(row.e_qty.get()) or 1,
+                    unit_price=_parse_int_safe(row.e_unit.get()),
+                    amount=_parse_int_safe(row.e_amt.get()) or 0,
+                    barcode=row.barcode,
+                    raw_name=row.raw_name,
+                    confidence=row.confidence,
+                    raw_line=row.raw_line,
                 )
             )
 
         return ReceiptData(
             merchant_name=self.meta_entries["merchant_name"].get().strip(),
+            raw_merchant_name=(
+                self.current_receipt.raw_merchant_name if self.current_receipt else ""
+            ),
             business_number=self.meta_entries["business_number"].get().strip(),
             transaction_date=self.meta_entries["transaction_date"].get().strip(),
-            subtotal=_to_int(self.meta_entries["subtotal"].get()),
-            tax=_to_int(self.meta_entries["tax"].get()),
-            total_amount=_to_int(self.meta_entries["total_amount"].get()),
+            subtotal=_parse_int_safe(self.meta_entries["subtotal"].get()),
+            tax=_parse_int_safe(self.meta_entries["tax"].get()),
+            total_amount=_parse_int_safe(self.meta_entries["total_amount"].get()),
             items=items,
             validation=self.current_receipt.validation if self.current_receipt else None,
             file_hash=self.current_receipt.file_hash if self.current_receipt else "",
@@ -261,6 +563,39 @@ class ReceiptReviewApp:
                 self.current_receipt.duplicate_reason if self.current_receipt else ""
             ),
         )
+
+    def _format_save_message(self, res: SaveReceiptResult | None) -> str:
+        if res is None:
+            return "로컬 SQLite 사전·오타 별칭 DB 반영 완료"
+        if res.is_duplicate and res.updated_existing:
+            img_note = " + 누락 원본 이미지 업로드 완료" if res.image_backfilled else ""
+            return f"Supabase 기존 영수증(id={res.receipt_id}) 수정 내용 반영 및 별칭 학습 완료{img_note}"
+        if res.is_duplicate:
+            return f"중복 영수증 감지(기존 id={res.receipt_id}) — 사전·별칭 학습 완료"
+        img_note = f", 원본 이미지 보관됨({res.image_path})" if res.image_path else ""
+        return f"Supabase DB 신규 저장 및 학습 완료 (id={res.receipt_id}{img_note})"
+
+    def confirm_to_db(self) -> None:
+        """Persist human-verified typo corrections directly to DB/catalog without Excel export."""
+        if self.current_receipt is None:
+            messagebox.showwarning("안내", "먼저 영수증을 열어 OCR을 실행해 주세요.")
+            return
+        edited = self._collect_edited_receipt()
+        engine = self._get_engine()
+        fname = self.current_file.name if self.current_file else ""
+        try:
+            res = engine.learn(
+                edited,
+                source_filename=fname,
+                source_file=self.current_file,
+                update_if_duplicate=True,
+            )
+            msg = self._format_save_message(res)
+            self.status_label.config(text=f"DB 반영 완료 — {msg}", fg="#047857")
+            messagebox.showinfo("수정 확정 완료", msg)
+        except Exception as exc:
+            self.status_label.config(text=f"DB 저장 오류: {exc}", fg="red")
+            messagebox.showerror("DB 저장 오류", str(exc))
 
     def save_excel(self) -> None:
         if self.current_receipt is None:
@@ -276,30 +611,16 @@ class ReceiptReviewApp:
             return
         edited = self._collect_edited_receipt()
         export_excel([edited], output_path=save_path)
-        save_result = None
+        res = None
         if self.engine is not None:
             fname = self.current_file.name if self.current_file else ""
-            save_result = self.engine.learn(
+            res = self.engine.learn(
                 edited,
                 source_filename=fname,
                 source_file=self.current_file,
+                update_if_duplicate=True,
             )
-        if save_result is None:
-            target_msg = "로컬 사전 DB 반영 완료"
-        elif save_result.is_duplicate:
-            if save_result.image_backfilled:
-                target_msg = (
-                    f"중복 영수증 감지(기존 id={save_result.receipt_id}, 신규 추가 생략) "
-                    f"— 누락된 원본 이미지 Storage 업로드 완료"
-                )
-            else:
-                target_msg = (
-                    f"중복 영수증 감지(기존 id={save_result.receipt_id}, "
-                    f"사유={save_result.duplicate_reason}) — DB 중복 저장 생략"
-                )
-        else:
-            img_note = f", 원본 이미지 보관됨({save_result.image_path})" if save_result.image_path else ""
-            target_msg = f"Supabase DB 저장 완료 (id={save_result.receipt_id}{img_note})"
+        target_msg = self._format_save_message(res)
         messagebox.showinfo("완료", f"엑셀 저장 및 {target_msg}:\n{save_path}")
 
 

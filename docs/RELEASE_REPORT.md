@@ -4,7 +4,40 @@
 
 ---
 
-## v0.1.10 (최신) — 감열지 숫자 혼동 산술 자동 복구 · POS 품목코드 보존 · 비표준 POS 헤더/할인 대응
+## v0.1.11 (최신) — 오타 별칭(Tier 0) 학습 · 구 오타 자동 정리 · `main.py` 검수/원본 이미지 UI 강화
+
+### 1. 수정된 부분
+* `supabase/schema.sql` 및 원격 마이그레이션(`add_catalog_aliases_table`):
+  * `public.catalog_aliases` 테이블(`business_number`, `raw_text`, `canonical_name`, `confirm_count`) 및 `uq_catalog_aliases_biz_raw` 유니크 제약, 인덱스, RLS 정책(`authenticated` 읽기 전용) 추가
+* `engine/schemas.py`: `LineItem.raw_name`, `ReceiptData.raw_merchant_name` 필드 추가(자동 교정 전 OCR 원문 보존)
+* `engine/catalog.py`, `engine/supabase_store.py`:
+  * `AliasEntry`, `find_alias()`, `upsert_alias()`, `delete_item_by_name()`을 SQLite/Supabase 양쪽 `CatalogStore`에 동일 구현
+  * `SupabaseReceiptStore.update_receipt()` 및 `SaveReceiptResult.updated_existing` 추가(기존 영수증 수정 시 `receipts` 헤더와 `receipt_items` 품목 일괄 갱신)
+* `engine/normalizer.py`:
+  * **Tier 0(최우선 오타 별칭 치환)** 추가: 사용자가 확정한 `raw_text → canonical_name` 별칭이 있으면 바코드/자모 유사도보다 먼저 100% 정확도로 즉시 치환
+  * `learn()` 시 수정된 `(raw_name → name)` 쌍을 별칭으로 자동 등록하고, `catalog_items`에 잘못 남아있던 구 오타 행(`canonical_name == raw_name`)을 자동 삭제해 오타가 정답을 이기는 구조적 버그 제거
+* `engine/__init__.py`: `ReceiptOcrEngine.learn(..., update_if_duplicate=False)` 옵션 및 현재 연결된 저장소 표시용 `storage_backend_label` 프로퍼티 추가
+* `main.py`:
+  * 상단에 **`수정 확정 (DB 반영)`** 버튼 추가(엑셀 저장 없이 DB·카탈로그·별칭 즉시 반영) 및 우측 상단 **`[저장 DB: ...]`** 연결 상태 배지 표시
+  * 오른쪽 패널을 **`원본 영수증 사진`(확대/축소/창 맞춤)** + **`OCR 인식 원문`** 2개 탭(`ttk.Notebook`)으로 확장
+  * 왼쪽 품목 영역에 **스크롤 컨테이너**, **실시간 품목 합계/총액 차액 검산 바**, **자동 교정 출처 표시(`교정←원문`)**, **품목 행 추가(`+`) / 삭제(`-`)** 기능 추가
+* `tests/test_normalizer.py`, `tests/test_supabase_store.py`: Tier 0 별칭 치환·구 오타 자동 정리·기존 영수증 수정 반영(`update_if_duplicate=True`) 단위 테스트 추가 (전체 24건)
+
+### 2. 기술적으로 추가된 요소
+* **Tier 0 `오타 원문 → 정답` 별칭 학습 + 구 오타 정리 파이프라인**: `raw_name`을 GUI 수정 단계까지 유지함으로써, 사용자가 한 번이라도 오타를 고쳐 확정하면 `별칭 등록 + 구 오타 제거 + 정답 학습 + 기존 영수증 원장 UPDATE`가 하나의 흐름으로 원자적으로 동작
+* **원본 이미지 대조 & 실시간 회계 검수 UI**: 외부 이미지 뷰어 없이 `main.py` 한 화면에서 원본 영수증과 추출 폼을 나란히 대조하고 수량·단가·금액 변경 즉시 검산 차액을 확인 가능
+
+### 3. 이전 버전(`96fccc9`) 대비 개선점
+* 이전에 오타가 사전에 한 번 들어가면 이후 정답으로 고쳐도 구 오타가 유사도 1.0으로 이겨버리던 재발 버그를 원천 차단
+* 이미 Supabase에 등록된 영수증을 `main.py`에서 열어 수정 확정하면 중복 스킵 대신 실제 DB 원장(`receipts`/`receipt_items`)까지 깔끔하게 갱신
+* 엑셀을 매번 저장하지 않고도 오타 수정 즉시 DB 반영 가능, 현재 저장 대상이 Supabase인지 로컬 SQLite인지 화면에서 즉시 확인 가능
+
+### 4. 기술적 요소를 추가한 이유
+* 외부 유료 API 없이 **데이터베이스 축적(Active Learning) 중심 전략**으로 정확도를 끌어올리려면, ① 사용자의 오타 수정이 **100% 누락 없이 DB와 별칭 사전에 반영**되어야 하고, ② GUI에서 **원본 대조·수정·확정이 1~2클릭 안에 끝나야** 데이터가 빠르게 쌓이기 때문입니다.
+
+---
+
+## v0.1.10 (`96fccc9`) — 감열지 숫자 혼동 산술 자동 복구 · POS 품목코드 보존 · 비표준 POS 헤더/할인 대응
 
 ### 1. 수정된 부분
 * `engine/parser.py`:

@@ -32,6 +32,24 @@ create index if not exists idx_catalog_items_barcode
 create index if not exists idx_catalog_items_canonical_name
     on public.catalog_items (canonical_name);
 
+create table if not exists public.catalog_aliases (
+    id bigint generated always as identity primary key,
+    business_number text not null default '',
+    raw_text text not null,
+    canonical_name text not null,
+    confirm_count integer not null default 1 check (confirm_count > 0),
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now(),
+    constraint uq_catalog_aliases_biz_raw unique (business_number, raw_text)
+);
+
+create index if not exists idx_catalog_aliases_raw_text
+    on public.catalog_aliases (raw_text);
+
+create index if not exists idx_catalog_aliases_business_number
+    on public.catalog_aliases (business_number)
+    where business_number <> '';
+
 create table if not exists public.receipts (
     id bigint generated always as identity primary key,
     user_id uuid,
@@ -99,8 +117,15 @@ create index if not exists idx_receipt_items_receipt_id
 
 alter table public.catalog_merchants enable row level security;
 alter table public.catalog_items enable row level security;
+alter table public.catalog_aliases enable row level security;
 alter table public.receipts enable row level security;
 alter table public.receipt_items enable row level security;
+
+create policy "catalog_aliases_authenticated_read"
+    on public.catalog_aliases
+    for select
+    to authenticated
+    using (true);
 
 -- Private Storage bucket for original receipt images / PDFs
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)

@@ -1,7 +1,7 @@
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from .catalog import CatalogItemEntry, CatalogStore, MerchantEntry, SQLiteCatalogStore
+from .catalog import AliasEntry, CatalogItemEntry, CatalogStore, MerchantEntry, SQLiteCatalogStore
 from .config import EngineConfig
 from .normalizer import ReceiptNormalizer, jamo_similarity, to_jamo_sequence
 from .parser import ReceiptParser, is_valid_korean_biz_number
@@ -88,6 +88,15 @@ class ReceiptOcrEngine:
             if (self.config.enable_normalizer and self.catalog_store is not None)
             else None
         )
+
+    @property
+    def storage_backend_label(self) -> str:
+        """Human-readable label describing the active persistence backend."""
+        if self.receipt_store is not None:
+            return "Supabase DB"
+        if self.catalog_store is not None:
+            return f"로컬 SQLite ({self.config.catalog_db_path})"
+        return "저장소 비활성"
 
     def _get_unwarp_backend(self) -> Any:
         if self._unwarp_backend is None:
@@ -201,8 +210,9 @@ class ReceiptOcrEngine:
         user_id: str | None = None,
         upload_image: bool | None = None,
         allow_duplicate: bool = False,
+        update_if_duplicate: bool = False,
     ) -> SaveReceiptResult | None:
-        """Store human-verified receipt into catalog and Supabase DB/Storage (with dedup guard)."""
+        """Store human-verified receipt into catalog/aliases and Supabase DB/Storage."""
         if source_file is not None and not receipt.file_hash:
             receipt.file_hash = compute_file_hash(source_file)
         receipt.receipt_fingerprint = compute_receipt_fingerprint(
@@ -230,29 +240,33 @@ class ReceiptOcrEngine:
             if dup is not None:
                 receipt.duplicate_of_id = dup.receipt_id
                 receipt.duplicate_reason = dup.match_type
+                final_image = dup.image_path
+                backfilled = False
                 if should_upload and not dup.image_path and self.storage_store is not None:
-                    uploaded_path = self.storage_store.upload_receipt_file(
+                    final_image = self.storage_store.upload_receipt_file(
                         source_file,
                         filename=source_filename,
                         file_hash=receipt.file_hash,
                         user_id=user_id,
                     )
-                    self.receipt_store.update_image_path(dup.receipt_id, uploaded_path)
-                    receipt.image_path = uploaded_path
-                    return SaveReceiptResult(
-                        receipt_id=dup.receipt_id,
-                        is_duplicate=True,
-                        duplicate_reason=dup.match_type,
-                        image_path=uploaded_path,
-                        image_backfilled=True,
+                    backfilled = True
+                    if not update_if_duplicate:
+                        self.receipt_store.update_image_path(dup.receipt_id, final_image)
+                if update_if_duplicate:
+                    self.receipt_store.update_receipt(
+                        dup.receipt_id,
+                        receipt,
+                        source_filename=source_filename or None,
+                        image_path=final_image or None,
                     )
-                receipt.image_path = dup.image_path
+                receipt.image_path = final_image
                 return SaveReceiptResult(
                     receipt_id=dup.receipt_id,
                     is_duplicate=True,
                     duplicate_reason=dup.match_type,
-                    image_path=dup.image_path,
-                    image_backfilled=False,
+                    image_path=final_image,
+                    image_backfilled=backfilled,
+                    updated_existing=update_if_duplicate,
                 )
 
         uploaded_path = receipt.image_path
@@ -301,6 +315,7 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "AliasEntry",
     "CatalogItemEntry",
     "CatalogStore",
     "DuplicateMatch",

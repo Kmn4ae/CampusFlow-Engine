@@ -76,6 +76,7 @@ class LineItem:
     unit_price: int | None = None
     amount: int = 0
     barcode: str = ""
+    raw_name: str = ""
     suggested_name: str = ""
     match_score: float | None = None
     confidence: float = 1.0
@@ -103,6 +104,7 @@ class ReceiptData:
     """Structured receipt extraction result (GUI & SaaS API shared schema)."""
 
     merchant_name: str = ""
+    raw_merchant_name: str = ""
     business_number: str = ""
     transaction_date: str = ""
     subtotal: int | None = None

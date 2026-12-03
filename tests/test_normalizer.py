@@ -147,6 +147,49 @@ class TestReceiptNormalizer(unittest.TestCase):
         self.assertEqual(other_store.items[0].name, "전혀다른물품")
         self.assertEqual(other_store.items[1].name, "공통라면")
 
+    def test_tier0_alias_and_stale_typo_cleanup_on_correction(self) -> None:
+        # 1. Simulate an earlier unedited save where a typo accidentally entered catalog_items
+        bad_initial = ReceiptData(
+            merchant_name="샘플식당",
+            business_number="220-81-62517",
+            items=[LineItem(name="쪽비빔만두", quantity=1, unit_price=12000, amount=12000)],
+        )
+        self.normalizer.learn(bad_initial)
+
+        # 2. User edits raw_name ("쪽비빔만두") -> canonical ("쫄비빔만두") and confirms
+        corrected = ReceiptData(
+            merchant_name="샘플식당",
+            raw_merchant_name="샘플식딩",
+            business_number="220-81-62517",
+            items=[
+                LineItem(
+                    name="쫄비빔만두",
+                    raw_name="쪽비빔만두",
+                    quantity=1,
+                    unit_price=12000,
+                    amount=12000,
+                )
+            ],
+        )
+        self.normalizer.learn(corrected)
+
+        # Old typo must be deleted from catalog_items so it can never beat the corrected name
+        remaining = [e.canonical_name for e in self.store.list_merchant_items("220-81-62517")]
+        self.assertEqual(remaining, ["쫄비빔만두"])
+
+        # 3. Re-scanning the same noisy OCR output hits Tier 0 alias with 100% precision
+        rescan = ReceiptData(
+            merchant_name="샘플식딩",
+            business_number="220-81-62517",
+            items=[LineItem(name="쪽비빔만두", quantity=1, unit_price=12000, amount=12000)],
+        )
+        self.normalizer.normalize(rescan)
+        self.assertEqual(rescan.merchant_name, "샘플식당")
+        self.assertEqual(rescan.raw_merchant_name, "샘플식딩")
+        self.assertEqual(rescan.items[0].name, "쫄비빔만두")
+        self.assertEqual(rescan.items[0].raw_name, "쪽비빔만두")
+        self.assertEqual(rescan.items[0].match_score, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

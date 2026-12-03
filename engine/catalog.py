@@ -23,6 +23,15 @@ class CatalogItemEntry:
     updated_at: str = ""
 
 
+@dataclass(slots=True)
+class AliasEntry:
+    business_number: str
+    raw_text: str
+    canonical_name: str
+    confirm_count: int = 1
+    updated_at: str = ""
+
+
 @runtime_checkable
 class CatalogStore(Protocol):
     """Abstract catalog persistence interface (SQLite local / Supabase SaaS compatible)."""
@@ -44,6 +53,17 @@ class CatalogStore(Protocol):
         barcode: str,
         canonical_name: str,
         unit_price: int | None,
+    ) -> None: ...
+
+    def delete_item_by_name(self, business_number: str, canonical_name: str) -> None: ...
+
+    def find_alias(self, business_number: str, raw_text: str) -> AliasEntry | None: ...
+
+    def upsert_alias(
+        self,
+        business_number: str,
+        raw_text: str,
+        canonical_name: str,
     ) -> None: ...
 
 
@@ -95,6 +115,22 @@ class SQLiteCatalogStore:
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_catalog_items_barcode ON catalog_items(barcode)"
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS catalog_aliases (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    business_number TEXT NOT NULL DEFAULT '',
+                    raw_text TEXT NOT NULL,
+                    canonical_name TEXT NOT NULL,
+                    confirm_count INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(business_number, raw_text)
+                )
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_catalog_aliases_raw ON catalog_aliases(raw_text)"
             )
 
     def close(self) -> None:
@@ -241,6 +277,99 @@ class SQLiteCatalogStore:
                     """,
                     (new_price, int(row["confirm_count"]) + 1, now, row["id"]),
                 )
+
+    def delete_item_by_name(self, business_number: str, canonical_name: str) -> None:
+        biz = business_number.strip()
+        name = canonical_name.strip()
+        if not name:
+            return
+        with self._conn:
+            self._conn.execute(
+                """
+                DELETE FROM catalog_items
+                WHERE business_number = ? AND canonical_name = ?
+                """,
+                (biz, name),
+            )
+
+    def find_alias(self, business_number: str, raw_text: str) -> AliasEntry | None:
+        raw = raw_text.strip()
+        if not raw:
+            return None
+        biz = business_number.strip()
+        if biz:
+            row = self._conn.execute(
+                """
+                SELECT business_number, raw_text, canonical_name, confirm_count, updated_at
+                FROM catalog_aliases
+                WHERE business_number = ? AND raw_text = ?
+                LIMIT 1
+                """,
+                (biz, raw),
+            ).fetchone()
+            if row is not None:
+                return self._row_to_alias(row)
+        row = self._conn.execute(
+            """
+            SELECT business_number, raw_text, canonical_name, confirm_count, updated_at
+            FROM catalog_aliases
+            WHERE business_number = '' AND raw_text = ?
+            LIMIT 1
+            """,
+            (raw,),
+        ).fetchone()
+        return self._row_to_alias(row) if row is not None else None
+
+    def upsert_alias(
+        self,
+        business_number: str,
+        raw_text: str,
+        canonical_name: str,
+    ) -> None:
+        biz = business_number.strip()
+        raw = raw_text.strip()
+        name = canonical_name.strip()
+        if not raw or not name or raw == name:
+            return
+        now = _utc_now_iso()
+        with self._conn:
+            row = self._conn.execute(
+                """
+                SELECT id, canonical_name, confirm_count
+                FROM catalog_aliases
+                WHERE business_number = ? AND raw_text = ?
+                """,
+                (biz, raw),
+            ).fetchone()
+            if row is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO catalog_aliases
+                        (business_number, raw_text, canonical_name, confirm_count, updated_at)
+                    VALUES (?, ?, ?, 1, ?)
+                    """,
+                    (biz, raw, name, now),
+                )
+            else:
+                new_count = int(row["confirm_count"]) + 1 if row["canonical_name"] == name else 1
+                self._conn.execute(
+                    """
+                    UPDATE catalog_aliases
+                    SET canonical_name = ?, confirm_count = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (name, new_count, now, row["id"]),
+                )
+
+    @staticmethod
+    def _row_to_alias(row: sqlite3.Row) -> AliasEntry:
+        return AliasEntry(
+            business_number=row["business_number"],
+            raw_text=row["raw_text"],
+            canonical_name=row["canonical_name"],
+            confirm_count=int(row["confirm_count"]),
+            updated_at=row["updated_at"],
+        )
 
     @staticmethod
     def _row_to_item(row: sqlite3.Row) -> CatalogItemEntry:

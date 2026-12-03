@@ -134,27 +134,44 @@ class ReceiptNormalizer:
     def normalize(self, receipt: ReceiptData) -> ReceiptData:
         """Apply safe catalog normalization / suggestions to a parsed ReceiptData."""
         biz = receipt.business_number.strip()
+        if not receipt.raw_merchant_name:
+            receipt.raw_merchant_name = receipt.merchant_name
 
-        # 1. Merchant canonical name lookup by business number
+        # 1. Merchant canonical name lookup by business number (or exact alias fallback)
         if biz:
             merchant = self.store.get_merchant(biz)
             if merchant is not None and merchant.canonical_name:
                 receipt.merchant_name = merchant.canonical_name
+        elif receipt.merchant_name:
+            m_alias = self.store.find_alias("", receipt.merchant_name)
+            if m_alias is not None and m_alias.canonical_name:
+                receipt.merchant_name = m_alias.canonical_name
 
         merchant_items = self.store.list_merchant_items(biz) if biz else []
         global_items = self.store.list_global_items(min_confirm_count=2)
 
         for item in receipt.items:
-            self._normalize_item(item, merchant_items, global_items)
+            if not item.raw_name:
+                item.raw_name = item.name
+            self._normalize_item(item, biz, merchant_items, global_items)
 
         return receipt
 
     def _normalize_item(
         self,
         item: LineItem,
+        business_number: str,
         merchant_items: list[CatalogItemEntry],
         global_items: list[CatalogItemEntry],
     ) -> None:
+        # Tier 0: Exact human-confirmed typo alias (raw OCR text -> canonical name)
+        alias = self.store.find_alias(business_number, item.name)
+        if alias is not None and alias.canonical_name:
+            item.name = alias.canonical_name
+            item.suggested_name = ""
+            item.match_score = 1.0
+            return
+
         # Tier 1: Exact barcode / POS product-code match (~100% precision)
         # Short POS codes (4-7 digits) are scoped to the same merchant to avoid cross-store collisions;
         # standard 8-14 digit EAN/JAN barcodes can match globally across stores.
@@ -239,24 +256,33 @@ class ReceiptNormalizer:
                 item.match_score = round(sim, 3)
 
     def learn(self, receipt: ReceiptData) -> None:
-        """Persist human-verified merchant and line items into the catalog store."""
+        """Persist human-verified merchant/items, record typo->canonical aliases, and clean stale typos."""
         biz = receipt.business_number.strip()
         biz_ok = True
         if receipt.validation is not None and receipt.validation.business_number_valid is False:
             biz_ok = False
+        biz_key = biz if biz_ok else ""
 
-        if biz and biz_ok and receipt.merchant_name.strip():
-            self.store.upsert_merchant(biz, receipt.merchant_name.strip())
+        merchant_clean = receipt.merchant_name.strip()
+        if biz and biz_ok and merchant_clean:
+            self.store.upsert_merchant(biz, merchant_clean)
+        raw_merchant = receipt.raw_merchant_name.strip()
+        if raw_merchant and merchant_clean and _clean_for_match(raw_merchant) != _clean_for_match(merchant_clean):
+            self.store.upsert_alias(biz_key, raw_merchant, merchant_clean)
 
         for item in receipt.items:
             name = item.name.strip()
             if not name:
                 continue
+            raw_name = item.raw_name.strip()
+            if raw_name and _clean_for_match(raw_name) != _clean_for_match(name):
+                self.store.upsert_alias(biz_key, raw_name, name)
+                self.store.delete_item_by_name(biz_key, raw_name)
             unit_price = item.unit_price
             if unit_price is None and item.quantity > 0 and item.amount > 0:
                 unit_price = item.amount // item.quantity
             self.store.upsert_item(
-                business_number=biz if biz_ok else "",
+                business_number=biz_key,
                 barcode=item.barcode.strip(),
                 canonical_name=name,
                 unit_price=unit_price,
