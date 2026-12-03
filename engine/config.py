@@ -19,5 +19,5 @@ class EngineConfig:
     normalize_lighting: bool = True
     enhance_contrast: bool = False
     pdf_dpi: int = 200
-    line_y_tolerance_ratio: float = 0.6
+    line_y_tolerance_ratio: float = 0.48
     low_confidence_threshold: float = 0.80

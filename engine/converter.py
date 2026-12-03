@@ -76,11 +76,25 @@ def _auto_crop_receipt_bgr(bgr: np.ndarray) -> np.ndarray:
 
 
 def _normalize_lighting_bgr(bgr: np.ndarray) -> np.ndarray:
-    """Remove uneven lighting/finger shadows by normalizing against local paper background."""
+    """Remove uneven shadows using morphological paper-background estimation.
+
+    Using dilation on a downscaled copy estimates the local white paper surface
+    without absorbing thick bold/double-height ink strokes (e.g. total lines).
+    """
     try:
         import cv2
 
-        bg = cv2.GaussianBlur(bgr, (0, 0), sigmaX=31)
+        h, w = bgr.shape[:2]
+        scale = 0.25
+        small = cv2.resize(
+            bgr,
+            (max(1, int(w * scale)), max(1, int(h * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+        bg_small = cv2.dilate(small, kernel)
+        bg_small = cv2.GaussianBlur(bg_small, (0, 0), sigmaX=7)
+        bg = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
         return cv2.divide(bgr, np.maximum(bg, 1), scale=255)
     except Exception:
         return bgr

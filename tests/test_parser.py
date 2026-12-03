@@ -147,6 +147,103 @@ class TestReceiptParser(unittest.TestCase):
         self.assertTrue(receipt.validation.has_low_confidence)
         self.assertGreaterEqual(len(receipt.validation.warnings), 2)
 
+    def test_bracketed_merchant_label_and_confidence_ranked_totals(self) -> None:
+        tokens = [
+            _tok("영수증", 120, 10, 220, 30, conf=0.72),
+            _tok("[매장명] 샘플라운지 테크노점", 20, 40, 300, 62, conf=0.97),
+            _tok("[사업자] 123-45-67890", 20, 68, 240, 88, conf=0.97),
+            _tok("2026-12-04 00:16:47", 20, 96, 240, 116, conf=0.98),
+            _tok("상품명 단 가 수량 금 액", 20, 126, 340, 146, conf=0.99),
+            _tok("(ice)아메리카노 6,000 1 6,000", 20, 156, 340, 176, conf=0.98),
+            _tok("합 계 금 액 6,000", 20, 190, 340, 210, conf=0.95),
+            _tok("부가세 과세물품가액 5,455", 20, 218, 340, 238, conf=0.99),
+            _tok("부 가 세 545", 20, 246, 340, 266, conf=0.90),
+            # Garbled low-confidence double-height total line must not override high-conf total
+            _tok("받을금액 5 000", 20, 274, 340, 294, conf=0.65),
+            _tok("** 신용승인정보(고객용) ***", 20, 304, 340, 324, conf=0.70),
+        ]
+        lines = group_tokens_into_lines(tokens)
+        receipt = ReceiptParser().parse(lines)
+
+        self.assertEqual(receipt.merchant_name, "샘플라운지 테크노점")
+        self.assertEqual(receipt.business_number, "123-45-67890")
+        self.assertEqual(receipt.transaction_date, "2026-12-04 00:16:47")
+        self.assertEqual(receipt.subtotal, 5455)
+        self.assertEqual(receipt.tax, 545)
+        self.assertEqual(receipt.total_amount, 6000)
+        self.assertEqual(len(receipt.items), 1)
+        assert receipt.validation is not None
+        self.assertTrue(receipt.validation.is_balanced)
+        self.assertFalse(receipt.validation.has_low_confidence)
+        self.assertEqual(receipt.validation.warnings, [])
+
+    def test_trailing_barcode_two_line_item_and_missing_merchant_guard(self) -> None:
+        # Case 1: trailing 13-digit barcode on item name line + spaced merchant label
+        tokens = [
+            _tok("매 장 명 : 샘플마트 중앙점", 20, 10, 260, 30),
+            _tok("123-45-67890", 20, 36, 180, 56),
+            _tok("2026-01-21 16:53(화)", 20, 62, 220, 82),
+            _tok("상품명 수량 할인 금액", 20, 90, 340, 110),
+            _tok("샘플라면(순한맛 8801000000001", 20, 120, 340, 140),
+            _tok("800 2개 0 1,600", 20, 146, 340, 166),
+            _tok("부가세 과세 물품가액: 1,455", 20, 180, 340, 200),
+            _tok("부 가 세: 145", 20, 206, 340, 226),
+            _tok("합 계: 1,600", 20, 232, 340, 252),
+        ]
+        receipt = ReceiptParser().parse(group_tokens_into_lines(tokens))
+        self.assertEqual(receipt.merchant_name, "샘플마트 중앙점")
+        self.assertEqual(len(receipt.items), 1)
+        self.assertEqual(receipt.items[0].name, "샘플라면(순한맛")
+        self.assertEqual(receipt.items[0].quantity, 2)
+        self.assertEqual(receipt.items[0].unit_price, 800)
+        self.assertEqual(receipt.items[0].amount, 1600)
+        assert receipt.validation is not None
+        self.assertTrue(receipt.validation.is_balanced)
+
+        # Case 2: receipt with no store name + OCR misread qty ('1' -> '7') repaired by amount/unit
+        no_merchant_tokens = [
+            _tok("[영수증]", 120, 10, 220, 30),
+            _tok("서울 영등포구 은행로 17", 20, 40, 260, 60),
+            _tok("2026-07-11 16:44:56", 20, 68, 220, 88),
+            _tok("상 품 명 단가 수량 금액", 20, 98, 340, 118),
+            _tok("에스프레소 2,500 7 2,500", 20, 128, 340, 148),
+            _tok("합계금액 2,500", 20, 160, 340, 180),
+        ]
+        receipt2 = ReceiptParser().parse(group_tokens_into_lines(no_merchant_tokens))
+        self.assertEqual(receipt2.merchant_name, "")
+        self.assertEqual(len(receipt2.items), 1)
+        self.assertEqual(receipt2.items[0].quantity, 1)
+        self.assertEqual(receipt2.items[0].unit_price, 2500)
+        self.assertEqual(receipt2.total_amount, 2500)
+
+    def test_compact_bizno_compact_date_and_mixed_tax_exempt_mart_receipt(self) -> None:
+        tokens = [
+            _tok("샘플마트 본점", 20, 10, 180, 30),
+            _tok("사업자번호: 2010657239", 20, 36, 240, 56),
+            _tok("교환/환불 구매점에서 가능(결제카드지참)", 20, 62, 340, 82),
+            _tok("판매시간: 2025092210:50:53 (POS100)", 20, 88, 340, 108),
+            _tok("상품명 단가 수량 금액", 20, 116, 340, 136),
+            _tok("* * 유기농 채소 3,000 1 3,000", 20, 146, 340, 166),
+            _tok("생필품A 7,000 1 7,000", 20, 174, 340, 194),
+            _tok("총품목수량 2", 20, 206, 340, 226),
+            _tok("(*)면세물품 3,000", 20, 232, 340, 252),
+            _tok("과세물품 6,364", 20, 258, 340, 278),
+            _tok("부 가 세 636", 20, 284, 340, 304),
+            _tok("결제대상금액 10,000", 20, 310, 340, 330),
+        ]
+        receipt = ReceiptParser().parse(group_tokens_into_lines(tokens))
+
+        self.assertEqual(receipt.merchant_name, "샘플마트 본점")
+        self.assertEqual(receipt.business_number, "201-06-57239")
+        self.assertEqual(receipt.transaction_date, "2025-09-22 10:50:53")
+        self.assertEqual(len(receipt.items), 2)
+        self.assertEqual(receipt.items[0].name, "유기농 채소")
+        self.assertEqual(receipt.subtotal, 9364)
+        self.assertEqual(receipt.tax, 636)
+        self.assertEqual(receipt.total_amount, 10000)
+        assert receipt.validation is not None
+        self.assertTrue(receipt.validation.is_balanced)
+
 
 if __name__ == "__main__":
     unittest.main()

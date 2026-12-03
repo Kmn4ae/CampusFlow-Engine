@@ -3,6 +3,7 @@ import re
 from .schemas import BoundingBox, LineItem, OcrLine, ReceiptData, ReceiptValidation
 
 _BIZ_NO_RE = re.compile(r"(\d{3})\s*[-–—−]\s*(\d{2})\s*[-–—−]\s*(\d{5})")
+_BIZ_NO_COMPACT_RE = re.compile(r"(?<!\d)(\d{3})(\d{2})(\d{5})(?!\d)")
 _DATE_TIME_PATTERNS = (
     # 2026.11.28 17:11:37, 2026–12-03 21 :34 (목), 2026.11.2817:11:37, 2026.11.28_17:12:20
     re.compile(
@@ -15,6 +16,12 @@ _DATE_TIME_PATTERNS = (
         r"(?P<date>(?:19|20)\d{2}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일)"
         r"(?P<dow>\s*\([월화수목금토일]\))?"
         r"(?:[\s_]*(?P<time>\d{1,2}\s*:\s*\d{2}(?:\s*:\s*\d{2})?))?"
+    ),
+    # Compact 8-digit YYYYMMDD followed by time (e.g., 20250922 10:50:53 or 2025092210:50:53)
+    re.compile(
+        r"(?<!\d)(?P<y>(?:19|20)\d{2})(?P<m>0[1-9]|1[0-2])(?P<d>0[1-9]|[12]\d|3[01])"
+        r"(?P<dow>\s*\([월화수목금토일]\))?"
+        r"[\s_]*(?P<time>\d{1,2}\s*:\s*\d{2}(?:\s*:\s*\d{2})?)"
     ),
     # 2-digit year: 26/12/03 14:25:11 or 26-12-03(목) 15:10
     re.compile(
@@ -38,34 +45,37 @@ _HEADER_SKIP_KEYWORDS = (
     "보관용",
     "신용카드",
     "현금영수증",
+    "소득공제",
+    "지출증빙",
     "주문번호",
     "대기번호",
+    "진동벨",
     "pos",
     "receipt",
 )
 _TABLE_HEADER_KEYWORDS = ("상품명", "품명", "품목", "메뉴", "단가", "수량", "할인", "금액")
 
-# Checked BEFORE tax & total so "과세 합계", "부가세 과세물품가액" map to subtotal!
+# Tax-exempt & taxable subtotals are tracked separately and summed when both exist
+_EXEMPT_SUBTOTAL_KEYS = ("면세물품", "면세합계", "면세금액", "면세매출", "면세품", "면세")
 _SUBTOTAL_KEYS = (
     "과세물품가액",
     "과세물품",
     "과세합계",
-    "면세합계",
     "과세금액",
     "과세매출",
     "과세표준",
-    "면세물품",
-    "면세금액",
     "물품가액",
     "공급가액",
     "공급가",
     "소계",
     "subtotal",
-)
+) + _EXEMPT_SUBTOTAL_KEYS
 _TAX_KEYS = ("부가가치세", "부가세", "세액", "vat", "tax")
 _FUZZY_TAX_RE = re.compile(r"부.{0,2}가.{0,2}세")
 
 _PRIMARY_TOTAL_KEYS = (
+    "결제대상금액",
+    "실결제금액",
     "판매합계",
     "매출합계",
     "총합계",
@@ -75,6 +85,7 @@ _PRIMARY_TOTAL_KEYS = (
     "결제금액",
     "청구금액",
     "받을금액",
+    "받은금액",
     "영수금액",
     "총액",
     "합계",
@@ -96,7 +107,21 @@ _FOOTER_STOP_KEYS = (
     + _TAX_KEYS
     + _PRIMARY_TOTAL_KEYS
     + _SECONDARY_TOTAL_KEYS
-    + ("거스름", "승인번호", "카드번호", "할부", "매입사", "포인트", "적립", "멤버십")
+    + (
+        "총품목수량",
+        "총수량",
+        "총구매수량",
+        "할인금액",
+        "할인내역",
+        "거스름",
+        "승인번호",
+        "카드번호",
+        "할부",
+        "매입사",
+        "포인트",
+        "적립",
+        "멤버십",
+    )
 )
 _POLICY_SKIP_KEYWORDS = (
     "취소",
@@ -182,12 +207,16 @@ def _extract_date(text: str) -> str | None:
         m = pattern.search(normalized)
         if not m:
             continue
-        date_part = m.group("date").strip()
-        nums = [int(n) for n in re.findall(r"\d+", date_part)[:3]]
-        if len(nums) < 3 or not (1 <= nums[1] <= 12 and 1 <= nums[2] <= 31):
-            continue
-        dow = (m.group("dow") or "").strip()
-        time_part = re.sub(r"\s*:\s*", ":", (m.group("time") or "").strip())
+        gd = m.groupdict()
+        if gd.get("date"):
+            date_part = gd["date"].strip()
+            nums = [int(n) for n in re.findall(r"\d+", date_part)[:3]]
+            if len(nums) < 3 or not (1 <= nums[1] <= 12 and 1 <= nums[2] <= 31):
+                continue
+        else:
+            date_part = f"{gd['y']}-{gd['m']}-{gd['d']}"
+        dow = (gd.get("dow") or "").strip()
+        time_part = re.sub(r"\s*:\s*", ":", (gd.get("time") or "").strip())
         if time_part:
             t_nums = [int(n) for n in time_part.split(":")]
             if not (0 <= t_nums[0] <= 23 and 0 <= t_nums[1] <= 59):
@@ -207,6 +236,8 @@ def _is_separator_line(text: str) -> bool:
 def _is_table_header(text: str) -> tuple[bool, bool | None, bool]:
     """Return (is_header, unit_first, has_discount)."""
     comp = _compact(text)
+    if comp.startswith("총") or re.search(r"\d", comp):
+        return False, None, False
     hits = [k for k in _TABLE_HEADER_KEYWORDS if k in comp]
     if len(hits) < 2:
         return False, None, False
@@ -233,8 +264,10 @@ def _is_footer_line(text: str) -> bool:
 
 
 def _clean_item_name(name: str) -> str:
-    cleaned = re.sub(r"^\s*(?:\d{1,2}[.)]\s*|[*#•·]+\s*)", "", name)
+    cleaned = re.sub(r"^\s*(?:\d{1,2}[.)]\s*|(?:[*#•·△▲◇]\s*)+)", "", name)
+    # Strip leading or trailing 8-14 digit barcodes (EAN/JAN/POS item codes)
     cleaned = re.sub(r"^\s*\d{8,14}\s+", "", cleaned)
+    cleaned = re.sub(r"\s+\d{8,14}\s*$", "", cleaned)
     return cleaned.strip()
 
 
@@ -243,12 +276,27 @@ def _is_quoted_slogan(text: str) -> bool:
     return (t.startswith('"') and t.endswith('"')) or (t.startswith("'") and t.endswith("'"))
 
 
-def _extract_merchant_name(lines: list[OcrLine]) -> str:
-    # 1. Explicit label match first (e.g., "매장명: 스타벅스 강남역점")
-    for line in lines[:8]:
+def _spaced_label_regex(label: str) -> str:
+    return r"\s*".join(re.escape(ch) for ch in label)
+
+
+def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
+    # Stop scanning once the item table header or payment footer starts
+    header_limit = min(len(lines), 8)
+    for idx, line in enumerate(lines[:header_limit]):
+        is_hdr, _, _ = _is_table_header(line.text.strip())
+        if is_hdr:
+            header_limit = idx
+            break
+
+    top_lines = lines[:header_limit]
+
+    # 1. Explicit label match first (e.g., "[매장명] ...", "매 장 명 : ...", "(상호) ...")
+    for line in top_lines:
         text = line.text.strip()
         for prefix in _MERCHANT_LABEL_PREFIXES:
-            m = re.match(rf"^\s*{prefix}\s*[:：]?\s*(.+)$", text)
+            spaced = _spaced_label_regex(prefix)
+            m = re.match(rf"^\s*[\[\(【]?\s*{spaced}\s*[\]\)】]?\s*[:：]?\s*(.+)$", text)
             if m:
                 candidate = m.group(1).strip()
                 if (
@@ -256,11 +304,11 @@ def _extract_merchant_name(lines: list[OcrLine]) -> str:
                     and not _is_separator_line(candidate)
                     and not any(h in candidate for h in _ADDRESS_HINTS)
                 ):
-                    return candidate
+                    return candidate, line.avg_confidence
 
     # 2. Prefer formal store/company lines over quoted brand slogans
-    candidates: list[str] = []
-    for line in lines[:7]:
+    candidates: list[tuple[str, float]] = []
+    for line in top_lines[:7]:
         text = line.text.strip()
         comp = _compact(text)
         if not text or _is_separator_line(text):
@@ -269,25 +317,27 @@ def _extract_merchant_name(lines: list[OcrLine]) -> str:
             continue
         if any(k in comp for k in _HEADER_SKIP_KEYWORDS):
             continue
+        if any(k in comp for k in _POLICY_SKIP_KEYWORDS):
+            continue
         if any(k in comp for k in ("사업자", "대표", "전화", "tel", "주소", "본사", "매장:")):
             continue
         if any(h in text for h in _ADDRESS_HINTS):
             continue
         if re.fullmatch(r"[\d\-./:\s()]+", text):
             continue
-        candidates.append(text)
+        candidates.append((text, line.avg_confidence))
 
-    for cand in candidates:
+    for cand, conf in candidates:
         if not _is_quoted_slogan(cand) and any(
             k in cand for k in ("(주)", "주식회사", "호점", "지점", "점", "마트", "카페", "편의점")
         ):
-            return cand
+            return cand, conf
 
-    for cand in candidates:
+    for cand, conf in candidates:
         if not _is_quoted_slogan(cand):
-            return cand
+            return cand, conf
 
-    return candidates[0] if candidates else ""
+    return candidates[0] if candidates else ("", 1.0)
 
 
 def _split_line_parts(line: OcrLine) -> list[str]:
@@ -325,6 +375,11 @@ def _parse_numeric_columns(
                     return n1, n2, n3
                 if 0 < n2 <= 999:
                     return n2, n1, n3
+        # Heuristic fallback when OCR misread quantity (e.g. '1' -> '7') while unit*qty=amount is exact
+        if unit_first and n1 > 0 and n3 > 0 and n3 % n1 == 0 and 1 <= (n3 // n1) <= 999:
+            return n3 // n1, n1, n3
+        if not unit_first and n2 > 0 and n3 > 0 and n3 % n2 == 0 and 1 <= (n3 // n2) <= 999:
+            return n3 // n2, n2, n3
         if unit_first and 0 < n2 <= 999:
             return n2, n1, n3
         if not unit_first and 0 < n1 <= 999:
@@ -401,10 +456,11 @@ def _parse_single_item_line(
     trailing_nums: list[int] = []
     split_idx = len(parts)
     for idx in range(len(parts) - 1, -1, -1):
+        # Never treat an 8-14 digit bare barcode (no commas) as a price or quantity
+        if re.fullmatch(r"\d{8,14}", parts[idx]):
+            break
         val = _parse_int_token(parts[idx])
         if val is None or len(trailing_nums) >= max_cols:
-            break
-        if idx == 0 and re.fullmatch(r"\d{8,14}", parts[idx]):
             break
         trailing_nums.insert(0, val)
         split_idx = idx
@@ -470,13 +526,18 @@ class ReceiptParser:
             )
             return data
 
-        data.merchant_name = _extract_merchant_name(lines)
+        data.merchant_name, merchant_conf = _extract_merchant_name(lines)
+        field_confidences: list[float] = []
+        if data.merchant_name:
+            field_confidences.append(merchant_conf)
 
         unit_first = True
         has_discount = False
         in_footer = False
-        primary_totals: list[int] = []
-        secondary_totals: list[int] = []
+        exempt_subtotal: int | None = None
+        taxable_subtotal: int | None = None
+        primary_totals: list[tuple[int, float]] = []
+        secondary_totals: list[tuple[int, float]] = []
         footer_amounts: list[int] = []
         pending_name_line: OcrLine | None = None
 
@@ -495,11 +556,20 @@ class ReceiptParser:
                 m_biz = _BIZ_NO_RE.search(text)
                 if m_biz:
                     data.business_number = f"{m_biz.group(1)}-{m_biz.group(2)}-{m_biz.group(3)}"
+                    field_confidences.append(line.avg_confidence)
+                elif "사업자" in comp:
+                    m_compact = _BIZ_NO_COMPACT_RE.search(text)
+                    if m_compact:
+                        data.business_number = (
+                            f"{m_compact.group(1)}-{m_compact.group(2)}-{m_compact.group(3)}"
+                        )
+                        field_confidences.append(line.avg_confidence)
 
             if not data.transaction_date:
                 dt = _extract_date(text)
                 if dt:
                     data.transaction_date = dt
+                    field_confidences.append(line.avg_confidence)
 
             # 2. Table header detection (e.g., 상품명 단가 수량 금액 / 상품명 수량 할인 금액)
             is_hdr, detected_unit_first, detected_discount = _is_table_header(text)
@@ -512,27 +582,36 @@ class ReceiptParser:
                 i += 1
                 continue
 
-            def _grab_summary_amount(cur_idx: int, cur_text: str) -> tuple[int | None, int]:
+            def _grab_summary_amount(cur_idx: int, cur_text: str) -> tuple[int | None, float, int]:
                 amt = _extract_last_amount(cur_text)
                 if amt is not None:
-                    return amt, cur_idx
+                    return amt, lines[cur_idx].avg_confidence, cur_idx
                 if cur_idx + 1 < len(lines):
                     nxt_text = lines[cur_idx + 1].text.strip()
                     nxt_val = _parse_int_token(nxt_text)
                     if nxt_val is not None:
-                        return nxt_val, cur_idx + 1
-                return None, cur_idx
+                        avg_c = (lines[cur_idx].avg_confidence + lines[cur_idx + 1].avg_confidence) / 2.0
+                        return nxt_val, avg_c, cur_idx + 1
+                return None, lines[cur_idx].avg_confidence, cur_idx
 
-            # 3. Summary amounts (SUBTOTAL -> TAX -> PRIMARY TOTAL -> SECONDARY TOTAL)
+            # 3. Summary amounts (SUBTOTAL -> TAX -> SECONDARY TOTAL -> PRIMARY TOTAL)
             is_title_like = any(k in comp for k in _HEADER_SKIP_KEYWORDS) or any(
                 k in comp for k in _POLICY_SKIP_KEYWORDS
             )
 
             if not is_title_like and any(k in comp for k in _SUBTOTAL_KEYS):
                 pending_name_line = None
-                amt, i = _grab_summary_amount(i, text)
+                amt, conf, i = _grab_summary_amount(i, text)
                 if amt is not None:
-                    data.subtotal = amt
+                    if any(k in comp for k in _EXEMPT_SUBTOTAL_KEYS):
+                        exempt_subtotal = amt
+                    else:
+                        taxable_subtotal = amt
+                    if exempt_subtotal is not None and taxable_subtotal is not None:
+                        data.subtotal = exempt_subtotal + taxable_subtotal
+                    else:
+                        data.subtotal = amt
+                    field_confidences.append(conf)
                     footer_amounts.append(amt)
                     in_footer = True
                 elif i >= 4 or data.items:
@@ -544,9 +623,10 @@ class ReceiptParser:
                 any(k in comp for k in _TAX_KEYS) or _FUZZY_TAX_RE.search(comp)
             ):
                 pending_name_line = None
-                amt, i = _grab_summary_amount(i, text)
+                amt, conf, i = _grab_summary_amount(i, text)
                 if amt is not None:
                     data.tax = amt
+                    field_confidences.append(conf)
                     footer_amounts.append(amt)
                     in_footer = True
                 elif i >= 4 or data.items:
@@ -556,9 +636,9 @@ class ReceiptParser:
 
             if not is_title_like and any(k in comp for k in _SECONDARY_TOTAL_KEYS):
                 pending_name_line = None
-                amt, i = _grab_summary_amount(i, text)
+                amt, conf, i = _grab_summary_amount(i, text)
                 if amt is not None and abs(amt) >= 100:
-                    secondary_totals.append(amt)
+                    secondary_totals.append((amt, conf))
                     footer_amounts.append(amt)
                     in_footer = True
                 elif data.items or primary_totals:
@@ -568,9 +648,9 @@ class ReceiptParser:
 
             if not is_title_like and any(k in comp for k in _PRIMARY_TOTAL_KEYS):
                 pending_name_line = None
-                amt, i = _grab_summary_amount(i, text)
+                amt, conf, i = _grab_summary_amount(i, text)
                 if amt is not None:
-                    primary_totals.append(amt)
+                    primary_totals.append((amt, conf))
                     footer_amounts.append(amt)
                     in_footer = True
                 elif i >= 4 or data.items:
@@ -654,22 +734,39 @@ class ReceiptParser:
 
             i += 1
 
-        # 5. Select best total_amount (prefer exact match to items_sum, then primary total)
+        # 5. Select best total_amount using arithmetic agreement & OCR confidence
         items_sum = sum(item.amount for item in data.items)
-        if primary_totals:
-            if items_sum > 0 and items_sum in primary_totals:
-                data.total_amount = items_sum
-            else:
-                data.total_amount = primary_totals[-1]
-        elif secondary_totals:
-            if items_sum > 0 and items_sum in secondary_totals:
-                data.total_amount = items_sum
-            else:
-                data.total_amount = secondary_totals[0]
-        elif data.subtotal is not None and data.tax is not None:
-            data.total_amount = data.subtotal + data.tax
+        tax_sum = (
+            (data.subtotal + data.tax)
+            if (data.subtotal is not None and data.tax is not None)
+            else None
+        )
 
-        # 6. Recover tax/subtotal via exact arithmetic if watermark corrupted one label
+        def _pick_best_total(candidates: list[tuple[int, float]]) -> tuple[int, float] | None:
+            if not candidates:
+                return None
+            # Ignore garbled 0 totals when positive candidates exist
+            positive = [(a, c) for a, c in candidates if a != 0]
+            pool = positive if positive else candidates
+            if items_sum > 0:
+                matched = [(a, c) for a, c in pool if a == items_sum]
+                if matched:
+                    return max(matched, key=lambda x: x[1])
+            if tax_sum is not None and tax_sum > 0:
+                matched = [(a, c) for a, c in pool if a == tax_sum]
+                if matched:
+                    return max(matched, key=lambda x: x[1])
+            # Otherwise prefer highest OCR confidence (protects against garbled bold lines)
+            return max(pool, key=lambda x: x[1])
+
+        picked_total = _pick_best_total(primary_totals) or _pick_best_total(secondary_totals)
+        if picked_total is not None:
+            data.total_amount = picked_total[0]
+            field_confidences.append(picked_total[1])
+        elif tax_sum is not None:
+            data.total_amount = tax_sum
+
+        # 6. Recover tax/subtotal via exact arithmetic if noise corrupted one label
         if data.total_amount is not None:
             if data.subtotal is not None and data.tax is None:
                 diff_vat = data.total_amount - data.subtotal
@@ -682,22 +779,34 @@ class ReceiptParser:
                 if cand_sub > 0 and cand_sub in footer_amounts:
                     data.subtotal = cand_sub
 
-        data.validation = self._validate(data, lines)
+        data.validation = self._validate(data, lines, field_confidences)
         return data
 
-    def _validate(self, data: ReceiptData, lines: list[OcrLine]) -> ReceiptValidation:
+    def _validate(
+        self,
+        data: ReceiptData,
+        lines: list[OcrLine],
+        field_confidences: list[float] | None = None,
+    ) -> ReceiptValidation:
         items_sum = sum(item.amount for item in data.items)
         warnings: list[str] = []
-
-        has_low_conf = any(
-            line.avg_confidence < self.low_confidence_threshold for line in lines
-        )
-        if has_low_conf:
-            warnings.append("Low OCR confidence detected on one or more lines.")
 
         expected_total = data.total_amount
         if expected_total is None and data.subtotal is not None:
             expected_total = data.subtotal + (data.tax or 0)
+
+        diff = (expected_total - items_sum) if expected_total is not None else 0
+        is_balanced = expected_total is not None and diff == 0
+
+        # Evaluate OCR confidence on extracted accounting fields & items first;
+        # only include decorative/unparsed raw lines when arithmetic is unbalanced.
+        checked_confs = list(field_confidences or []) + [item.confidence for item in data.items]
+        if not is_balanced or not checked_confs:
+            checked_confs.extend(line.avg_confidence for line in lines)
+
+        has_low_conf = any(conf < self.low_confidence_threshold for conf in checked_confs)
+        if has_low_conf:
+            warnings.append("Low OCR confidence detected on one or more extracted fields.")
 
         if expected_total is None:
             warnings.append("Total amount could not be detected.")
@@ -710,8 +819,6 @@ class ReceiptParser:
                 warnings=warnings,
             )
 
-        diff = expected_total - items_sum
-        is_balanced = diff == 0
         if not is_balanced and data.items:
             warnings.append(
                 f"Items sum ({items_sum:,}) differs from total ({expected_total:,}) by {diff:,}."
