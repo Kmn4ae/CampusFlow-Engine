@@ -16,6 +16,7 @@ class EngineConfig:
     text_det_unclip_ratio: float = 1.6
     max_image_side: int = 1600
     auto_crop_receipt: bool = True
+    normalize_lighting: bool = True
     enhance_contrast: bool = False
     pdf_dpi: int = 200
     line_y_tolerance_ratio: float = 0.6

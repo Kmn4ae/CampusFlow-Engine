@@ -15,11 +15,12 @@ class ReceiptReviewApp:
         self.root.geometry("1100x700")
 
         self.auto_crop_var = tk.BooleanVar(value=True)
+        self.lighting_var = tk.BooleanVar(value=True)
         self.enhance_var = tk.BooleanVar(value=False)
         self.unwarp_var = tk.BooleanVar(value=False)
         self.doc_ori_var = tk.BooleanVar(value=False)
 
-        self._engine_cache_key: tuple[bool, bool, bool, bool] | None = None
+        self._engine_cache_key: tuple[bool, bool, bool, bool, bool] | None = None
         self.engine: ReceiptOcrEngine | None = None
         self.current_file: Path | None = None
         self.current_receipt: ReceiptData | None = None
@@ -30,6 +31,7 @@ class ReceiptReviewApp:
     def _get_engine(self) -> ReceiptOcrEngine:
         key = (
             self.auto_crop_var.get(),
+            self.lighting_var.get(),
             self.enhance_var.get(),
             self.unwarp_var.get(),
             self.doc_ori_var.get(),
@@ -37,9 +39,10 @@ class ReceiptReviewApp:
         if self.engine is None or self._engine_cache_key != key:
             cfg = EngineConfig(
                 auto_crop_receipt=key[0],
-                enhance_contrast=key[1],
-                use_doc_unwarping=key[2],
-                use_doc_orientation_classify=key[3],
+                normalize_lighting=key[1],
+                enhance_contrast=key[2],
+                use_doc_unwarping=key[3],
+                use_doc_orientation_classify=key[4],
             )
             self.engine = ReceiptOcrEngine(cfg)
             self._engine_cache_key = key
@@ -58,7 +61,10 @@ class ReceiptReviewApp:
         tk.Checkbutton(top, text="배경 자동 크롭", variable=self.auto_crop_var).pack(
             side="left", padx=4
         )
-        tk.Checkbutton(top, text="대비 보정(흐린 사진)", variable=self.enhance_var).pack(
+        tk.Checkbutton(top, text="그림자 보정", variable=self.lighting_var).pack(
+            side="left", padx=4
+        )
+        tk.Checkbutton(top, text="대비 보정", variable=self.enhance_var).pack(
             side="left", padx=4
         )
         tk.Checkbutton(top, text="구김 펴기(Unwarp)", variable=self.unwarp_var).pack(

@@ -75,6 +75,17 @@ def _auto_crop_receipt_bgr(bgr: np.ndarray) -> np.ndarray:
     return bgr
 
 
+def _normalize_lighting_bgr(bgr: np.ndarray) -> np.ndarray:
+    """Remove uneven lighting/finger shadows by normalizing against local paper background."""
+    try:
+        import cv2
+
+        bg = cv2.GaussianBlur(bgr, (0, 0), sigmaX=31)
+        return cv2.divide(bgr, np.maximum(bg, 1), scale=255)
+    except Exception:
+        return bgr
+
+
 def _enhance_bgr_contrast(bgr: np.ndarray) -> np.ndarray:
     """Apply gentle LAB CLAHE contrast enhancement for faint thermal receipts."""
     try:
@@ -95,6 +106,7 @@ def _pil_to_bgr_array(
     *,
     max_side: int,
     auto_crop_receipt: bool = True,
+    normalize_lighting: bool = True,
     enhance_contrast: bool = False,
 ) -> np.ndarray:
     """Convert PIL image to BGR uint8 ndarray (PaddleX/OpenCV expected format)."""
@@ -104,6 +116,8 @@ def _pil_to_bgr_array(
     if auto_crop_receipt:
         bgr = _auto_crop_receipt_bgr(bgr)
     bgr = _resize_bgr(bgr, max_side=max_side)
+    if normalize_lighting:
+        bgr = _normalize_lighting_bgr(bgr)
     if enhance_contrast:
         bgr = _enhance_bgr_contrast(bgr)
     return bgr
@@ -181,6 +195,7 @@ def load_images(
     max_side: int = 1600,
     pdf_dpi: int = 200,
     auto_crop_receipt: bool = True,
+    normalize_lighting: bool = True,
     enhance_contrast: bool = False,
 ) -> list[np.ndarray]:
     """Load an image or PDF from a path or raw bytes into BGR numpy arrays.
@@ -192,6 +207,7 @@ def load_images(
         max_side: Maximum pixel length for the longer image side.
         pdf_dpi: DPI used when rasterizing PDF pages.
         auto_crop_receipt: Auto-crop bright receipt paper from darker desk background.
+        normalize_lighting: Normalize uneven shadows/lighting on photographed receipts.
         enhance_contrast: Apply gentle LAB CLAHE enhancement for faint photos.
 
     Returns:
@@ -214,6 +230,7 @@ def load_images(
                     img,
                     max_side=max_side,
                     auto_crop_receipt=auto_crop_receipt,
+                    normalize_lighting=normalize_lighting,
                     enhance_contrast=enhance_contrast,
                 )
             ]
@@ -233,6 +250,7 @@ def load_images(
                     img,
                     max_side=max_side,
                     auto_crop_receipt=auto_crop_receipt,
+                    normalize_lighting=normalize_lighting,
                     enhance_contrast=enhance_contrast,
                 )
             ]
