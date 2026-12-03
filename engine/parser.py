@@ -1,32 +1,145 @@
 import re
 
-from .schemas import LineItem, OcrLine, ReceiptData, ReceiptValidation
+from .schemas import BoundingBox, LineItem, OcrLine, ReceiptData, ReceiptValidation
 
-_BIZ_NO_RE = re.compile(r"\b(\d{3}-\d{2}-\d{5})\b")
-_DATE_RE = re.compile(
-    r"(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?)"
+_BIZ_NO_RE = re.compile(r"(\d{3})\s*-\s*(\d{2})\s*-\s*(\d{5})")
+_DATE_TIME_PATTERNS = (
+    # 2026.11.28 17:11:37, 2026.11.2817:11:37, 2026.11.28_17:12:20, 2026-12-03(목) 14:25
+    re.compile(
+        r"(?P<date>(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2})"
+        r"(?P<dow>\s*\([월화수목금토일]\))?"
+        r"(?:[\s_]*(?P<time>\d{1,2}:\d{2}(?::\d{2})?))?"
+    ),
+    # 2026년 12월 03일 14:25
+    re.compile(
+        r"(?P<date>(?:19|20)\d{2}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일)"
+        r"(?P<dow>\s*\([월화수목금토일]\))?"
+        r"(?:[\s_]*(?P<time>\d{1,2}:\d{2}(?::\d{2})?))?"
+    ),
+    # 2-digit year: 26/12/03 14:25:11 or 26-12-03(목) 15:10
+    re.compile(
+        r"(?<!\d)(?P<date>\d{2}[-/.]\d{1,2}[-/.]\d{1,2})"
+        r"(?P<dow>\s*\([월화수목금토일]\))?"
+        r"(?:[\s_]*(?P<time>\d{1,2}:\d{2}(?::\d{2})?))?"
+    ),
 )
 _AMOUNT_RE = re.compile(r"(-?\d{1,3}(?:,\d{3})+|-?\d+)")
 
-_SUBTOTAL_KEYS = ("공급가", "과세물품", "물품가액", "소계", "subtotal")
-_TAX_KEYS = ("부가세", "세액", "vat", "tax")
-_TOTAL_KEYS = ("합계", "총액", "결제금액", "승인금액", "청구금액", "받을금액", "total")
-_ITEM_STOP_KEYS = _SUBTOTAL_KEYS + _TAX_KEYS + _TOTAL_KEYS + (
+# Compact (whitespace-stripped) lowercase keywords
+_MERCHANT_LABEL_PREFIXES = ("가맹점명", "가맹점", "매장명", "점포명", "상호명", "상호", "업소명")
+_ADDRESS_HINTS = ("광역시", "특별시", "자치시", "경기도", "강원", "충청", "전라", "경상", "제주", "대로", "로 ", "길 ")
+_HEADER_SKIP_KEYWORDS = (
+    "영수증",
+    "매출전표",
+    "거래명세",
+    "고객용",
+    "가맹점용",
+    "매장용",
+    "보관용",
+    "신용카드",
+    "현금영수증",
+    "주문번호",
+    "대기번호",
+    "pos",
+    "receipt",
+)
+_TABLE_HEADER_KEYWORDS = ("상품명", "품명", "품목", "메뉴", "단가", "수량", "금액")
+
+# Checked BEFORE tax & total so "과세 합계", "부가세 과세물품가액" map to subtotal!
+_SUBTOTAL_KEYS = (
+    "과세물품가액",
+    "과세물품",
+    "과세합계",
+    "관세합계",  # common OCR confusion on watermarked thermal paper
+    "면세합계",
+    "과세금액",
+    "과세매출",
+    "과세표준",
+    "면세물품",
+    "면세금액",
+    "물품가액",
+    "공급가액",
+    "공급가",
+    "소계",
+    "subtotal",
+)
+_TAX_KEYS = ("부가가치세", "부가세", "세액", "vat", "tax")
+_FUZZY_TAX_RE = re.compile(r"[부북].{0,2}가.{0,2}세")
+
+_PRIMARY_TOTAL_KEYS = (
+    "판매합계",
+    "매출합계",
+    "총합계",
+    "합계금액",
+    "총결제금액",
+    "결제할금액",
+    "결제금액",
+    "청구금액",
+    "받을금액",
+    "영수금액",
+    "총액",
+    "합계",
+    "total",
+)
+_SECONDARY_TOTAL_KEYS = (
+    "승인금액",
+    "카드/간편결제",
+    "카드간편결제",
+    "간편결제",
+    "신용카드",
+    "카드결제",
+    "체크카드",
+    "현금결제",
+    "적립대상결제금액",
+)
+_FOOTER_STOP_KEYS = (
+    _SUBTOTAL_KEYS
+    + _TAX_KEYS
+    + _PRIMARY_TOTAL_KEYS
+    + _SECONDARY_TOTAL_KEYS
+    + ("거스름", "승인번호", "증인번호", "카드번호", "할부", "매입사", "포인트", "적립", "멤버십")
+)
+_META_SKIP_KEYS = (
     "사업자",
+    "대표자",
     "대표",
     "전화",
+    "tel",
+    "fax",
     "주소",
+    "본사",
+    "일시",
+    "거래일",
+    "판매일",
+    "출력일",
+    "매장명",
+    "가맹점",
+    "상호",
+    "점포명",
+    "pos",
+    "p0s",
+    "계산원",
+    "담당",
     "승인번호",
+    "증인번호",
     "카드번호",
-    "거스름",
-    "현금",
-    "신용카드",
+    "영수증번호",
+    "주문번호",
+    "교환/환불",
+    "인증기업",
 )
 
 
-def _parse_int(text: str) -> int | None:
-    cleaned = text.replace(",", "").strip()
-    if not cleaned:
+def _compact(text: str) -> str:
+    return re.sub(r"[\s.·•]+", "", text).lower()
+
+
+def _parse_int_token(token: str) -> int | None:
+    cleaned = token.strip()
+    cleaned = re.sub(r"^[￦₩\\]+", "", cleaned)
+    cleaned = re.sub(r"[원개EAea*#]+$", "", cleaned)
+    cleaned = cleaned.replace(",", "").strip()
+    if not cleaned or not re.fullmatch(r"-?\d+", cleaned):
         return None
     try:
         return int(cleaned)
@@ -35,75 +148,259 @@ def _parse_int(text: str) -> int | None:
 
 
 def _extract_last_amount(text: str) -> int | None:
-    matches = _AMOUNT_RE.findall(text)
+    cleaned = re.sub(r"(\d)\s*원", r"\1", text)
+    matches = _AMOUNT_RE.findall(cleaned)
     if not matches:
         return None
-    return _parse_int(matches[-1])
+    return _parse_int_token(matches[-1])
 
 
-def _looks_like_metadata_line(text: str) -> bool:
-    lowered = text.lower()
-    return any(key in lowered for key in _ITEM_STOP_KEYS) or bool(
-        _BIZ_NO_RE.search(text) or _DATE_RE.search(text)
+def _extract_date(text: str) -> str | None:
+    for pattern in _DATE_TIME_PATTERNS:
+        m = pattern.search(text)
+        if not m:
+            continue
+        date_part = m.group("date").strip()
+        nums = [int(n) for n in re.findall(r"\d+", date_part)[:3]]
+        if len(nums) < 3 or not (1 <= nums[1] <= 12 and 1 <= nums[2] <= 31):
+            continue
+        dow = (m.group("dow") or "").strip()
+        time_part = (m.group("time") or "").strip()
+        if time_part:
+            t_nums = [int(n) for n in time_part.split(":")]
+            if not (0 <= t_nums[0] <= 23 and 0 <= t_nums[1] <= 59):
+                time_part = ""
+        result = date_part + dow
+        if time_part:
+            result = f"{result} {time_part}"
+        return result
+    return None
+
+
+def _is_separator_line(text: str) -> bool:
+    stripped = re.sub(r"\s+", "", text)
+    return not stripped or bool(re.fullmatch(r"[-=_*~.·•+|/\\]+", stripped))
+
+
+def _is_table_header(text: str) -> tuple[bool, bool | None]:
+    """Return (is_header, unit_first) where unit_first=True if 단가 precedes 수량."""
+    comp = _compact(text)
+    hits = [k for k in _TABLE_HEADER_KEYWORDS if k in comp]
+    if len(hits) < 2:
+        return False, None
+    unit_idx = comp.find("단가")
+    qty_idx = comp.find("수량")
+    if unit_idx != -1 and qty_idx != -1:
+        return True, unit_idx < qty_idx
+    return True, None
+
+
+def _is_meta_line(text: str) -> bool:
+    comp = _compact(text)
+    if _is_separator_line(text):
+        return True
+    if _BIZ_NO_RE.search(text) or _extract_date(text):
+        return True
+    return any(k in comp for k in _META_SKIP_KEYS)
+
+
+def _is_footer_line(text: str) -> bool:
+    comp = _compact(text)
+    return any(k in comp for k in _FOOTER_STOP_KEYS) or bool(_FUZZY_TAX_RE.search(comp))
+
+
+def _clean_item_name(name: str) -> str:
+    cleaned = re.sub(r"^\s*(?:\d{1,2}[.)]\s*|[*#•·]+\s*)", "", name)
+    cleaned = re.sub(r"^\s*\d{8,14}\s+", "", cleaned)
+    return cleaned.strip()
+
+
+def _is_quoted_slogan(text: str) -> bool:
+    t = text.strip()
+    return (t.startswith('"') and t.endswith('"')) or (t.startswith("'") and t.endswith("'"))
+
+
+def _extract_merchant_name(lines: list[OcrLine]) -> str:
+    # 1. Explicit label match first (e.g., "매장명: 스타벅스 강남역점")
+    for line in lines[:8]:
+        text = line.text.strip()
+        for prefix in _MERCHANT_LABEL_PREFIXES:
+            m = re.match(rf"^\s*{prefix}\s*[:：]?\s*(.+)$", text)
+            if m:
+                candidate = m.group(1).strip()
+                if (
+                    candidate
+                    and not _is_separator_line(candidate)
+                    and not any(h in candidate for h in _ADDRESS_HINTS)
+                ):
+                    return candidate
+
+    # 2. Prefer formal store/company lines (e.g., "(주)아성다이소_인천송도1호점")
+    candidates: list[str] = []
+    for line in lines[:7]:
+        text = line.text.strip()
+        comp = _compact(text)
+        if not text or _is_separator_line(text):
+            continue
+        if _BIZ_NO_RE.search(text) or _extract_date(text):
+            continue
+        if any(k in comp for k in _HEADER_SKIP_KEYWORDS):
+            continue
+        if any(k in comp for k in ("사업자", "대표", "전화", "tel", "주소", "본사", "매장:")):
+            continue
+        if any(h in text for h in _ADDRESS_HINTS):
+            continue
+        if re.fullmatch(r"[\d\-./:\s()]+", text):
+            continue
+        candidates.append(text)
+
+    for cand in candidates:
+        if not _is_quoted_slogan(cand) and any(
+            k in cand for k in ("(주)", "주식회사", "호점", "지점", "점", "마트", "카페", "편의점")
+        ):
+            return cand
+
+    for cand in candidates:
+        if not _is_quoted_slogan(cand):
+            return cand
+
+    return candidates[0] if candidates else ""
+
+
+def _split_line_parts(line: OcrLine) -> list[str]:
+    parts: list[str] = []
+    for tok in line.tokens:
+        for piece in tok.text.strip().split():
+            if piece:
+                parts.append(piece)
+    return parts
+
+
+def _parse_numeric_columns(
+    nums: list[int],
+    *,
+    unit_first: bool,
+) -> tuple[int, int | None, int] | None:
+    """Given 1-3 trailing integer columns, infer (quantity, unit_price, amount)."""
+    if len(nums) >= 3:
+        n1, n2, n3 = nums[-3], nums[-2], nums[-1]
+        if n1 * n2 == n3 and n3 != 0:
+            if unit_first:
+                if 0 < n2 <= 999:
+                    return n2, n1, n3
+                if 0 < n1 <= 999:
+                    return n1, n2, n3
+            else:
+                if 0 < n1 <= 999:
+                    return n1, n2, n3
+                if 0 < n2 <= 999:
+                    return n2, n1, n3
+        if unit_first and 0 < n2 <= 999:
+            return n2, n1, n3
+        if not unit_first and 0 < n1 <= 999:
+            return n1, n2, n3
+        return 1, n1, n3
+
+    if len(nums) == 2:
+        n1, n2 = nums[0], nums[1]
+        if 0 < n1 <= 999 and (abs(n2) >= n1 or (n1 != 0 and n2 % n1 == 0)):
+            return n1, n2 // n1, n2
+        if n1 == n2:
+            return 1, n1, n2
+        if 0 < n2 <= 999:
+            return n2, n1, n1 * n2
+        return 1, n1, n2
+
+    if len(nums) == 1:
+        amt = nums[0]
+        return 1, amt, amt
+
+    return None
+
+
+def _parse_numbers_only_line(
+    line: OcrLine,
+    *,
+    unit_first: bool,
+) -> tuple[int, int | None, int] | None:
+    """Parse a continuation line like '4,500  2  9,000' or '8801234567890  4,500  1  4,500'."""
+    parts = _split_line_parts(line)
+    if not parts:
+        return None
+    # Ignore bracketed product codes like '[1065598]'
+    if len(parts) == 1 and re.fullmatch(r"\[\d+\]", parts[0]):
+        return None
+    if len(parts) >= 2 and re.fullmatch(r"\d{8,14}", parts[0]):
+        parts = parts[1:]
+
+    nums: list[int] = []
+    for p in parts:
+        val = _parse_int_token(p)
+        if val is None:
+            return None
+        nums.append(val)
+
+    if len(nums) < 2 and abs(nums[0]) < 100:
+        return None
+    return _parse_numeric_columns(nums, unit_first=unit_first)
+
+
+def _parse_single_item_line(
+    line: OcrLine,
+    *,
+    unit_first: bool,
+) -> LineItem | None:
+    parts = _split_line_parts(line)
+    if len(parts) < 2:
+        return None
+
+    trailing_nums: list[int] = []
+    split_idx = len(parts)
+    for idx in range(len(parts) - 1, -1, -1):
+        val = _parse_int_token(parts[idx])
+        if val is None or len(trailing_nums) >= 3:
+            break
+        if idx == 0 and re.fullmatch(r"\d{8,14}", parts[idx]):
+            break
+        trailing_nums.insert(0, val)
+        split_idx = idx
+
+    if not trailing_nums:
+        return None
+
+    raw_name = " ".join(parts[:split_idx]).strip()
+    name = _clean_item_name(raw_name)
+    if not name or re.fullmatch(r"[\d\-./:\s\[\]()]+", name):
+        return None
+
+    if len(trailing_nums) == 1:
+        last_part = parts[-1]
+        if "," not in last_part and abs(trailing_nums[0]) < 100:
+            return None
+
+    parsed_cols = _parse_numeric_columns(trailing_nums, unit_first=unit_first)
+    if parsed_cols is None:
+        return None
+    qty, unit_price, amount = parsed_cols
+
+    return LineItem(
+        name=name,
+        quantity=qty,
+        unit_price=unit_price,
+        amount=amount,
+        confidence=line.avg_confidence,
+        raw_line=line.text.strip(),
+        bbox=line.bbox,
     )
 
 
-def _parse_item_line(line: OcrLine) -> LineItem | None:
-    text = line.text.strip()
-    if not text or _looks_like_metadata_line(text):
-        return None
-
-    # Pattern 1: "상품명  수량  단가  금액" or "상품명  수량  금액"
-    tokens = line.tokens
-    if len(tokens) >= 3:
-        last_num = _parse_int(tokens[-1].text)
-        prev_num = _parse_int(tokens[-2].text)
-        if last_num is not None and prev_num is not None:
-            # Check if there's also a unit price before amount
-            if len(tokens) >= 4:
-                qty_cand = _parse_int(tokens[-3].text)
-                if qty_cand is not None and 0 < qty_cand <= 999 and qty_cand * prev_num == last_num:
-                    name = " ".join(t.text for t in tokens[:-3]).strip()
-                    if name:
-                        return LineItem(
-                            name=name,
-                            quantity=qty_cand,
-                            unit_price=prev_num,
-                            amount=last_num,
-                            confidence=line.avg_confidence,
-                            raw_line=text,
-                            bbox=line.bbox,
-                        )
-            if 0 < prev_num <= 999:
-                name = " ".join(t.text for t in tokens[:-2]).strip()
-                if name:
-                    return LineItem(
-                        name=name,
-                        quantity=prev_num,
-                        unit_price=last_num // prev_num if prev_num else None,
-                        amount=last_num,
-                        confidence=line.avg_confidence,
-                        raw_line=text,
-                        bbox=line.bbox,
-                    )
-
-    # Pattern 2: single line ending with amount, e.g. "아메리카노(ICE) 4,500"
-    m = re.match(r"^(.+?)\s+(-?\d{1,3}(?:,\d{3})+|-?\d{3,})$", text)
-    if m:
-        name = m.group(1).strip()
-        amount = _parse_int(m.group(2))
-        if name and amount is not None and not name.isdigit():
-            return LineItem(
-                name=name,
-                quantity=1,
-                unit_price=amount,
-                amount=amount,
-                confidence=line.avg_confidence,
-                raw_line=text,
-                bbox=line.bbox,
-            )
-
-    return None
+def _merge_bboxes(a: BoundingBox, b: BoundingBox) -> BoundingBox:
+    return BoundingBox(
+        x1=min(a.x1, b.x1),
+        y1=min(a.y1, b.y1),
+        x2=max(a.x2, b.x2),
+        y2=max(a.y2, b.y2),
+    )
 
 
 class ReceiptParser:
@@ -125,48 +422,204 @@ class ReceiptParser:
             )
             return data
 
-        # Merchant name heuristic: first non-empty line without digits-only content
-        for line in lines[:5]:
-            txt = line.text.strip()
-            if txt and not txt.replace("-", "").isdigit() and "영수증" not in txt:
-                data.merchant_name = txt
-                break
+        data.merchant_name = _extract_merchant_name(lines)
 
-        for line in lines:
+        unit_first = True
+        in_footer = False
+        primary_totals: list[int] = []
+        secondary_totals: list[int] = []
+        footer_amounts: list[int] = []
+        pending_name_line: OcrLine | None = None
+
+        i = 0
+        while i < len(lines):
+            line = lines[i]
             text = line.text.strip()
-            lowered = text.lower()
+            comp = _compact(text)
 
+            if not text or _is_separator_line(text):
+                i += 1
+                continue
+
+            # 1. Business registration number & transaction date (anywhere)
             if not data.business_number:
                 m_biz = _BIZ_NO_RE.search(text)
                 if m_biz:
-                    data.business_number = m_biz.group(1)
+                    data.business_number = f"{m_biz.group(1)}-{m_biz.group(2)}-{m_biz.group(3)}"
 
             if not data.transaction_date:
-                m_date = _DATE_RE.search(text)
-                if m_date:
-                    data.transaction_date = m_date.group(1)
+                dt = _extract_date(text)
+                if dt:
+                    data.transaction_date = dt
 
-            if any(k in lowered for k in _TOTAL_KEYS):
-                amt = _extract_last_amount(text)
-                if amt is not None:
-                    data.total_amount = amt
+            # 2. Table header detection (e.g., 상품명 단가 수량 금액)
+            is_hdr, detected_unit_first = _is_table_header(text)
+            if is_hdr:
+                if detected_unit_first is not None:
+                    unit_first = detected_unit_first
+                pending_name_line = None
+                i += 1
                 continue
 
-            if any(k in lowered for k in _TAX_KEYS):
-                amt = _extract_last_amount(text)
+            def _grab_summary_amount(cur_idx: int, cur_text: str) -> tuple[int | None, int]:
+                amt = _extract_last_amount(cur_text)
                 if amt is not None:
-                    data.tax = amt
-                continue
+                    return amt, cur_idx
+                if cur_idx + 1 < len(lines):
+                    nxt_text = lines[cur_idx + 1].text.strip()
+                    nxt_val = _parse_int_token(nxt_text)
+                    if nxt_val is not None:
+                        return nxt_val, cur_idx + 1
+                return None, cur_idx
 
-            if any(k in lowered for k in _SUBTOTAL_KEYS):
-                amt = _extract_last_amount(text)
+            # 3. Summary amounts (SUBTOTAL -> TAX -> PRIMARY TOTAL -> SECONDARY TOTAL)
+            is_title_like = any(k in comp for k in _HEADER_SKIP_KEYWORDS)
+
+            if not is_title_like and any(k in comp for k in _SUBTOTAL_KEYS):
+                pending_name_line = None
+                amt, i = _grab_summary_amount(i, text)
                 if amt is not None:
                     data.subtotal = amt
+                    footer_amounts.append(amt)
+                    in_footer = True
+                elif i >= 4 or data.items:
+                    in_footer = True
+                i += 1
                 continue
 
-            item = _parse_item_line(line)
-            if item is not None:
-                data.items.append(item)
+            if not is_title_like and (
+                any(k in comp for k in _TAX_KEYS) or _FUZZY_TAX_RE.search(comp)
+            ):
+                pending_name_line = None
+                amt, i = _grab_summary_amount(i, text)
+                if amt is not None:
+                    data.tax = amt
+                    footer_amounts.append(amt)
+                    in_footer = True
+                elif i >= 4 or data.items:
+                    in_footer = True
+                i += 1
+                continue
+
+            if not is_title_like and any(k in comp for k in _SECONDARY_TOTAL_KEYS):
+                pending_name_line = None
+                amt, i = _grab_summary_amount(i, text)
+                if amt is not None:
+                    secondary_totals.append(amt)
+                    footer_amounts.append(amt)
+                    in_footer = True
+                elif data.items or primary_totals:
+                    in_footer = True
+                i += 1
+                continue
+
+            if not is_title_like and any(k in comp for k in _PRIMARY_TOTAL_KEYS):
+                pending_name_line = None
+                amt, i = _grab_summary_amount(i, text)
+                if amt is not None:
+                    primary_totals.append(amt)
+                    footer_amounts.append(amt)
+                    in_footer = True
+                elif i >= 4 or data.items:
+                    in_footer = True
+                i += 1
+                continue
+
+            if not is_title_like and _is_footer_line(text) and (data.items or primary_totals):
+                in_footer = True
+                pending_name_line = None
+                amt = _extract_last_amount(text)
+                if amt is not None:
+                    footer_amounts.append(amt)
+                i += 1
+                continue
+
+            if in_footer:
+                amt = _extract_last_amount(text)
+                if amt is not None:
+                    footer_amounts.append(amt)
+                i += 1
+                continue
+
+            # 4. Line-item parsing (only before footer starts)
+            if not _is_meta_line(text):
+                if pending_name_line is not None:
+                    num_cols = _parse_numbers_only_line(line, unit_first=unit_first)
+                    if num_cols is not None:
+                        qty, unit_price, amount = num_cols
+                        item_name = _clean_item_name(pending_name_line.text)
+                        if item_name:
+                            data.items.append(
+                                LineItem(
+                                    name=item_name,
+                                    quantity=qty,
+                                    unit_price=unit_price,
+                                    amount=amount,
+                                    confidence=(
+                                        pending_name_line.avg_confidence + line.avg_confidence
+                                    )
+                                    / 2.0,
+                                    raw_line=f"{pending_name_line.text.strip()} | {text}",
+                                    bbox=_merge_bboxes(pending_name_line.bbox, line.bbox),
+                                )
+                            )
+                            pending_name_line = None
+                            i += 1
+                            continue
+
+                item = _parse_single_item_line(line, unit_first=unit_first)
+                if item is not None:
+                    data.items.append(item)
+                    pending_name_line = None
+                    i += 1
+                    continue
+
+                # Skip bracketed item codes like [1065598]
+                if re.fullmatch(r"\[\d+\]", text):
+                    pending_name_line = None
+                    i += 1
+                    continue
+
+                cleaned_cand = _clean_item_name(text)
+                if (
+                    cleaned_cand
+                    and cleaned_cand != data.merchant_name
+                    and not any(k in comp for k in _HEADER_SKIP_KEYWORDS)
+                    and not re.fullmatch(r"[\d\-./:\s\[\]()]+", cleaned_cand)
+                ):
+                    pending_name_line = line
+                else:
+                    pending_name_line = None
+
+            i += 1
+
+        # 5. Select best total_amount (prefer exact match to items_sum, then primary total)
+        items_sum = sum(item.amount for item in data.items)
+        if primary_totals:
+            if items_sum > 0 and items_sum in primary_totals:
+                data.total_amount = items_sum
+            else:
+                data.total_amount = primary_totals[-1]
+        elif secondary_totals:
+            if items_sum > 0 and items_sum in secondary_totals:
+                data.total_amount = items_sum
+            else:
+                data.total_amount = secondary_totals[0]
+        elif data.subtotal is not None and data.tax is not None:
+            data.total_amount = data.subtotal + data.tax
+
+        # 6. Recover tax/subtotal via exact arithmetic if watermark corrupted one label
+        if data.total_amount is not None:
+            if data.subtotal is not None and data.tax is None:
+                diff_vat = data.total_amount - data.subtotal
+                if 0 < diff_vat <= int(data.subtotal * 0.2) and (
+                    diff_vat in footer_amounts or abs(diff_vat - round(data.total_amount / 11)) <= 5
+                ):
+                    data.tax = diff_vat
+            elif data.tax is not None and data.subtotal is None:
+                cand_sub = data.total_amount - data.tax
+                if cand_sub > 0 and cand_sub in footer_amounts:
+                    data.subtotal = cand_sub
 
         data.validation = self._validate(data, lines)
         return data
@@ -199,7 +652,9 @@ class ReceiptParser:
         diff = expected_total - items_sum
         is_balanced = diff == 0
         if not is_balanced and data.items:
-            warnings.append(f"Items sum ({items_sum:,}) differs from total ({expected_total:,}) by {diff:,}.")
+            warnings.append(
+                f"Items sum ({items_sum:,}) differs from total ({expected_total:,}) by {diff:,}."
+            )
 
         return ReceiptValidation(
             items_sum=items_sum,

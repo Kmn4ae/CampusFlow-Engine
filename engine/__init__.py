@@ -30,6 +30,8 @@ class ReceiptOcrEngine:
             source,
             max_side=self.config.max_image_side,
             pdf_dpi=self.config.pdf_dpi,
+            auto_crop_receipt=self.config.auto_crop_receipt,
+            enhance_contrast=self.config.enhance_contrast,
         )
         lines = self.backend.recognize_pages(pages)
         return self.parser.parse(lines)

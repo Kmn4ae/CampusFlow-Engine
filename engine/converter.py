@@ -6,20 +6,107 @@ import numpy as np
 from PIL import Image, ImageOps
 
 
-def _resize_image(img: Image.Image, max_side: int) -> Image.Image:
-    width, height = img.size
+def _resize_bgr(bgr: np.ndarray, max_side: int) -> np.ndarray:
+    height, width = bgr.shape[:2]
     longest = max(width, height)
     if longest <= max_side:
-        return img
+        return bgr
     scale = max_side / float(longest)
-    new_size = (max(1, int(round(width * scale))), max(1, int(round(height * scale))))
-    return img.resize(new_size, Image.Resampling.LANCZOS)
+    new_w = max(1, int(round(width * scale)))
+    new_h = max(1, int(round(height * scale)))
+    try:
+        import cv2
+
+        return cv2.resize(bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    except ImportError:
+        rgb_img = Image.fromarray(bgr[:, :, ::-1])
+        resized = rgb_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        return np.ascontiguousarray(np.asarray(resized, dtype=np.uint8)[:, :, ::-1])
 
 
-def _pil_to_rgb_array(img: Image.Image, max_side: int) -> np.ndarray:
+def _auto_crop_receipt_bgr(bgr: np.ndarray) -> np.ndarray:
+    """Crop bright receipt paper away from darker table/desk background.
+
+    Only crops when a clear single foreground paper region occupies 12%..85%
+    of the photo so already-cropped scans and PDFs remain untouched.
+    """
+    try:
+        import cv2
+
+        h, w = bgr.shape[:2]
+        if min(h, w) < 200:
+            return bgr
+
+        scale = min(1.0, 600.0 / float(max(h, w)))
+        small = cv2.resize(
+            bgr,
+            (max(1, int(w * scale)), max(1, int(h * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (9, 9), 0)
+        _, mask = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return bgr
+
+        largest = max(contours, key=cv2.contourArea)
+        x, y, cw, ch = cv2.boundingRect(largest)
+        total_area = float(small.shape[0] * small.shape[1])
+        rect_ratio = (cw * ch) / total_area
+        contour_fill = cv2.contourArea(largest) / float(max(1, cw * ch))
+
+        # Only crop if it looks like a bright sheet of paper on a darker background
+        if 0.12 <= rect_ratio <= 0.85 and contour_fill >= 0.55:
+            roi_mean = float(gray[y : y + ch, x : x + cw].mean())
+            bg_mask = np.ones_like(gray, dtype=bool)
+            bg_mask[y : y + ch, x : x + cw] = False
+            bg_mean = float(gray[bg_mask].mean()) if bg_mask.any() else roi_mean
+            if roi_mean - bg_mean >= 15.0:
+                pad = int(20 / scale)
+                x1 = max(0, int(x / scale) - pad)
+                y1 = max(0, int(y / scale) - pad)
+                x2 = min(w, int((x + cw) / scale) + pad)
+                y2 = min(h, int((y + ch) / scale) + pad)
+                return np.ascontiguousarray(bgr[y1:y2, x1:x2])
+    except Exception:
+        return bgr
+    return bgr
+
+
+def _enhance_bgr_contrast(bgr: np.ndarray) -> np.ndarray:
+    """Apply gentle LAB CLAHE contrast enhancement for faint thermal receipts."""
+    try:
+        import cv2
+
+        lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+        l_chan, a_chan, b_chan = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        l_enhanced = clahe.apply(l_chan)
+        merged = cv2.merge((l_enhanced, a_chan, b_chan))
+        return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
+    except Exception:
+        return bgr
+
+
+def _pil_to_bgr_array(
+    img: Image.Image,
+    *,
+    max_side: int,
+    auto_crop_receipt: bool = True,
+    enhance_contrast: bool = False,
+) -> np.ndarray:
+    """Convert PIL image to BGR uint8 ndarray (PaddleX/OpenCV expected format)."""
     fixed = ImageOps.exif_transpose(img).convert("RGB")
-    resized = _resize_image(fixed, max_side=max_side)
-    return np.asarray(resized, dtype=np.uint8)
+    rgb = np.asarray(fixed, dtype=np.uint8)
+    bgr = np.ascontiguousarray(rgb[:, :, ::-1])
+    if auto_crop_receipt:
+        bgr = _auto_crop_receipt_bgr(bgr)
+    bgr = _resize_bgr(bgr, max_side=max_side)
+    if enhance_contrast:
+        bgr = _enhance_bgr_contrast(bgr)
+    return bgr
 
 
 def _is_pdf_bytes(data: bytes) -> bool:
@@ -31,6 +118,7 @@ def _render_pdf_with_pypdfium2(
     *,
     dpi: int,
     max_side: int,
+    enhance_contrast: bool,
 ) -> list[np.ndarray]:
     import pypdfium2 as pdfium
 
@@ -42,7 +130,14 @@ def _render_pdf_with_pypdfium2(
         for page in pdf:
             bitmap = page.render(scale=scale)
             pil_img = bitmap.to_pil()
-            pages.append(_pil_to_rgb_array(pil_img, max_side=max_side))
+            pages.append(
+                _pil_to_bgr_array(
+                    pil_img,
+                    max_side=max_side,
+                    auto_crop_receipt=False,
+                    enhance_contrast=enhance_contrast,
+                )
+            )
     finally:
         pdf.close()
     return pages
@@ -53,9 +148,15 @@ def _render_pdf(
     *,
     dpi: int,
     max_side: int,
+    enhance_contrast: bool,
 ) -> list[np.ndarray]:
     try:
-        return _render_pdf_with_pypdfium2(source, dpi=dpi, max_side=max_side)
+        return _render_pdf_with_pypdfium2(
+            source,
+            dpi=dpi,
+            max_side=max_side,
+            enhance_contrast=enhance_contrast,
+        )
     except ImportError:
         from pdf2image import convert_from_bytes, convert_from_path
 
@@ -63,39 +164,77 @@ def _render_pdf(
             pil_pages: list[Any] = convert_from_bytes(bytes(source), dpi=dpi)
         else:
             pil_pages = convert_from_path(str(source), dpi=dpi)
-        return [_pil_to_rgb_array(page, max_side=max_side) for page in pil_pages]
+        return [
+            _pil_to_bgr_array(
+                page,
+                max_side=max_side,
+                auto_crop_receipt=False,
+                enhance_contrast=enhance_contrast,
+            )
+            for page in pil_pages
+        ]
 
 
 def load_images(
     source: str | Path | bytes,
     *,
-    max_side: int = 2000,
+    max_side: int = 1600,
     pdf_dpi: int = 200,
+    auto_crop_receipt: bool = True,
+    enhance_contrast: bool = False,
 ) -> list[np.ndarray]:
-    """Load an image or PDF from a path or raw bytes into RGB numpy arrays.
+    """Load an image or PDF from a path or raw bytes into BGR numpy arrays.
+
+    PaddleX/PaddleOCR expects OpenCV-style BGR uint8 ndarrays.
 
     Args:
         source: File path or raw file bytes.
         max_side: Maximum pixel length for the longer image side.
         pdf_dpi: DPI used when rasterizing PDF pages.
+        auto_crop_receipt: Auto-crop bright receipt paper from darker desk background.
+        enhance_contrast: Apply gentle LAB CLAHE enhancement for faint photos.
 
     Returns:
-        List of RGB uint8 numpy arrays (one per page).
+        List of BGR uint8 numpy arrays (one per page).
     """
     if isinstance(source, (str, Path)):
         path = Path(source)
         if not path.exists():
             raise FileNotFoundError(f"Input file not found: {path}")
         if path.suffix.lower() == ".pdf":
-            return _render_pdf(path, dpi=pdf_dpi, max_side=max_side)
+            return _render_pdf(
+                path,
+                dpi=pdf_dpi,
+                max_side=max_side,
+                enhance_contrast=enhance_contrast,
+            )
         with Image.open(path) as img:
-            return [_pil_to_rgb_array(img, max_side=max_side)]
+            return [
+                _pil_to_bgr_array(
+                    img,
+                    max_side=max_side,
+                    auto_crop_receipt=auto_crop_receipt,
+                    enhance_contrast=enhance_contrast,
+                )
+            ]
 
     if isinstance(source, (bytes, bytearray)):
         raw = bytes(source)
         if _is_pdf_bytes(raw):
-            return _render_pdf(raw, dpi=pdf_dpi, max_side=max_side)
+            return _render_pdf(
+                raw,
+                dpi=pdf_dpi,
+                max_side=max_side,
+                enhance_contrast=enhance_contrast,
+            )
         with Image.open(BytesIO(raw)) as img:
-            return [_pil_to_rgb_array(img, max_side=max_side)]
+            return [
+                _pil_to_bgr_array(
+                    img,
+                    max_side=max_side,
+                    auto_crop_receipt=auto_crop_receipt,
+                    enhance_contrast=enhance_contrast,
+                )
+            ]
 
     raise TypeError(f"Unsupported source type: {type(source).__name__}")

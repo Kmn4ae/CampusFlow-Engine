@@ -7,11 +7,16 @@ class EngineConfig:
 
     lang: str = "korean"
     ocr_version: str | None = None
-    use_doc_orientation_classify: bool = True
+    use_doc_orientation_classify: bool = False
     use_doc_unwarping: bool = False
-    use_textline_orientation: bool = True
+    use_textline_orientation: bool = False
     return_word_box: bool = True
-    max_image_side: int = 2000
+    text_det_thresh: float = 0.25
+    text_det_box_thresh: float = 0.45
+    text_det_unclip_ratio: float = 1.6
+    max_image_side: int = 1600
+    auto_crop_receipt: bool = True
+    enhance_contrast: bool = False
     pdf_dpi: int = 200
-    line_y_tolerance_ratio: float = 0.5
+    line_y_tolerance_ratio: float = 0.6
     low_confidence_threshold: float = 0.80
