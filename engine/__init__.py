@@ -6,6 +6,11 @@ from .config import EngineConfig
 from .normalizer import ReceiptNormalizer, jamo_similarity, to_jamo_sequence
 from .parser import ReceiptParser, is_valid_korean_biz_number
 from .schemas import LineItem, OcrLine, OcrToken, ReceiptData, ReceiptValidation
+from .supabase_store import (
+    SupabaseCatalogStore,
+    SupabaseReceiptStore,
+    get_supabase_credentials,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -55,8 +60,14 @@ class ReceiptOcrEngine:
             low_confidence_threshold=self.config.low_confidence_threshold
         )
         self.catalog_store: CatalogStore | None = catalog_store
+        self.receipt_store: SupabaseReceiptStore | None = None
         if self.catalog_store is None and self.config.enable_normalizer:
-            self.catalog_store = SQLiteCatalogStore(self.config.catalog_db_path)
+            creds = get_supabase_credentials()
+            if creds is not None:
+                self.catalog_store = SupabaseCatalogStore(creds[0], creds[1])
+                self.receipt_store = SupabaseReceiptStore(creds[0], creds[1])
+            else:
+                self.catalog_store = SQLiteCatalogStore(self.config.catalog_db_path)
         self.normalizer = (
             ReceiptNormalizer(self.catalog_store)
             if (self.config.enable_normalizer and self.catalog_store is not None)
@@ -139,10 +150,13 @@ class ReceiptOcrEngine:
 
         return receipt
 
-    def learn(self, receipt: ReceiptData) -> None:
-        """Store human-verified receipt details into the catalog for future auto-correction."""
+    def learn(self, receipt: ReceiptData, *, source_filename: str = "") -> int | None:
+        """Store human-verified receipt details into catalog (and Supabase archive if configured)."""
         if self.normalizer is not None:
             self.normalizer.learn(receipt)
+        if self.receipt_store is not None:
+            return self.receipt_store.save_receipt(receipt, source_filename=source_filename)
+        return None
 
 
 def __getattr__(name: str) -> Any:
@@ -180,7 +194,10 @@ __all__ = [
     "ReceiptParser",
     "ReceiptValidation",
     "SQLiteCatalogStore",
+    "SupabaseCatalogStore",
+    "SupabaseReceiptStore",
     "export_excel",
+    "get_supabase_credentials",
     "is_valid_korean_biz_number",
     "jamo_similarity",
     "load_images",

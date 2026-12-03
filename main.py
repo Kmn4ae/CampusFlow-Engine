@@ -267,9 +267,12 @@ class ReceiptReviewApp:
             return
         edited = self._collect_edited_receipt()
         export_excel([edited], output_path=save_path)
+        saved_id = None
         if self.engine is not None:
-            self.engine.learn(edited)
-        messagebox.showinfo("완료", f"저장 및 사전 학습이 완료되었습니다:\n{save_path}")
+            fname = self.current_file.name if self.current_file else ""
+            saved_id = self.engine.learn(edited, source_filename=fname)
+        target_msg = f"Supabase DB (id={saved_id})" if saved_id is not None else "로컬 사전 DB"
+        messagebox.showinfo("완료", f"엑셀 저장 및 {target_msg} 반영 완료:\n{save_path}")
 
 
 if __name__ == "__main__":

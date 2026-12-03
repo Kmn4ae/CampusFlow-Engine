@@ -4,7 +4,35 @@
 
 ---
 
-## v0.1.7 (최신) — 한글 자모 가중 유사도 기반 3단계 상품명 정규화 및 로컬 자동 학습
+## v0.1.8 (최신) — Supabase PostgreSQL 정식 연동 · 영수증/카탈로그 스키마 · 배치 적재 CLI
+
+### 1. 수정된 부분
+* `supabase/schema.sql` *(신규)*: PostgreSQL/Supabase용 4개 테이블(`catalog_merchants`, `catalog_items`, `receipts`, `receipt_items`), B-tree/부분 인덱스, Row Level Security(RLS) 정책 정의 및 원격 프로젝트 마이그레이션(`create_receipt_ocr_tables`) 적용
+* `engine/supabase_store.py` *(신규)*: 추가 SDK 의존성 없이 기존 `httpx`로 PostgREST API를 호출하는 `SupabaseCatalogStore`(`CatalogStore` Protocol 구현) 및 `SupabaseReceiptStore`(영수증 본문·품목 일괄 저장), `.env` 자동 로더(`load_dotenv`, `get_supabase_credentials`) 구현
+* `engine/__init__.py`: 환경변수/`.env`에 `SUPABASE_URL`과 `SUPABASE_SECRET_KEY`(또는 `SUPABASE_SERVICE_ROLE_KEY`)가 있으면 자동으로 Supabase 모드로 전환하고, 미설정 시 로컬 `SQLiteCatalogStore`로 자동 폴백하도록 통합. `engine.learn(receipt, source_filename=...)` 호출 시 카탈로그 학습 + 영수증 원장(`receipts`/`receipt_items`) 동시 저장
+* `main.py`: `엑셀 저장` 시 `source_filename`을 함께 전달해 Supabase DB 저장 결과(`id=...`) 또는 로컬 SQLite 저장 여부를 상태 메시지로 표시
+* `examples/ingest_folder.py` *(신규)*: 폴더 내 영수증 이미지/PDF를 일괄 인식해 Supabase(또는 로컬 SQLite)로 적재하는 배치 CLI 스크립트 추가
+* `.env.example` *(신규)*, `.gitignore`: Supabase 접속 환경변수 템플릿 추가 및 `.env`, `.env.local` 시크릿 파일 커밋 차단
+* `tests/test_supabase_store.py` *(신규)*: 네트워크 없이 `httpx.MockTransport`로 Supabase 카탈로그 조회/업서트, 영수증 저장, `.env` 로드를 검증하는 단위 테스트 추가 (전체 16건)
+
+### 2. 기술적으로 추가된 요소
+* **Zero-Dependency PostgREST 어댑터 (`httpx` 기반)**: 무거운 외부 클라이언트 패키지 설치 없이 `Prefer: resolution=merge-duplicates` 기반 `UPSERT`, `confirm_count` 누적, 외래키 기반 `receipts → receipt_items` 저장 구현
+* **보안 최우선 PostgreSQL 스키마 (RLS + Identity PK + 인덱스)**:
+  * 모든 테이블에 `bigint generated always as identity` PK(상호는 `business_number` PK)와 `enable row level security` 적용
+  * `receipts`/`receipt_items`는 `(select auth.uid()) = user_id` 소유자 격리 정책, `catalog_*`는 `authenticated` 읽기 전용 정책(쓰기는 백엔드 시크릿 키 전용, `anon` 접근 전면 차단)으로 Supabase Security Advisor **0건 경고** 달성
+* **이중 백엔드 자동 전환 아키텍처**: `CatalogStore` 추상 인터페이스 덕분에 코어 파서·정규화기(`ReceiptNormalizer`) 코드를 단 한 줄도 수정하지 않고 `SQLite ↔ Supabase` 전환 완료
+
+### 3. 이전 버전(`ce5c65f`) 대비 개선점
+* 로컬 PC 1대에 갇혀 있던 학습 카탈로그(`~/.campusflow/catalog.db`)와 영수증 정산 이력이 클라우드 PostgreSQL(Supabase)에 중앙 축적되어, 여러 기기·사용자 간에 교정 지식을 공유 가능
+* 폴더 단위 배치 적재 CLI(`examples/ingest_folder.py`)를 통해 기존에 모아둔 영수증 사진들을 한 번에 DB로 이관하고 검산 결과를 검증 가능
+
+### 4. 기술적 요소를 추가한 이유
+* `v0.1.7`에서 설계한 `CatalogStore` 추상화의 실전 확장 단계로, 개인 테스트 단계에서 곧바로 **실제 영수증 원장 + 공동 상품 사전 DB를 축적하는 SaaS 데이터 파이프라인**으로 넘어가기 위함입니다.
+* 처음부터 RLS·`user_id` 컬럼·`image_path` 컬럼을 스키마에 포함해 두어, 향후 Supabase Auth 로그인·Storage 원본 이미지 업로드·웹 정산 대시보드 연동 시 테이블 재설계 없이 그대로 확장할 수 있도록 대비했습니다.
+
+---
+
+## v0.1.7 (`ce5c65f`) — 한글 자모 가중 유사도 기반 3단계 상품명 정규화 및 로컬 자동 학습
 
 ### 1. 수정된 부분
 * `engine/catalog.py` *(신규)*: `CatalogStore` 추상 인터페이스(Protocol) 및 Supabase(PostgreSQL) 호환 스키마 기반 `SQLiteCatalogStore` 구현

@@ -6,4 +6,6 @@ dist/
 build/
 output/
 *.db
+.env
+.env.local
 .DS_Store
