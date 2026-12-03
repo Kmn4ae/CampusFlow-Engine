@@ -4,7 +4,36 @@
 
 ---
 
-## v0.1.6 (최신) — 신뢰성 검증 레이어 · 역방향 2줄 품목 · 2-Pass 자동 재처리
+## v0.1.7 (최신) — 한글 자모 가중 유사도 기반 3단계 상품명 정규화 및 로컬 자동 학습
+
+### 1. 수정된 부분
+* `engine/catalog.py` *(신규)*: `CatalogStore` 추상 인터페이스(Protocol) 및 Supabase(PostgreSQL) 호환 스키마 기반 `SQLiteCatalogStore` 구현
+* `engine/normalizer.py` *(신규)*: 한글 자모 분해(`to_jamo_sequence`), 감열지 혼동 가중치 유사도(`jamo_similarity`), 3단계 상품·상호 정규화 및 학습기(`ReceiptNormalizer`) 구현
+* `engine/schemas.py`: `LineItem`에 `suggested_name`, `match_score` 필드 추가
+* `engine/config.py`, `engine/__init__.py`: `enable_normalizer`, `catalog_db_path` 설정 및 `ReceiptOcrEngine.process()` 정규화 연동, `ReceiptOcrEngine.learn()` 공개 API 추가
+* `main.py`: 품목 행 우측에 `→ 추천 교정` 1클릭 적용 버튼 추가 및 `엑셀 저장` 시 수정된 확정 데이터 자동 학습(`engine.learn()`) 연동
+* `.gitignore`: 로컬 테스트 DB(`*.db`) 제외 추가
+* `tests/test_normalizer.py` *(신규)*: 자모 가중 유사도, 바코드·상호·단가 3단계 매칭, 2글자 과보정 방지 단위 테스트 4건 추가 (전체 14건)
+
+### 2. 기술적으로 추가된 요소
+* **Supabase 호환 저장소 추상화 (`CatalogStore` → `SQLiteCatalogStore`)**: `catalog_merchants`, `catalog_items` 테이블 구조를 PostgreSQL/Supabase 스키마와 1:1 동일하게 설계해 향후 `SupabaseCatalogStore`로 무수정 교체 가능
+* **한글 자모 분해 + 감열지 혼동 가중 편집거리**: 초·중·종성 분해 후 감열지 빈출 혼동 쌍(`ㄱ↔ㅋ`, `ㅂ↔ㅍ↔ㅁ`, `ㅈ↔ㅊ`, `ㅗ↔ㅛ`, `ㅓ↔ㅣ` 등)의 치환 비용을 `0.25`로 낮춰 한국어 OCR 오타 매칭 정확도 향상
+* **3단계 계층형 매칭 + 과보정 안전장치**:
+  1. **1순위(바코드)**: EAN/POS 바코드 완전 일치 시 100% 자동 교정
+  2. **2순위(동일 사업자번호 + 단가 + 자모 유사도)**: 3글자 이상 고신뢰 매칭은 자동 교정, 2글자 짧은 단어(`아조→나쵸` 등)는 동일 단가+반복 확정 시에만 자동 교정하고 애매한 경우 `suggested_name` 추천으로만 노출
+  3. **3순위(공통 인기 사전)**: 누적 2회 이상 검증된 품목에 한해 보수적 임계값(`≥ 0.88`) 적용
+
+### 3. 이전 버전(`f7fe585`) 대비 개선점
+* 흐린 사진에서 발생하던 `모카짐→포카칩`, `나죠→나쵸`, `곤큰→콘큰`, `쥬려스→츄러스` 같은 한글 1~2글자 오타를 외부 LLM 없이 수 밀리초 만에 자동 교정·추천 가능
+* 사용자가 GUI에서 수정하고 저장할수록 로컬 카탈로그가 자동 축적되어 반복 방문 매장·상품의 수정 수고가 점진적으로 0에 수렴
+
+### 4. 기술적 요소를 추가한 이유
+* 외부 LLM API(비용·환각)나 무거운 서버 모델 없이도 실사용 데이터가 쌓일수록 정확도가 올라가는 **Active Learning 루프**를 구축하기 위함입니다.
+* 로컬 단계에서는 설정 0개인 `SQLiteCatalogStore`로 가볍게 운영하고, 향후 Supabase SaaS 백엔드 전환 시 `CatalogStore` 어댑터만 교체해 코어 엔진 코드를 재사용할 수 있도록 설계했습니다.
+
+---
+
+## v0.1.6 (`f7fe585`) — 신뢰성 검증 레이어 · 역방향 2줄 품목 · 2-Pass 자동 재처리
 
 ### 1. 수정된 부분
 * `engine/config.py`: `auto_retry_unwarping`, `blur_threshold=120.0`, `min_image_side=250` 설정 추가

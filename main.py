@@ -24,7 +24,7 @@ class ReceiptReviewApp:
         self.engine: ReceiptOcrEngine | None = None
         self.current_file: Path | None = None
         self.current_receipt: ReceiptData | None = None
-        self.item_entries: list[tuple[tk.Entry, tk.Entry, tk.Entry, tk.Entry]] = []
+        self.item_entries: list[tuple[tk.Entry, tk.Entry, tk.Entry, tk.Entry, str]] = []
 
         self._build_ui()
 
@@ -160,7 +160,7 @@ class ReceiptReviewApp:
             widget.destroy()
         self.item_entries.clear()
 
-        for col, title in enumerate(["품목명", "수량", "단가", "금액"]):
+        for col, title in enumerate(["품목명", "수량", "단가", "금액", "추천 교정"]):
             tk.Label(self.items_frame, text=title, font=("TkDefaultFont", 10, "bold")).grid(
                 row=0, column=col, padx=4, pady=2
             )
@@ -182,7 +182,20 @@ class ReceiptReviewApp:
             e_qty.grid(row=row_idx, column=1, padx=3, pady=2)
             e_unit.grid(row=row_idx, column=2, padx=3, pady=2)
             e_amt.grid(row=row_idx, column=3, padx=3, pady=2)
-            self.item_entries.append((e_name, e_qty, e_unit, e_amt))
+
+            if item.suggested_name:
+                def _apply_suggestion(entry: tk.Entry = e_name, sug: str = item.suggested_name) -> None:
+                    entry.delete(0, tk.END)
+                    entry.insert(0, sug)
+
+                tk.Button(
+                    self.items_frame,
+                    text=f"→ {item.suggested_name}",
+                    fg="#1D4ED8",
+                    command=_apply_suggestion,
+                ).grid(row=row_idx, column=4, padx=3, pady=2, sticky="w")
+
+            self.item_entries.append((e_name, e_qty, e_unit, e_amt, item.barcode))
         self.items_frame.columnconfigure(0, weight=1)
 
         # Populate Raw OCR viewer
@@ -215,7 +228,7 @@ class ReceiptReviewApp:
             return int(cleaned) if cleaned else None
 
         items: list[LineItem] = []
-        for e_name, e_qty, e_unit, e_amt in self.item_entries:
+        for e_name, e_qty, e_unit, e_amt, barcode in self.item_entries:
             name = e_name.get().strip()
             if not name:
                 continue
@@ -225,6 +238,7 @@ class ReceiptReviewApp:
                     quantity=_to_int(e_qty.get()) or 1,
                     unit_price=_to_int(e_unit.get()),
                     amount=_to_int(e_amt.get()) or 0,
+                    barcode=barcode,
                 )
             )
 
@@ -253,7 +267,9 @@ class ReceiptReviewApp:
             return
         edited = self._collect_edited_receipt()
         export_excel([edited], output_path=save_path)
-        messagebox.showinfo("완료", f"저장되었습니다:\n{save_path}")
+        if self.engine is not None:
+            self.engine.learn(edited)
+        messagebox.showinfo("완료", f"저장 및 사전 학습이 완료되었습니다:\n{save_path}")
 
 
 if __name__ == "__main__":

@@ -76,6 +76,8 @@ class LineItem:
     unit_price: int | None = None
     amount: int = 0
     barcode: str = ""
+    suggested_name: str = ""
+    match_score: float | None = None
     confidence: float = 1.0
     raw_line: str = ""
     bbox: BoundingBox | None = None

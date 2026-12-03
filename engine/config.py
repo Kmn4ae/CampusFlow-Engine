@@ -24,3 +24,5 @@ class EngineConfig:
     pdf_dpi: int = 200
     line_y_tolerance_ratio: float = 0.48
     low_confidence_threshold: float = 0.80
+    enable_normalizer: bool = True
+    catalog_db_path: str = "~/.campusflow/catalog.db"

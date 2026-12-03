@@ -1,7 +1,9 @@
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from .catalog import CatalogItemEntry, CatalogStore, MerchantEntry, SQLiteCatalogStore
 from .config import EngineConfig
+from .normalizer import ReceiptNormalizer, jamo_similarity, to_jamo_sequence
 from .parser import ReceiptParser, is_valid_korean_biz_number
 from .schemas import LineItem, OcrLine, OcrToken, ReceiptData, ReceiptValidation
 
@@ -38,7 +40,12 @@ def _score_receipt(receipt: ReceiptData) -> float:
 class ReceiptOcrEngine:
     """High-level stateless facade for receipt OCR and settlement extraction."""
 
-    def __init__(self, config: EngineConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: EngineConfig | None = None,
+        *,
+        catalog_store: CatalogStore | None = None,
+    ) -> None:
         from .ocr_paddle import PaddleOcrBackend
 
         self.config = config or EngineConfig()
@@ -46,6 +53,14 @@ class ReceiptOcrEngine:
         self._unwarp_backend: Any = None
         self.parser = ReceiptParser(
             low_confidence_threshold=self.config.low_confidence_threshold
+        )
+        self.catalog_store: CatalogStore | None = catalog_store
+        if self.catalog_store is None and self.config.enable_normalizer:
+            self.catalog_store = SQLiteCatalogStore(self.config.catalog_db_path)
+        self.normalizer = (
+            ReceiptNormalizer(self.catalog_store)
+            if (self.config.enable_normalizer and self.catalog_store is not None)
+            else None
         )
 
     def _get_unwarp_backend(self) -> Any:
@@ -106,6 +121,10 @@ class ReceiptOcrEngine:
             except Exception:
                 pass
 
+        # Apply catalog-backed normalization & suggestions (Tier 1 barcode -> Tier 2 merchant -> Tier 3 global)
+        if self.normalizer is not None:
+            self.normalizer.normalize(receipt)
+
         # Attach image quality diagnostics to validation
         if receipt.validation is not None:
             receipt.validation.blur_score = round(min_blur, 1) if min_blur is not None else None
@@ -119,6 +138,11 @@ class ReceiptOcrEngine:
                 )
 
         return receipt
+
+    def learn(self, receipt: ReceiptData) -> None:
+        """Store human-verified receipt details into the catalog for future auto-correction."""
+        if self.normalizer is not None:
+            self.normalizer.learn(receipt)
 
 
 def __getattr__(name: str) -> Any:
@@ -142,17 +166,24 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "CatalogItemEntry",
+    "CatalogStore",
     "EngineConfig",
     "LineItem",
+    "MerchantEntry",
     "OcrLine",
     "OcrToken",
     "PaddleOcrBackend",
     "ReceiptData",
+    "ReceiptNormalizer",
     "ReceiptOcrEngine",
     "ReceiptParser",
     "ReceiptValidation",
+    "SQLiteCatalogStore",
     "export_excel",
     "is_valid_korean_biz_number",
+    "jamo_similarity",
     "load_images",
     "measure_sharpness",
+    "to_jamo_sequence",
 ]
