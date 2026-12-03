@@ -1,0 +1,138 @@
+# CampusFlow-Engine 기술 변경 및 고도화 보고서 (Release Report)
+
+본 문서는 `CampusFlow-Engine`의 각 커밋별 **수정 사항**, **추가된 기술 요소**, **이전 버전 대비 개선점**, **도입 이유(로컬 및 향후 SaaS 확장 관점)**를 누적 기록합니다.
+
+---
+
+## v0.1.6 (최신) — 신뢰성 검증 레이어 · 역방향 2줄 품목 · 2-Pass 자동 재처리
+
+### 1. 수정된 부분
+* `engine/config.py`: `auto_retry_unwarping`, `blur_threshold=120.0`, `min_image_side=250` 설정 추가
+* `engine/schemas.py`: `LineItem.barcode` 필드 및 `ReceiptValidation` 확장(`business_number_valid`, `tax_consistent`, `blur_score`)
+* `engine/converter.py`: 전처리 전 원본 크롭 이미지의 선명도를 계산하는 `measure_sharpness()` 추가
+* `engine/parser.py`: 역방향 2줄 품목 파서, 한국어 `오전`/`오후` 시각, 5자리 연도 오인식 복구, 국세청 사업자번호 체크섬, 3중 회계 검산, 바코드 보존, 면세 차액 산술 복원 추가
+* `engine/__init__.py`: 흐림/저해상도 품질 진단 및 2-Pass 자동 굴곡 보정 재시도(`_needs_second_pass`, `_score_receipt`) 추가
+* `engine/exporter.py`: `품목상세` 시트에 `바코드` 열 추가
+* `main.py`: 검산은 일치하지만 흐림/체크섬 참고 경고가 있는 경우 주황색 안내 표시
+* `tests/test_parser.py`: 역방향 2줄 품목, AM/PM 날짜, 바코드 보존, 체크섬·5자리 연도 복구 단위 테스트 추가 (총 10건)
+
+### 2. 기술적으로 추가된 요소
+* **역방향 2줄 품목 상태 머신 (`pending_num_line`)**: `[바코드] 단가 수량 금액`이 윗줄, `상품명`이 아랫줄에 오는 동네 마트/하나로마트 POS 양식 및 굴곡으로 줄이 병합된 케이스 처리
+* **국세청(NTS) 10자리 사업자등록번호 체크섬 검증 (`is_valid_korean_biz_number`)**: 표준 가중치 `[1, 3, 7, 1, 3, 7, 1, 3, 5]` 모듈러 검증
+* **5자리 연도 이상치 자동 복구 (`_repair_five_digit_year`)**: 흐린 사진에서 연도에 1자리가 중복 삽입된 경우(`20326` → `2026`) 현재 연도 기준 유효 범위로 복구
+* **3중 회계 교차 검산**: ① `단가×수량-할인=금액` ② `∑품목=총합계` ③ `공급가액+부가세=총합계` (`tax_consistent`)
+* **Laplacian 분산 기반 흐림(Blur) 감지 (`cv2.Laplacian(...).var()`)** 및 최소 해상도 경고
+* **2-Pass 자동 폴백(Fast → Heavy)**: 1차 고속 인식 실패(검산 불일치·합계/품목 누락) 시에만 `use_doc_unwarping=True`(UVDoc)로 2차 재인식 후 정량 점수로 더 나은 결과 채택
+* **상품 바코드(`LineItem.barcode`) 보존**: 기존에 버리던 8~14자리 EAN/POS 코드를 데이터 스키마와 엑셀에 유지
+
+### 3. 이전 버전(`46a0715`) 대비 개선점
+* **역방향 2줄 마트 영수증 대응**: 기존에는 가격이 한 줄씩 밀리고 마지막 품목이 누락되었으나, 전 품목 1:1 가격 매칭 및 검산 일치 달성
+* **흐린 손촬영 영수증 내성 강화**: 5자리 연도 오인식 자동 복구로 날짜 누락 해소 + `blur_score` 경고로 사용자 검수 포인트 명확화
+* **오류 침묵(Silent Failure) 차단**: 잘못된 사업자번호나 부가세 불일치가 경고 없이 통과되던 위험 제거
+
+### 4. 기술적 요소를 추가한 이유
+* 경량 모바일 한글 OCR(`korean_PP-OCRv5_mobile_rec`)만으로는 초점 흐림이나 말린 영수증에서 자잘한 숫자/글자 오류가 불가피하므로, **모델 출력을 그대로 믿지 않는 도메인 검증·복구 레이어**가 필수적입니다.
+* `blur_score`, `business_number_valid`, `LineItem.barcode`는 향후 SaaS 전환 시 **① 재촬영 안내 UX, ② 국세청/캐시 DB 상호명 자동 보정, ③ 바코드 기반 상품명 100% 자동 매칭**의 직접적인 입력 데이터로 활용됩니다.
+
+---
+
+## v0.1.5 (`46a0715`) — 범용 한국 POS 포맷 · 바코드 · 면세/과세 혼합 · 모폴로지 조명 보정
+
+### 1. 수정된 부분
+* `engine/config.py`: `line_y_tolerance_ratio` 미세 조정 (`0.6 → 0.48`)
+* `engine/converter.py`: 단순 가우시안 블러 조명 보정을 축소 모폴로지 팽창(`cv2.dilate`) 기반 흰 종이 배경 추정으로 교체
+* `engine/parser.py`: 품목 끝 바코드(8~14자리) 오탐 방지, 대괄호/띄어쓰기 상호 라벨 정제, 표 헤더 오탐 방지(`총품목수량` 제외), 면세+과세 공급가액 합산, 하이픈 없는 10자리 사업자번호 및 8자리 압축 날짜(`YYYYMMDD`) 지원, 단가×수량=금액 산술 수량 복구, 신뢰도·산술 기반 총합계 선택, 추출 필드 기준 저신뢰도 검증
+* `tests/test_parser.py`: 가상 샘플 기반 범용 단위 테스트 확장 (총 8건)
+
+### 2. 기술적으로 추가된 요소
+* **모폴로지 흰 종이 표면 추정 (`cv2.dilate` + `cv2.GaussianBlur`)**: 굵은 2배 확대 글꼴(`합계`, `받을금액`)의 검은 잉크를 배경 평균에 섞지 않고 순수 그림자만 제거
+* **면세 + 과세 분리 집계 (`exempt_subtotal` + `taxable_subtotal`)**
+* **신뢰도·회계 일치 기반 총합계 랭킹 (`_pick_best_total`)** 및 **산술 기반 수량 오인식(`1↔7`) 교정**
+
+### 3. 이전 버전(`09864a1`) 대비 개선점
+* 마트 영수증의 13자리 바코드가 금액으로 오탐되던 치명적 버그 제거
+* 상호명 없는 영수증에서 표 헤더나 환불 안내문이 상호명으로 들어가던 오탐 제거
+* 2배 확대 굵은 합계 줄과 행 간격이 좁은 대형마트 영수증에서 `부가세`/`합계` 줄 분리가 안정화됨
+* 장식 문구 때문에 발생하던 불필요한 저신뢰도 경고 해소
+
+### 4. 기술적 요소를 추가한 이유
+* 다양한 업종(카페·식당·편의점·대형마트)의 실전 영수증은 포맷 편차가 크므로, 특정 매장 규칙 대신 **표준 회계 불변식과 범용 POS 구조**로 확장성을 확보하기 위함입니다.
+
+---
+
+## v0.1.4 (`09864a1`) — 특정 샘플 과적합 제거 및 범용 조명·4열 할인 파서 정리
+
+### 1. 수정된 부분
+* `engine/config.py`, `engine/converter.py`, `engine/__init__.py`, `main.py`: `normalize_lighting` 옵션 추가
+* `engine/parser.py`: `단가 | 수량 | 할인 | 금액` 4열 구조 지원, 천 단위 쉼표 공백/점(`53, 817`, `59.200`)·유니코드 대시(`–`) 날짜 정규화, 수량 `1개` 오인식(`↓개` 등) 복구, 환불/교환 안내문 필터 추가, 특정 샘플 맞춤 오타 하드코딩 삭제
+* `tests/test_parser.py`: 실제 영수증 데이터 전면 삭제 및 가상 샘플 테스트로 교체
+
+### 2. 기술적으로 추가된 요소
+* **4열 할인 품목 검산 (`단가 * 수량 - 할인 == 금액`)**
+* **OCR 숫자·날짜 구분자 정규화 (`_normalize_number_spacing`)**
+* **상단 환불 정책 문구 필터 (`_POLICY_SKIP_KEYWORDS`)**
+
+### 3. 이전 버전(`a023520`) 대비 개선점
+* 특정 영수증 샘플에 대한 과적합 및 개인 결제 정보 노출 위험을 완전히 제거
+* 할인 열이 포함된 한국 표준 POS 영수증에서 수량·단가가 밀리던 오류 해결
+
+### 4. 기술적 요소를 추가한 이유
+* 오픈소스 공개 및 SaaS 백엔드 운영 시 불특정 다수의 영수증에 일관되게 동작해야 하며, 테스트 코드에도 개인정보가 남지 않아야 하기 때문입니다.
+
+---
+
+## v0.1.3 (`a023520`) — 한글 OCR 붕괴 수정 · 자동 크롭 · 기울기 보정 · 원문 뷰어
+
+### 1. 수정된 부분
+* `engine/config.py`: `use_textline_orientation=False`, `use_doc_orientation_classify=False`, `auto_crop_receipt=True`, `max_image_side=1600`, 탐지 임계값(`text_det_thresh=0.25`, `text_det_box_thresh=0.45`, `text_det_unclip_ratio=1.6`) 최적화
+* `engine/converter.py`: RGB→BGR 채널 수정, 책상 배경 자동 크롭(`_auto_crop_receipt_bgr`) 추가
+* `engine/ocr_paddle.py`: 텍스트 박스 4꼭짓점(`rec_polys`) 기반 기울기 각도 추정 및 좌표 수평 역회전(De-skew) 추가
+* `engine/parser.py`: 띄어쓰기 라벨(`합 계`, `부 가 세`), `단가|수량|금액` 순서, 2줄 품목, `부가세 과세물품가액` 우선순위 버그 수정
+* `main.py`: 우측 **OCR 인식 원문 뷰어** 및 전처리 토글·재인식 버튼 추가
+
+### 2. 기술적으로 추가된 요소
+* **다각형 기울기 중앙값 기반 좌표 역회전(Polygon Skew De-skewing)**
+* **Otsu 기반 밝은 영수증 용지 자동 크롭**
+* **PaddleX BGR 채널 규격 정렬**
+
+### 3. 이전 버전(`1a08316`) 대비 개선점
+* `PP-LCNet_x1_0_textline_ori`가 정상 한글·숫자를 180° 뒤집던 치명적 버그 제거로 한글 인식 복구
+* 5° 이상 기울어진 사진에서도 좌측 품목명과 우측 금액이 정확히 같은 줄로 매칭됨
+* 고화소 폰 사진 처리 시간 70초 이상 → ~15초로 4~5배 단축
+
+### 4. 기술적 요소를 추가한 이유
+* 실사진 영수증은 스캔 문서와 달리 배경 여백과 미세 기울기가 항상 존재하므로, 이미지 재추론 없이 좌표 수준에서 수평을 맞추고 불필요한 배경 연산을 제거해야 실용 속도와 정확도를 동시에 얻을 수 있습니다.
+
+---
+
+## v0.1.2 (`1a08316`) — Poppler 없는 PDF 렌더링 (`pypdfium2`)
+
+### 1. 수정된 부분
+* `engine/converter.py`, `pyproject.toml`, `requirements.txt`, `tests/test_converter.py`
+
+### 2. 기술적으로 추가된 요소
+* `pypdfium2` 기반 인메모리/경로 PDF 다중 페이지 렌더링 (`pdf2image`는 선택적 폴백)
+
+### 3. 이전 버전(`02c5e22`) 대비 개선점
+* macOS(`brew install poppler`)나 Linux(`apt install poppler-utils`) 등 외부 OS 바이너리 설치 없이 PDF 영수증/거래명세서 즉시 처리 가능
+
+### 4. 기술적 요소를 추가한 이유
+* 향후 SaaS Docker 컨테이너 배포 및 로컬 사용자 설치 시 시스템 의존성 오류를 없애기 위함입니다.
+
+---
+
+## v0.1.1 (`02c5e22`) — 초기 엔진 아키텍처 구축 (Clean-room)
+
+### 1. 수정된 부분
+* `engine/` 패키지(`config`, `schemas`, `converter`, `ocr_paddle`, `parser`, `exporter`), `main.py`, `examples/cli_demo.py`, `tests/test_parser.py`, `pyproject.toml` 신규 작성
+
+### 2. 기술적으로 추가된 요소
+* UI(`main.py`)와 완전 분리된 **무상태(Stateless) 메모리 기반(`bytes`/`np.ndarray`/`BytesIO`) 코어 엔진**
+* `PaddleOCR` 3.x(`korean_PP-OCRv5_mobile_rec`, `PP-OCRv5_server_det`) 지연 로딩 래퍼 및 좌표 기반 줄 정렬
+* `요약` / `품목상세` 2개 시트 엑셀 내보내기(`xlsxwriter`) 및 로컬 검수 Tkinter GUI
+
+### 3. 이전 버전 대비 개선점
+* 참고 프로젝트(`Invoice_ocr`)의 로컬 디스크 하드코딩, Tesseract 저인식률, 실선 표 의존성, 라이선스 미명시 한계를 제거하고 MIT 라이선스 기반으로 재설계
+
+### 4. 기술적 요소를 추가한 이유
+* 로컬 검수 앱으로 즉시 테스트하면서도, 추후 FastAPI + 비동기 워커 기반 SaaS 백엔드에 `engine/` 패키지를 수정 없이 그대로 이식할 수 있는 구조를 선제적으로 확보하기 위함입니다.

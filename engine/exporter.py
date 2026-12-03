@@ -46,6 +46,7 @@ def export_excel(
         "영수증번호",
         "가맹점명",
         "품목명",
+        "바코드",
         "수량",
         "단가",
         "금액",
@@ -72,10 +73,11 @@ def export_excel(
             items_ws.write(item_row, 0, idx)
             items_ws.write(item_row, 1, receipt.merchant_name)
             items_ws.write(item_row, 2, item.name)
-            items_ws.write(item_row, 3, item.quantity)
-            items_ws.write(item_row, 4, item.unit_price if item.unit_price is not None else "", money_fmt)
-            items_ws.write(item_row, 5, item.amount, money_fmt)
-            items_ws.write(item_row, 6, round(item.confidence, 3))
+            items_ws.write(item_row, 3, item.barcode)
+            items_ws.write(item_row, 4, item.quantity)
+            items_ws.write(item_row, 5, item.unit_price if item.unit_price is not None else "", money_fmt)
+            items_ws.write(item_row, 6, item.amount, money_fmt)
+            items_ws.write(item_row, 7, round(item.confidence, 3))
             item_row += 1
 
     workbook.close()

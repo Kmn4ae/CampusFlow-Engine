@@ -1,7 +1,7 @@
 import unittest
 
 from engine.ocr_paddle import group_tokens_into_lines
-from engine.parser import ReceiptParser
+from engine.parser import ReceiptParser, is_valid_korean_biz_number
 from engine.schemas import BoundingBox, OcrToken
 
 
@@ -151,7 +151,7 @@ class TestReceiptParser(unittest.TestCase):
         tokens = [
             _tok("영수증", 120, 10, 220, 30, conf=0.72),
             _tok("[매장명] 샘플라운지 테크노점", 20, 40, 300, 62, conf=0.97),
-            _tok("[사업자] 123-45-67890", 20, 68, 240, 88, conf=0.97),
+            _tok("[사업자] 220-81-62517", 20, 68, 240, 88, conf=0.97),
             _tok("2026-12-04 00:16:47", 20, 96, 240, 116, conf=0.98),
             _tok("상품명 단 가 수량 금 액", 20, 126, 340, 146, conf=0.99),
             _tok("(ice)아메리카노 6,000 1 6,000", 20, 156, 340, 176, conf=0.98),
@@ -166,7 +166,7 @@ class TestReceiptParser(unittest.TestCase):
         receipt = ReceiptParser().parse(lines)
 
         self.assertEqual(receipt.merchant_name, "샘플라운지 테크노점")
-        self.assertEqual(receipt.business_number, "123-45-67890")
+        self.assertEqual(receipt.business_number, "220-81-62517")
         self.assertEqual(receipt.transaction_date, "2026-12-04 00:16:47")
         self.assertEqual(receipt.subtotal, 5455)
         self.assertEqual(receipt.tax, 545)
@@ -194,6 +194,7 @@ class TestReceiptParser(unittest.TestCase):
         self.assertEqual(receipt.merchant_name, "샘플마트 중앙점")
         self.assertEqual(len(receipt.items), 1)
         self.assertEqual(receipt.items[0].name, "샘플라면(순한맛")
+        self.assertEqual(receipt.items[0].barcode, "8801000000001")
         self.assertEqual(receipt.items[0].quantity, 2)
         self.assertEqual(receipt.items[0].unit_price, 800)
         self.assertEqual(receipt.items[0].amount, 1600)
@@ -243,6 +244,67 @@ class TestReceiptParser(unittest.TestCase):
         self.assertEqual(receipt.total_amount, 10000)
         assert receipt.validation is not None
         self.assertTrue(receipt.validation.is_balanced)
+
+    def test_reverse_two_line_barcode_items_and_korean_ampm_date(self) -> None:
+        tokens = [
+            _tok("샘플할인마트", 20, 10, 180, 30),
+            _tok("사업자: 123-45-67890", 20, 36, 220, 56),
+            _tok("포스 판 매", 20, 62, 160, 82),
+            _tok("일시: 2026-11-27 오전 10:05:10", 20, 88, 320, 108),
+            _tok("상품명 단가 수량 금액", 20, 116, 340, 136),
+            # Reverse 2-line: barcode + numbers first, name on next line
+            _tok("2013710032009 3,200 1 3,200", 20, 146, 340, 166),
+            _tok("*버섯", 20, 170, 120, 190),
+            # Reverse 2-line where curved paper merges prev name with next barcode+numbers
+            _tok("8801024050802 10,200 1 10,200", 20, 196, 340, 216),
+            _tok("2012190015007 소시지 1,500 1 1,500", 20, 220, 340, 240),
+            _tok("*마늘", 20, 244, 120, 264),
+            _tok("물품가액 4,700", 20, 276, 340, 296),
+            _tok("과세물품가액 9,273", 20, 302, 340, 322),
+            _tok("부가세 927", 20, 328, 340, 348),
+            _tok("상품 합계: 14,900", 20, 354, 340, 374),
+        ]
+        receipt = ReceiptParser().parse(group_tokens_into_lines(tokens))
+
+        self.assertEqual(receipt.merchant_name, "샘플할인마트")
+        self.assertEqual(receipt.transaction_date, "2026-11-27 오전 10:05:10")
+        self.assertEqual(len(receipt.items), 3)
+        self.assertEqual((receipt.items[0].name, receipt.items[0].amount), ("버섯", 3200))
+        self.assertEqual(receipt.items[0].barcode, "2013710032009")
+        self.assertEqual((receipt.items[1].name, receipt.items[1].amount), ("소시지", 10200))
+        self.assertEqual(receipt.items[1].barcode, "8801024050802")
+        self.assertEqual((receipt.items[2].name, receipt.items[2].amount), ("마늘", 1500))
+        self.assertEqual(receipt.subtotal, 13973)
+        self.assertEqual(receipt.tax, 927)
+        self.assertEqual(receipt.total_amount, 14900)
+        assert receipt.validation is not None
+        self.assertTrue(receipt.validation.is_balanced)
+        self.assertTrue(receipt.validation.tax_consistent)
+
+    def test_biz_checksum_five_digit_year_repair_and_tax_consistency(self) -> None:
+        # 220-81-62517 is a valid NTS checksum pattern; 123-45-67890 is invalid
+        self.assertTrue(is_valid_korean_biz_number("220-81-62517"))
+        self.assertFalse(is_valid_korean_biz_number("123-45-67890"))
+
+        tokens = [
+            _tok("샘플스토어", 20, 10, 160, 30),
+            _tok("사업자번호: 220-81-62517", 20, 36, 260, 56),
+            _tok("20326-11-26 21:33(목)", 20, 62, 260, 82),
+            _tok("메뉴 단가 수량 금액", 20, 90, 340, 110),
+            _tok("음료A 2,500 2 5,000", 20, 120, 340, 140),
+            _tok("공급가액 4,545", 20, 155, 340, 175),
+            _tok("부가세 455", 20, 182, 340, 202),
+            _tok("합계 5,000", 20, 210, 340, 230),
+        ]
+        receipt = ReceiptParser().parse(group_tokens_into_lines(tokens))
+
+        self.assertEqual(receipt.business_number, "220-81-62517")
+        self.assertEqual(receipt.transaction_date, "2026-11-26 21:33")
+        assert receipt.validation is not None
+        self.assertTrue(receipt.validation.business_number_valid)
+        self.assertTrue(receipt.validation.tax_consistent)
+        self.assertTrue(receipt.validation.is_balanced)
+        self.assertEqual(receipt.validation.warnings, [])
 
 
 if __name__ == "__main__":

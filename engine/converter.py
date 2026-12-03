@@ -75,6 +75,17 @@ def _auto_crop_receipt_bgr(bgr: np.ndarray) -> np.ndarray:
     return bgr
 
 
+def measure_sharpness(bgr: np.ndarray) -> float:
+    """Return Laplacian variance sharpness score (higher = sharper image)."""
+    try:
+        import cv2
+
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+        return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    except Exception:
+        return 0.0
+
+
 def _normalize_lighting_bgr(bgr: np.ndarray) -> np.ndarray:
     """Remove uneven shadows using morphological paper-background estimation.
 

@@ -1,21 +1,34 @@
+from datetime import date
 import re
 
 from .schemas import BoundingBox, LineItem, OcrLine, ReceiptData, ReceiptValidation
 
 _BIZ_NO_RE = re.compile(r"(\d{3})\s*[-–—−]\s*(\d{2})\s*[-–—−]\s*(\d{5})")
 _BIZ_NO_COMPACT_RE = re.compile(r"(?<!\d)(\d{3})(\d{2})(\d{5})(?!\d)")
+_BARCODE_RE = re.compile(r"(?<!\d)(\d{8,14})(?!\d)")
+_FIVE_DIGIT_YEAR_RE = re.compile(
+    r"(?<!\d)(?P<y>20\d{3})(?P<sep>[-/.])(?P<m>\d{1,2})(?P=sep)(?P<d>\d{1,2})"
+    r"(?P<dow>\s*\([월화수목금토일]\))?"
+    r"(?:[\s_]*(?P<ampm>오전|오후|AM|PM))?"
+    r"(?:[\s_]*(?P<time>\d{1,2}\s*:\s*\d{2}(?:\s*:\s*\d{2})?))?",
+    re.IGNORECASE,
+)
 _DATE_TIME_PATTERNS = (
-    # 2026.11.28 17:11:37, 2026–12-03 21 :34 (목), 2026.11.2817:11:37, 2026.11.28_17:12:20
+    # 2026.11.28 17:11:37, 2026-11-27 오전 10:05:10, 2026–12-03 21 :34 (목)
     re.compile(
         r"(?P<date>(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2})"
         r"(?P<dow>\s*\([월화수목금토일]\))?"
-        r"(?:[\s_]*(?P<time>\d{1,2}\s*:\s*\d{2}(?:\s*:\s*\d{2})?))?"
+        r"(?:[\s_]*(?:[^\d\s]{1,3}\s+)?(?P<ampm>오전|오후|AM|PM))?"
+        r"(?:[\s_]*(?P<time>\d{1,2}\s*:\s*\d{2}(?:\s*:\s*\d{2})?))?",
+        re.IGNORECASE,
     ),
-    # 2026년 12월 03일 14:25
+    # 2026년 12월 03일 오전 10:05
     re.compile(
         r"(?P<date>(?:19|20)\d{2}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일)"
         r"(?P<dow>\s*\([월화수목금토일]\))?"
-        r"(?:[\s_]*(?P<time>\d{1,2}\s*:\s*\d{2}(?:\s*:\s*\d{2})?))?"
+        r"(?:[\s_]*(?P<ampm>오전|오후|AM|PM))?"
+        r"(?:[\s_]*(?P<time>\d{1,2}\s*:\s*\d{2}(?:\s*:\s*\d{2})?))?",
+        re.IGNORECASE,
     ),
     # Compact 8-digit YYYYMMDD followed by time (e.g., 20250922 10:50:53 or 2025092210:50:53)
     re.compile(
@@ -27,7 +40,9 @@ _DATE_TIME_PATTERNS = (
     re.compile(
         r"(?<!\d)(?P<date>\d{2}[-/.]\d{1,2}[-/.]\d{1,2})"
         r"(?P<dow>\s*\([월화수목금토일]\))?"
-        r"(?:[\s_]*(?P<time>\d{1,2}\s*:\s*\d{2}(?:\s*:\s*\d{2})?))?"
+        r"(?:[\s_]*(?P<ampm>오전|오후|AM|PM))?"
+        r"(?:[\s_]*(?P<time>\d{1,2}\s*:\s*\d{2}(?:\s*:\s*\d{2})?))?",
+        re.IGNORECASE,
     ),
 )
 _AMOUNT_RE = re.compile(r"(-?\d{1,3}(?:,\d{3})+|-?\d+)")
@@ -50,6 +65,7 @@ _HEADER_SKIP_KEYWORDS = (
     "주문번호",
     "대기번호",
     "진동벨",
+    "포스",
     "pos",
     "receipt",
 )
@@ -76,6 +92,7 @@ _FUZZY_TAX_RE = re.compile(r"부.{0,2}가.{0,2}세")
 _PRIMARY_TOTAL_KEYS = (
     "결제대상금액",
     "실결제금액",
+    "상품합계",
     "판매합계",
     "매출합계",
     "총합계",
@@ -93,6 +110,7 @@ _PRIMARY_TOTAL_KEYS = (
 )
 _SECONDARY_TOTAL_KEYS = (
     "승인금액",
+    "카드결제액",
     "카드/간편결제",
     "카드간편결제",
     "간편결제",
@@ -109,8 +127,10 @@ _FOOTER_STOP_KEYS = (
     + _SECONDARY_TOTAL_KEYS
     + (
         "총품목수량",
+        "상품총수량",
         "총수량",
         "총구매수량",
+        "총할인액",
         "할인금액",
         "할인내역",
         "거스름",
@@ -201,6 +221,37 @@ def _extract_last_amount(text: str) -> int | None:
     return _parse_int_token(matches[-1])
 
 
+def is_valid_korean_biz_number(biz_no: str) -> bool:
+    """Validate a 10-digit Korean business registration number using NTS checksum."""
+    digits_str = re.sub(r"\D", "", biz_no)
+    if len(digits_str) != 10:
+        return False
+    digits = [int(ch) for ch in digits_str]
+    weights = (1, 3, 7, 1, 3, 7, 1, 3, 5)
+    total = sum(d * w for d, w in zip(digits[:9], weights)) + (digits[8] * 5) // 10
+    check_digit = (10 - (total % 10)) % 10
+    return check_digit == digits[9]
+
+
+def _repair_five_digit_year(raw_year: str) -> str | None:
+    """Recover a 4-digit year from a 5-digit OCR insertion typo (e.g. '20326' -> '2026')."""
+    if len(raw_year) != 5 or not raw_year.startswith("20"):
+        return None
+    max_year = date.today().year + 1
+    candidates: list[int] = []
+    # Remove one inserted digit among the last 3 digits
+    tail = raw_year[2:]
+    for drop_idx in range(3):
+        cand = int("20" + tail[:drop_idx] + tail[drop_idx + 1 :])
+        if 2000 <= cand <= max_year:
+            candidates.append(cand)
+    if not candidates:
+        return None
+    cur_year = date.today().year
+    best = min(candidates, key=lambda y: abs(y - cur_year))
+    return str(best)
+
+
 def _extract_date(text: str) -> str | None:
     normalized = re.sub(r"[–—−]", "-", text)
     for pattern in _DATE_TIME_PATTERNS:
@@ -216,15 +267,42 @@ def _extract_date(text: str) -> str | None:
         else:
             date_part = f"{gd['y']}-{gd['m']}-{gd['d']}"
         dow = (gd.get("dow") or "").strip()
+        ampm = (gd.get("ampm") or "").strip()
         time_part = re.sub(r"\s*:\s*", ":", (gd.get("time") or "").strip())
         if time_part:
             t_nums = [int(n) for n in time_part.split(":")]
             if not (0 <= t_nums[0] <= 23 and 0 <= t_nums[1] <= 59):
                 time_part = ""
         result = date_part + dow
-        if time_part:
+        if ampm and time_part:
+            result = f"{result} {ampm} {time_part}"
+        elif time_part:
             result = f"{result} {time_part}"
         return result
+
+    # Fallback: recover 5-digit OCR-inserted year (e.g., "20326-11-26 21:33")
+    m5 = _FIVE_DIGIT_YEAR_RE.search(normalized)
+    if m5:
+        repaired_y = _repair_five_digit_year(m5.group("y"))
+        month = int(m5.group("m"))
+        day = int(m5.group("d"))
+        if repaired_y and 1 <= month <= 12 and 1 <= day <= 31:
+            sep = m5.group("sep")
+            date_part = f"{repaired_y}{sep}{m5.group('m')}{sep}{m5.group('d')}"
+            dow = (m5.group("dow") or "").strip()
+            ampm = (m5.group("ampm") or "").strip()
+            time_part = re.sub(r"\s*:\s*", ":", (m5.group("time") or "").strip())
+            if time_part:
+                t_nums = [int(n) for n in time_part.split(":")]
+                if not (0 <= t_nums[0] <= 23 and 0 <= t_nums[1] <= 59):
+                    time_part = ""
+            result = date_part + dow
+            if ampm and time_part:
+                result = f"{result} {ampm} {time_part}"
+            elif time_part:
+                result = f"{result} {time_part}"
+            return result
+
     return None
 
 
@@ -261,6 +339,11 @@ def _is_meta_line(text: str) -> bool:
 def _is_footer_line(text: str) -> bool:
     comp = _compact(text)
     return any(k in comp for k in _FOOTER_STOP_KEYS) or bool(_FUZZY_TAX_RE.search(comp))
+
+
+def _extract_barcode(text: str) -> str:
+    m = _BARCODE_RE.search(text)
+    return m.group(1) if m else ""
 
 
 def _clean_item_name(name: str) -> str:
@@ -492,6 +575,7 @@ def _parse_single_item_line(
         quantity=qty,
         unit_price=unit_price,
         amount=amount,
+        barcode=_extract_barcode(line.text),
         confidence=line.avg_confidence,
         raw_line=line.text.strip(),
         bbox=line.bbox,
@@ -540,6 +624,7 @@ class ReceiptParser:
         secondary_totals: list[tuple[int, float]] = []
         footer_amounts: list[int] = []
         pending_name_line: OcrLine | None = None
+        pending_num_line: tuple[OcrLine, tuple[int, int | None, int]] | None = None
 
         i = 0
         while i < len(lines):
@@ -565,11 +650,15 @@ class ReceiptParser:
                         )
                         field_confidences.append(line.avg_confidence)
 
-            if not data.transaction_date:
+            if not data.transaction_date or ":" not in data.transaction_date:
                 dt = _extract_date(text)
                 if dt:
-                    data.transaction_date = dt
-                    field_confidences.append(line.avg_confidence)
+                    if not data.transaction_date:
+                        data.transaction_date = dt
+                        field_confidences.append(line.avg_confidence)
+                    elif ":" in dt and dt.split()[0] == data.transaction_date.split()[0]:
+                        data.transaction_date = dt
+                        field_confidences.append(line.avg_confidence)
 
             # 2. Table header detection (e.g., 상품명 단가 수량 금액 / 상품명 수량 할인 금액)
             is_hdr, detected_unit_first, detected_discount = _is_table_header(text)
@@ -676,6 +765,7 @@ class ReceiptParser:
 
             # 4. Line-item parsing (only before footer starts)
             if not _is_meta_line(text):
+                # 4a. Name-first 2-line item: previous line was name, current line is numbers
                 if pending_name_line is not None:
                     num_cols = _parse_numbers_only_line(
                         line,
@@ -692,6 +782,10 @@ class ReceiptParser:
                                     quantity=qty,
                                     unit_price=unit_price,
                                     amount=amount,
+                                    barcode=(
+                                        _extract_barcode(pending_name_line.text)
+                                        or _extract_barcode(text)
+                                    ),
                                     confidence=(
                                         pending_name_line.avg_confidence + line.avg_confidence
                                     )
@@ -704,6 +798,85 @@ class ReceiptParser:
                             i += 1
                             continue
 
+                # 4b. Reverse 2-line item: previous line was [barcode] + numbers, current line has name
+                if pending_num_line is not None:
+                    prev_line, (p_qty, p_unit, p_amt) = pending_num_line
+                    item = _parse_single_item_line(
+                        line,
+                        unit_first=unit_first,
+                        has_discount=has_discount,
+                    )
+                    # Curved receipt merged prev item's name with next item's barcode+numbers
+                    if item is not None and re.match(r"^\s*\d{8,14}\s+", text):
+                        data.items.append(
+                            LineItem(
+                                name=item.name,
+                                quantity=p_qty,
+                                unit_price=p_unit,
+                                amount=p_amt,
+                                barcode=_extract_barcode(prev_line.text),
+                                confidence=(prev_line.avg_confidence + line.avg_confidence) / 2.0,
+                                raw_line=f"{prev_line.text.strip()} | {item.name}",
+                                bbox=_merge_bboxes(prev_line.bbox, line.bbox),
+                            )
+                        )
+                        pending_num_line = (
+                            line,
+                            (item.quantity, item.unit_price, item.amount),
+                        )
+                        i += 1
+                        continue
+
+                    if item is None:
+                        num_cols = _parse_numbers_only_line(
+                            line,
+                            unit_first=unit_first,
+                            has_discount=has_discount,
+                        )
+                        if num_cols is not None:
+                            pending_num_line = (line, num_cols)
+                            i += 1
+                            continue
+
+                        cleaned_cand = _clean_item_name(text)
+                        if (
+                            cleaned_cand
+                            and cleaned_cand != data.merchant_name
+                            and not any(k in comp for k in _HEADER_SKIP_KEYWORDS)
+                            and not re.fullmatch(r"[\d\-./:\s\[\]()]+", cleaned_cand)
+                        ):
+                            data.items.append(
+                                LineItem(
+                                    name=cleaned_cand,
+                                    quantity=p_qty,
+                                    unit_price=p_unit,
+                                    amount=p_amt,
+                                    barcode=_extract_barcode(prev_line.text),
+                                    confidence=(prev_line.avg_confidence + line.avg_confidence)
+                                    / 2.0,
+                                    raw_line=f"{prev_line.text.strip()} | {text}",
+                                    bbox=_merge_bboxes(prev_line.bbox, line.bbox),
+                                )
+                            )
+                            pending_num_line = None
+                            i += 1
+                            continue
+
+                    pending_num_line = None
+
+                # 4c. Start of reverse 2-line item: "[barcode] unit qty amount"
+                if pending_name_line is None and re.match(r"^\s*\d{8,14}\s+", text):
+                    num_cols = _parse_numbers_only_line(
+                        line,
+                        unit_first=unit_first,
+                        has_discount=has_discount,
+                    )
+                    if num_cols is not None:
+                        pending_num_line = (line, num_cols)
+                        i += 1
+                        continue
+
+                # 4d. Standard single-line item
                 item = _parse_single_item_line(
                     line,
                     unit_first=unit_first,
@@ -766,7 +939,7 @@ class ReceiptParser:
         elif tax_sum is not None:
             data.total_amount = tax_sum
 
-        # 6. Recover tax/subtotal via exact arithmetic if noise corrupted one label
+        # 6. Recover tax/subtotal/exempt amount via exact arithmetic if noise corrupted one label
         if data.total_amount is not None:
             if data.subtotal is not None and data.tax is None:
                 diff_vat = data.total_amount - data.subtotal
@@ -778,6 +951,10 @@ class ReceiptParser:
                 cand_sub = data.total_amount - data.tax
                 if cand_sub > 0 and cand_sub in footer_amounts:
                     data.subtotal = cand_sub
+            elif data.subtotal is not None and data.tax is not None:
+                missing_exempt = data.total_amount - (data.subtotal + data.tax)
+                if missing_exempt > 0 and missing_exempt in footer_amounts:
+                    data.subtotal += missing_exempt
 
         data.validation = self._validate(data, lines, field_confidences)
         return data
@@ -798,7 +975,26 @@ class ReceiptParser:
         diff = (expected_total - items_sum) if expected_total is not None else 0
         is_balanced = expected_total is not None and diff == 0
 
-        # Evaluate OCR confidence on extracted accounting fields & items first;
+        # 1. Business registration number NTS checksum check
+        biz_valid: bool | None = None
+        if data.business_number:
+            biz_valid = is_valid_korean_biz_number(data.business_number)
+            if not biz_valid:
+                warnings.append(
+                    f"Business number ({data.business_number}) failed NTS checksum verification."
+                )
+
+        # 2. Tax arithmetic consistency check (subtotal + tax == expected_total)
+        tax_consistent: bool | None = None
+        if expected_total is not None and data.subtotal is not None and data.tax is not None:
+            tax_diff = abs((data.subtotal + data.tax) - expected_total)
+            tax_consistent = tax_diff <= 10
+            if not tax_consistent:
+                warnings.append(
+                    f"Subtotal ({data.subtotal:,}) + tax ({data.tax:,}) differs from total ({expected_total:,})."
+                )
+
+        # 3. Evaluate OCR confidence on extracted accounting fields & items first;
         # only include decorative/unparsed raw lines when arithmetic is unbalanced.
         checked_confs = list(field_confidences or []) + [item.confidence for item in data.items]
         if not is_balanced or not checked_confs:
@@ -816,6 +1012,8 @@ class ReceiptParser:
                 diff_amount=0,
                 is_balanced=False,
                 has_low_confidence=has_low_conf,
+                business_number_valid=biz_valid,
+                tax_consistent=tax_consistent,
                 warnings=warnings,
             )
 
@@ -830,5 +1028,7 @@ class ReceiptParser:
             diff_amount=diff,
             is_balanced=is_balanced,
             has_low_confidence=has_low_conf,
+            business_number_valid=biz_valid,
+            tax_consistent=tax_consistent,
             warnings=warnings,
         )

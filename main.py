@@ -194,9 +194,14 @@ class ReceiptReviewApp:
             )
 
         val = receipt.validation
-        if val and val.is_balanced:
+        if val and val.is_balanced and not val.warnings:
             self.status_label.config(
                 text=f"완료 ({len(receipt.items)}건 품목) — 검산 일치 (OK)", fg="green"
+            )
+        elif val and val.is_balanced and val.warnings:
+            warn = " / ".join(val.warnings)
+            self.status_label.config(
+                text=f"검산 일치 ({len(receipt.items)}건 품목) — 참고: {warn}", fg="#B45309"
             )
         elif val:
             warn = " / ".join(val.warnings) if val.warnings else f"차액: {val.diff_amount:,}"

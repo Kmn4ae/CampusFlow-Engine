@@ -75,6 +75,7 @@ class LineItem:
     quantity: int = 1
     unit_price: int | None = None
     amount: int = 0
+    barcode: str = ""
     confidence: float = 1.0
     raw_line: str = ""
     bbox: BoundingBox | None = None
@@ -82,13 +83,16 @@ class LineItem:
 
 @dataclass(slots=True)
 class ReceiptValidation:
-    """Arithmetic and confidence validation summary."""
+    """Arithmetic, checksum, and image quality validation summary."""
 
     items_sum: int
     expected_total: int | None
     diff_amount: int
     is_balanced: bool
     has_low_confidence: bool
+    business_number_valid: bool | None = None
+    tax_consistent: bool | None = None
+    blur_score: float | None = None
     warnings: list[str] = field(default_factory=list)
 
 

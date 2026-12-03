@@ -9,12 +9,15 @@ class EngineConfig:
     ocr_version: str | None = None
     use_doc_orientation_classify: bool = False
     use_doc_unwarping: bool = False
+    auto_retry_unwarping: bool = True
     use_textline_orientation: bool = False
     return_word_box: bool = True
     text_det_thresh: float = 0.25
     text_det_box_thresh: float = 0.45
     text_det_unclip_ratio: float = 1.6
     max_image_side: int = 1600
+    min_image_side: int = 250
+    blur_threshold: float = 120.0
     auto_crop_receipt: bool = True
     normalize_lighting: bool = True
     enhance_contrast: bool = False
