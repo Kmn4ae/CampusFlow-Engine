@@ -251,6 +251,15 @@ class ReceiptReviewApp:
             total_amount=_to_int(self.meta_entries["total_amount"].get()),
             items=items,
             validation=self.current_receipt.validation if self.current_receipt else None,
+            file_hash=self.current_receipt.file_hash if self.current_receipt else "",
+            receipt_fingerprint=(
+                self.current_receipt.receipt_fingerprint if self.current_receipt else ""
+            ),
+            image_path=self.current_receipt.image_path if self.current_receipt else "",
+            duplicate_of_id=self.current_receipt.duplicate_of_id if self.current_receipt else None,
+            duplicate_reason=(
+                self.current_receipt.duplicate_reason if self.current_receipt else ""
+            ),
         )
 
     def save_excel(self) -> None:
@@ -267,12 +276,31 @@ class ReceiptReviewApp:
             return
         edited = self._collect_edited_receipt()
         export_excel([edited], output_path=save_path)
-        saved_id = None
+        save_result = None
         if self.engine is not None:
             fname = self.current_file.name if self.current_file else ""
-            saved_id = self.engine.learn(edited, source_filename=fname)
-        target_msg = f"Supabase DB (id={saved_id})" if saved_id is not None else "로컬 사전 DB"
-        messagebox.showinfo("완료", f"엑셀 저장 및 {target_msg} 반영 완료:\n{save_path}")
+            save_result = self.engine.learn(
+                edited,
+                source_filename=fname,
+                source_file=self.current_file,
+            )
+        if save_result is None:
+            target_msg = "로컬 사전 DB 반영 완료"
+        elif save_result.is_duplicate:
+            if save_result.image_backfilled:
+                target_msg = (
+                    f"중복 영수증 감지(기존 id={save_result.receipt_id}, 신규 추가 생략) "
+                    f"— 누락된 원본 이미지 Storage 업로드 완료"
+                )
+            else:
+                target_msg = (
+                    f"중복 영수증 감지(기존 id={save_result.receipt_id}, "
+                    f"사유={save_result.duplicate_reason}) — DB 중복 저장 생략"
+                )
+        else:
+            img_note = f", 원본 이미지 보관됨({save_result.image_path})" if save_result.image_path else ""
+            target_msg = f"Supabase DB 저장 완료 (id={save_result.receipt_id}{img_note})"
+        messagebox.showinfo("완료", f"엑셀 저장 및 {target_msg}:\n{save_path}")
 
 
 if __name__ == "__main__":

@@ -26,3 +26,5 @@ class EngineConfig:
     low_confidence_threshold: float = 0.80
     enable_normalizer: bool = True
     catalog_db_path: str = "~/.campusflow/catalog.db"
+    storage_bucket: str = "receipt-images"
+    upload_receipt_images: bool = True

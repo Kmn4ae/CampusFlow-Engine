@@ -1,14 +1,106 @@
+from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
+import mimetypes
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 from .catalog import CatalogItemEntry, MerchantEntry
 from .schemas import ReceiptData
 
+DEFAULT_STORAGE_BUCKET = "receipt-images"
+
+_MIME_BY_EXT = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".heic": "image/heic",
+    ".pdf": "application/pdf",
+}
+
+_DATE_FP_RE = re.compile(
+    r"(20\d{2})\D*(\d{1,2})\D*(\d{1,2})(?:\D+(\d{1,2})\D+(\d{2}))?"
+)
+_AMPM_RE = re.compile(r"(오전|오후|\bAM\b|\bPM\b)", re.IGNORECASE)
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def compute_file_hash(source: str | Path | bytes) -> str:
+    """Compute SHA-256 hex digest of a receipt file path or raw bytes."""
+    if isinstance(source, (bytes, bytearray)):
+        return hashlib.sha256(source).hexdigest()
+    path = Path(source)
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def compute_receipt_fingerprint(
+    business_number: str,
+    transaction_date: str,
+    total_amount: int | None,
+) -> str:
+    """Build deterministic semantic key: '<10-digit-biz>|<YYYYMMDD[HHMM]>|<total>'.
+
+    Returns '' if any key field is missing so incomplete receipts do not collide.
+    """
+    biz_digits = re.sub(r"\D", "", business_number or "")
+    if len(biz_digits) != 10 or total_amount is None or not (transaction_date or "").strip():
+        return ""
+
+    m = _DATE_FP_RE.search(transaction_date)
+    if m:
+        year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if m.group(4) is not None and m.group(5) is not None:
+            ampm_m = _AMPM_RE.search(transaction_date)
+            ampm = ampm_m.group(1).upper() if ampm_m else ""
+            hour, minute = int(m.group(4)), int(m.group(5))
+            if ampm in ("오후", "PM") and 1 <= hour < 12:
+                hour += 12
+            elif ampm in ("오전", "AM") and hour == 12:
+                hour = 0
+            date_key = f"{year:04d}{month:02d}{day:02d}{hour:02d}{minute:02d}"
+        else:
+            date_key = f"{year:04d}{month:02d}{day:02d}"
+    else:
+        digits = re.sub(r"\D", "", transaction_date)
+        if len(digits) < 8:
+            return ""
+        date_key = digits[:12]
+
+    return f"{biz_digits}|{date_key}|{int(total_amount)}"
+
+
+@dataclass(slots=True)
+class DuplicateMatch:
+    """Existing receipt matched by file_hash or semantic receipt_fingerprint."""
+
+    receipt_id: int
+    match_type: str  # "file_hash" | "fingerprint"
+    source_filename: str = ""
+    merchant_name: str = ""
+    transaction_date: str = ""
+    total_amount: int | None = None
+    image_path: str = ""
+
+
+@dataclass(slots=True)
+class SaveReceiptResult:
+    """Outcome of saving a verified receipt into Supabase DB + Storage."""
+
+    receipt_id: int
+    is_duplicate: bool = False
+    duplicate_reason: str = ""
+    image_path: str = ""
+    image_backfilled: bool = False
 
 
 def load_dotenv(env_path: str | Path = ".env") -> dict[str, str]:
@@ -304,18 +396,87 @@ class SupabaseCatalogStore(_PostgrestBase):
 class SupabaseReceiptStore(_PostgrestBase):
     """Stores parsed/verified ReceiptData and LineItems into Supabase public.receipts."""
 
+    def find_duplicate(
+        self,
+        *,
+        file_hash: str = "",
+        receipt_fingerprint: str = "",
+        user_id: str | None = None,
+    ) -> DuplicateMatch | None:
+        """Check whether a receipt already exists by SHA-256 file_hash or semantic fingerprint."""
+        user_filter = f"eq.{user_id}" if user_id else "is.null"
+        cols = "id,source_filename,merchant_name,transaction_date,total_amount,image_path"
+
+        if file_hash.strip():
+            rows = self._get(
+                "receipts",
+                {
+                    "select": cols,
+                    "user_id": user_filter,
+                    "file_hash": f"eq.{file_hash.strip()}",
+                    "limit": "1",
+                },
+            )
+            if rows:
+                return self._row_to_dup(rows[0], "file_hash")
+
+        if receipt_fingerprint.strip():
+            rows = self._get(
+                "receipts",
+                {
+                    "select": cols,
+                    "user_id": user_filter,
+                    "receipt_fingerprint": f"eq.{receipt_fingerprint.strip()}",
+                    "limit": "1",
+                },
+            )
+            if rows:
+                return self._row_to_dup(rows[0], "fingerprint")
+
+        return None
+
+    def update_image_path(self, receipt_id: int, image_path: str) -> None:
+        if not image_path.strip():
+            return
+        self._patch(
+            "receipts",
+            {"id": f"eq.{receipt_id}"},
+            {"image_path": image_path.strip(), "updated_at": _utc_now_iso()},
+        )
+
     def save_receipt(
         self,
         receipt: ReceiptData,
         *,
         source_filename: str = "",
         user_id: str | None = None,
+        file_hash: str | None = None,
+        receipt_fingerprint: str | None = None,
+        image_path: str | None = None,
     ) -> int:
         val = receipt.validation
         items_sum = val.items_sum if val else sum(it.amount for it in receipt.items)
+        resolved_hash = (file_hash if file_hash is not None else receipt.file_hash).strip()
+        resolved_fp = (
+            receipt_fingerprint
+            if receipt_fingerprint is not None
+            else (
+                receipt.receipt_fingerprint
+                or compute_receipt_fingerprint(
+                    receipt.business_number,
+                    receipt.transaction_date,
+                    receipt.total_amount,
+                )
+            )
+        ).strip()
+        resolved_img = (image_path if image_path is not None else receipt.image_path).strip()
+
         payload: dict[str, Any] = {
             "user_id": user_id,
             "source_filename": source_filename,
+            "file_hash": resolved_hash,
+            "receipt_fingerprint": resolved_fp,
+            "image_path": resolved_img,
             "merchant_name": receipt.merchant_name,
             "business_number": receipt.business_number,
             "transaction_date": receipt.transaction_date,
@@ -351,3 +512,139 @@ class SupabaseReceiptStore(_PostgrestBase):
             self._post("receipt_items", item_rows, prefer="return=minimal")
 
         return receipt_id
+
+    @staticmethod
+    def _row_to_dup(row: dict[str, Any], match_type: str) -> DuplicateMatch:
+        return DuplicateMatch(
+            receipt_id=int(row["id"]),
+            match_type=match_type,
+            source_filename=str(row.get("source_filename", "")),
+            merchant_name=str(row.get("merchant_name", "")),
+            transaction_date=str(row.get("transaction_date", "")),
+            total_amount=int(row["total_amount"]) if row.get("total_amount") is not None else None,
+            image_path=str(row.get("image_path", "")),
+        )
+
+
+class SupabaseStorageStore:
+    """Lightweight Supabase Storage REST client using httpx for original receipt archival."""
+
+    def __init__(
+        self,
+        url: str,
+        api_key: str,
+        *,
+        bucket: str | None = None,
+        timeout: float = 30.0,
+        client: Any = None,
+    ) -> None:
+        self.project_url = url.rstrip("/")
+        self.base_url = f"{self.project_url}/storage/v1"
+        self.api_key = api_key
+        self.bucket = (
+            bucket
+            or os.environ.get("SUPABASE_STORAGE_BUCKET", "").strip()
+            or DEFAULT_STORAGE_BUCKET
+        )
+        self._owns_client = client is None
+        if client is not None:
+            self._client = client
+        else:
+            import httpx
+
+            self._client = httpx.Client(
+                base_url=self.base_url,
+                timeout=timeout,
+                headers={
+                    "apikey": api_key,
+                    "Authorization": f"Bearer {api_key}",
+                },
+            )
+
+    def close(self) -> None:
+        if self._owns_client and hasattr(self._client, "close"):
+            self._client.close()
+
+    @staticmethod
+    def _detect_ext_and_mime(filename: str) -> tuple[str, str]:
+        ext = Path(filename).suffix.lower() if filename else ""
+        if ext in _MIME_BY_EXT:
+            return ext, _MIME_BY_EXT[ext]
+        guessed, _ = mimetypes.guess_type(filename or "")
+        return (ext or ".bin"), (guessed or "application/octet-stream")
+
+    @classmethod
+    def build_object_path(
+        cls,
+        *,
+        file_hash: str,
+        filename: str = "",
+        user_id: str | None = None,
+        now: datetime | None = None,
+    ) -> str:
+        """Build deterministic ASCII-safe path: '<user_id|local>/<YYYY>/<MM>/<hash16><ext>'."""
+        ext, _ = cls._detect_ext_and_mime(filename)
+        ts = now or datetime.now(timezone.utc)
+        owner = (user_id or "local").strip().strip("/")
+        short_hash = file_hash[:16]
+        return f"{owner}/{ts.year:04d}/{ts.month:02d}/{short_hash}{ext}"
+
+    def upload_receipt_file(
+        self,
+        source: str | Path | bytes,
+        *,
+        filename: str = "",
+        file_hash: str = "",
+        user_id: str | None = None,
+        bucket: str | None = None,
+        upsert: bool = True,
+    ) -> str:
+        """Upload raw receipt image/PDF to private Supabase Storage and return object_path."""
+        if isinstance(source, (bytes, bytearray)):
+            raw_bytes = bytes(source)
+            resolved_name = filename or "receipt.jpg"
+        else:
+            path = Path(source)
+            raw_bytes = path.read_bytes()
+            resolved_name = filename or path.name
+
+        resolved_hash = file_hash.strip() or hashlib.sha256(raw_bytes).hexdigest()
+        _, mime = self._detect_ext_and_mime(resolved_name)
+        object_path = self.build_object_path(
+            file_hash=resolved_hash,
+            filename=resolved_name,
+            user_id=user_id,
+        )
+        target_bucket = bucket or self.bucket
+        headers = {
+            "Content-Type": mime,
+            "x-upsert": "true" if upsert else "false",
+        }
+        resp = self._client.post(
+            f"/object/{target_bucket}/{object_path}",
+            content=raw_bytes,
+            headers=headers,
+        )
+        resp.raise_for_status()
+        return object_path
+
+    def create_signed_url(
+        self,
+        object_path: str,
+        *,
+        expires_in: int = 3600,
+        bucket: str | None = None,
+    ) -> str:
+        """Generate a temporary signed URL to view a private receipt image."""
+        target_bucket = bucket or self.bucket
+        clean_path = object_path.lstrip("/")
+        resp = self._client.post(
+            f"/object/sign/{target_bucket}/{clean_path}",
+            json={"expiresIn": int(expires_in)},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        signed_part = str(data.get("signedURL") or data.get("signedUrl") or "")
+        if signed_part.startswith("http://") or signed_part.startswith("https://"):
+            return signed_part
+        return f"{self.base_url}{signed_part}"

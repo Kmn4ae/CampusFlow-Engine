@@ -1,4 +1,4 @@
-"""Batch-ingest a folder of receipt images/PDFs into Supabase (or local SQLite)."""
+"""Batch-ingest a folder of receipt images/PDFs into Supabase DB + Storage (or local SQLite)."""
 
 import argparse
 from pathlib import Path
@@ -7,24 +7,77 @@ from engine import EngineConfig, ReceiptOcrEngine
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Batch-ingest receipt files into DB.")
+    parser = argparse.ArgumentParser(
+        description="Batch-ingest receipt files into Supabase DB & Storage (with dedup guard)."
+    )
     parser.add_argument("folder", type=Path, help="Folder containing receipt images/PDFs")
+    parser.add_argument(
+        "--no-upload",
+        action="store_true",
+        help="Skip uploading original receipt files to Supabase Storage.",
+    )
+    parser.add_argument(
+        "--allow-duplicate",
+        action="store_true",
+        help="Insert rows even if a matching file_hash or fingerprint already exists.",
+    )
     args = parser.parse_args()
 
-    engine = ReceiptOcrEngine(EngineConfig())
-    mode = "Supabase" if engine.receipt_store is not None else "Local SQLite"
+    cfg = EngineConfig(upload_receipt_images=not args.no_upload)
+    engine = ReceiptOcrEngine(cfg)
+    mode = "Supabase (DB + Storage)" if engine.receipt_store is not None else "Local SQLite"
     print(f"Target store: {mode}")
 
-    exts = {".jpg", ".jpeg", ".png", ".webp", ".pdf"}
+    exts = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".pdf"}
     files = sorted(p for p in args.folder.iterdir() if p.is_file() and p.suffix.lower() in exts)
+
+    inserted = 0
+    duplicates = 0
+    backfilled = 0
+    skipped = 0
+
     for path in files:
         receipt = engine.process(path)
         val = receipt.validation
         if val and val.is_balanced:
-            rid = engine.learn(receipt, source_filename=path.name)
-            print(f"[OK] {path.name} -> {receipt.merchant_name} ({receipt.total_amount:,}원, db_id={rid})")
+            res = engine.learn(
+                receipt,
+                source_filename=path.name,
+                source_file=path,
+                upload_image=not args.no_upload,
+                allow_duplicate=args.allow_duplicate,
+            )
+            if res is None:
+                inserted += 1
+                print(f"[OK] {path.name} -> {receipt.merchant_name} ({receipt.total_amount:,}원, local)")
+            elif res.is_duplicate and res.image_backfilled:
+                duplicates += 1
+                backfilled += 1
+                print(
+                    f"[DUPLICATE+IMAGE] {path.name} -> existing id={res.receipt_id} "
+                    f"({res.duplicate_reason}), uploaded image={res.image_path}"
+                )
+            elif res.is_duplicate:
+                duplicates += 1
+                print(
+                    f"[DUPLICATE] {path.name} -> existing id={res.receipt_id} "
+                    f"({res.duplicate_reason}), skipped"
+                )
+            else:
+                inserted += 1
+                img_str = f", image={res.image_path}" if res.image_path else ""
+                print(
+                    f"[OK] {path.name} -> {receipt.merchant_name} "
+                    f"({receipt.total_amount:,}원, db_id={res.receipt_id}{img_str})"
+                )
         else:
+            skipped += 1
             print(f"[SKIP/CHECK] {path.name} -> unbalanced or incomplete ({val.warnings if val else ''})")
+
+    print(
+        f"\nSummary: inserted={inserted}, duplicates={duplicates} "
+        f"(images_backfilled={backfilled}), skipped={skipped}"
+    )
 
 
 if __name__ == "__main__":

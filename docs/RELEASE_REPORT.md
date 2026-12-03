@@ -4,7 +4,39 @@
 
 ---
 
-## v0.1.8 (최신) — Supabase PostgreSQL 정식 연동 · 영수증/카탈로그 스키마 · 배치 적재 CLI
+## v0.1.9 (최신) — 중복 영수증 업로드 방지 · Supabase Storage 원본 이미지 보관
+
+### 1. 수정된 부분
+* `supabase/schema.sql` 및 원격 마이그레이션(`add_receipt_dedup_and_storage_bucket`):
+  * `public.receipts`에 `file_hash`, `receipt_fingerprint`, `image_path` 컬럼 추가
+  * 멀티테넌트 격리(`coalesce(user_id, '00000000-0000-0000-0000-000000000000'::uuid)`) 기반 `file_hash` 유니크 부분 인덱스(`uq_receipts_user_file_hash`) 및 `receipt_fingerprint` 부분 인덱스(`idx_receipts_user_fingerprint`) 추가
+  * Private Storage 버킷 `receipt-images`(최대 10MiB, `jpeg/png/webp/heic/pdf` 허용) 및 `storage.objects` 소유자 격리 RLS 정책 4종(`SELECT`, `INSERT`, `UPDATE`, `DELETE`) 적용
+* `engine/schemas.py`, `engine/config.py`, `.env.example`: `ReceiptData`에 `file_hash`, `receipt_fingerprint`, `image_path`, `duplicate_of_id`, `duplicate_reason` 필드 추가 및 `storage_bucket`, `upload_receipt_images` 설정 추가
+* `engine/supabase_store.py`: `compute_file_hash()`(SHA-256), `compute_receipt_fingerprint()`(`사업자번호|YYYYMMDDHHMM|총합계`, 한국어 오전/오후 24시간 정규화 포함), `SupabaseReceiptStore.find_duplicate()`/`update_image_path()`, `SupabaseStorageStore`(Private 버킷 업로드·Signed URL 발급) 구현
+* `engine/__init__.py`: `process()`에서 해시·지문 계산 및 기존 DB 중복 사전 감지 경고 표시, `learn()`에서 중복 행 삽입 차단 + 누락된 원본 이미지 자동 보완 업로드(`image_backfilled`) 및 신규 영수증 원본 Storage 보관 연동
+* `main.py`, `examples/ingest_folder.py`: 중복 감지/이미지 보관 결과를 GUI 알림 및 배치 CLI 로그(`[OK]`, `[DUPLICATE+IMAGE]`, `[DUPLICATE]`)로 표시, `--no-upload`/`--allow-duplicate` 옵션 추가
+* `tests/test_supabase_store.py`: SHA-256 해시, 오전/오후 지문 정규화, 2중 중복 감지, Storage 업로드·Signed URL, 중복 시 누락 이미지 보완 업로드 단위 테스트 추가 (전체 19건)
+
+### 2. 기술적으로 추가된 요소
+* **2단계 하이브리드 중복 방지 (SHA-256 파일 해시 + 거래 지문)**:
+  1. **1차 (`file_hash`)**: 동일한 파일을 이름을 바꿔 재업로드해도 DB 유니크 부분 인덱스 및 사전 조회로 100% 차단
+  2. **2차 (`receipt_fingerprint`)**: 같은 영수증을 다시 촬영하거나 크롭해 파일 바이트가 달라도 `10자리 사업자번호 + 분 단위 거래일시(오전/오후 정규화) + 총합계` 조합으로 중복 거래 감지
+* **결정론적 ASCII 경로 기반 Private Storage 보관 (`SupabaseStorageStore`)**:
+  * 원본 파일명에 한글·공백이 있어도 안전한 `{user_id|local}/{YYYY}/{MM}/{sha256[:16]}{ext}` 경로로 업로드(`x-upsert: true`)해 중복 저장으로 인한 용량 낭비 방지
+  * 외부 SDK 추가 없이 기존 `httpx`만으로 `/storage/v1/object/...` 업로드 및 `/storage/v1/object/sign/...` 임시 서명 URL 발급 지원
+* **중복 건 누락 이미지 자동 보완(Backfill)**: 이미 DB에만 적재된 기존 영수증에 원본 파일을 다시 투입하면 중복 행을 만들지 않고 `receipt-images` 버킷에 원본만 올려 `receipts.image_path`를 자동 연결
+
+### 3. 이전 버전(`ab03bed`) 대비 개선점
+* 동일 영수증 실수 재업로드 시 정산 금액이 이중 집계되던 위험을 DB 제약조건과 애플리케이션 레벨 양쪽에서 차단
+* 추출 텍스트뿐 아니라 **원본 영수증 사진/PDF 자체를 비공개 클라우드 스토리지에 안전하게 연결 보관**할 수 있어 정산 감사·웹 검수 뷰(원본 ↔ 추출값 대조)의 기반 완성
+
+### 4. 기술적 요소를 추가한 이유
+* 정산·경비 처리 시스템에서 가장 치명적인 운영 사고 중 하나가 **중복 청구(이중 등록)**이며, 실무에서는 반드시 **원본 증빙 이미지 보관**이 요구됩니다.
+* Storage 버킷을 처음부터 `public = false` + `{user_id}/...` 경로 기반 RLS 4종(`SELECT/INSERT/UPDATE/DELETE`)으로 구성해 두어, 향후 멀티테넌트 웹 앱과 Supabase Auth를 붙일 때 보안 재설계 없이 즉시 안전하게 사용할 수 있습니다.
+
+---
+
+## v0.1.8 (`ab03bed`) — Supabase PostgreSQL 정식 연동 · 영수증/카탈로그 스키마 · 배치 적재 CLI
 
 ### 1. 수정된 부분
 * `supabase/schema.sql` *(신규)*: PostgreSQL/Supabase용 4개 테이블(`catalog_merchants`, `catalog_items`, `receipts`, `receipt_items`), B-tree/부분 인덱스, Row Level Security(RLS) 정책 정의 및 원격 프로젝트 마이그레이션(`create_receipt_ocr_tables`) 적용

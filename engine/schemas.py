@@ -111,6 +111,11 @@ class ReceiptData:
     items: list[LineItem] = field(default_factory=list)
     validation: ReceiptValidation | None = None
     raw_lines: list[OcrLine] = field(default_factory=list)
+    file_hash: str = ""
+    receipt_fingerprint: str = ""
+    image_path: str = ""
+    duplicate_of_id: int | None = None
+    duplicate_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -7,8 +7,13 @@ from .normalizer import ReceiptNormalizer, jamo_similarity, to_jamo_sequence
 from .parser import ReceiptParser, is_valid_korean_biz_number
 from .schemas import LineItem, OcrLine, OcrToken, ReceiptData, ReceiptValidation
 from .supabase_store import (
+    DuplicateMatch,
+    SaveReceiptResult,
     SupabaseCatalogStore,
     SupabaseReceiptStore,
+    SupabaseStorageStore,
+    compute_file_hash,
+    compute_receipt_fingerprint,
     get_supabase_credentials,
 )
 
@@ -50,6 +55,8 @@ class ReceiptOcrEngine:
         config: EngineConfig | None = None,
         *,
         catalog_store: CatalogStore | None = None,
+        receipt_store: SupabaseReceiptStore | None = None,
+        storage_store: SupabaseStorageStore | None = None,
     ) -> None:
         from .ocr_paddle import PaddleOcrBackend
 
@@ -60,12 +67,20 @@ class ReceiptOcrEngine:
             low_confidence_threshold=self.config.low_confidence_threshold
         )
         self.catalog_store: CatalogStore | None = catalog_store
-        self.receipt_store: SupabaseReceiptStore | None = None
+        self.receipt_store: SupabaseReceiptStore | None = receipt_store
+        self.storage_store: SupabaseStorageStore | None = storage_store
         if self.catalog_store is None and self.config.enable_normalizer:
             creds = get_supabase_credentials()
             if creds is not None:
                 self.catalog_store = SupabaseCatalogStore(creds[0], creds[1])
-                self.receipt_store = SupabaseReceiptStore(creds[0], creds[1])
+                if self.receipt_store is None:
+                    self.receipt_store = SupabaseReceiptStore(creds[0], creds[1])
+                if self.storage_store is None:
+                    self.storage_store = SupabaseStorageStore(
+                        creds[0],
+                        creds[1],
+                        bucket=self.config.storage_bucket,
+                    )
             else:
                 self.catalog_store = SQLiteCatalogStore(self.config.catalog_db_path)
         self.normalizer = (
@@ -136,6 +151,14 @@ class ReceiptOcrEngine:
         if self.normalizer is not None:
             self.normalizer.normalize(receipt)
 
+        # Compute file hash & semantic transaction fingerprint for duplicate detection
+        receipt.file_hash = compute_file_hash(source)
+        receipt.receipt_fingerprint = compute_receipt_fingerprint(
+            receipt.business_number,
+            receipt.transaction_date,
+            receipt.total_amount,
+        )
+
         # Attach image quality diagnostics to validation
         if receipt.validation is not None:
             receipt.validation.blur_score = round(min_blur, 1) if min_blur is not None else None
@@ -148,15 +171,113 @@ class ReceiptOcrEngine:
                     f"Image appears slightly blurry (sharpness={min_blur:.1f} < {self.config.blur_threshold:.0f}); please verify text."
                 )
 
+        # Check Supabase for existing duplicate receipt (best-effort; never breaks offline OCR)
+        if self.receipt_store is not None and (receipt.file_hash or receipt.receipt_fingerprint):
+            try:
+                dup = self.receipt_store.find_duplicate(
+                    file_hash=receipt.file_hash,
+                    receipt_fingerprint=receipt.receipt_fingerprint,
+                )
+            except Exception:
+                dup = None
+            if dup is not None:
+                receipt.duplicate_of_id = dup.receipt_id
+                receipt.duplicate_reason = dup.match_type
+                receipt.image_path = dup.image_path
+                if receipt.validation is not None:
+                    reason_label = "동일 파일 해시" if dup.match_type == "file_hash" else "동일 거래 정보"
+                    receipt.validation.warnings.append(
+                        f"중복 영수증 감지 ({reason_label}, 기존 DB id={dup.receipt_id})."
+                    )
+
         return receipt
 
-    def learn(self, receipt: ReceiptData, *, source_filename: str = "") -> int | None:
-        """Store human-verified receipt details into catalog (and Supabase archive if configured)."""
+    def learn(
+        self,
+        receipt: ReceiptData,
+        *,
+        source_filename: str = "",
+        source_file: "str | Path | bytes | None" = None,
+        user_id: str | None = None,
+        upload_image: bool | None = None,
+        allow_duplicate: bool = False,
+    ) -> SaveReceiptResult | None:
+        """Store human-verified receipt into catalog and Supabase DB/Storage (with dedup guard)."""
+        if source_file is not None and not receipt.file_hash:
+            receipt.file_hash = compute_file_hash(source_file)
+        receipt.receipt_fingerprint = compute_receipt_fingerprint(
+            receipt.business_number,
+            receipt.transaction_date,
+            receipt.total_amount,
+        )
+
         if self.normalizer is not None:
             self.normalizer.learn(receipt)
-        if self.receipt_store is not None:
-            return self.receipt_store.save_receipt(receipt, source_filename=source_filename)
-        return None
+
+        if self.receipt_store is None:
+            return None
+
+        should_upload = (
+            self.config.upload_receipt_images if upload_image is None else upload_image
+        ) and (source_file is not None and self.storage_store is not None)
+
+        if not allow_duplicate:
+            dup = self.receipt_store.find_duplicate(
+                file_hash=receipt.file_hash,
+                receipt_fingerprint=receipt.receipt_fingerprint,
+                user_id=user_id,
+            )
+            if dup is not None:
+                receipt.duplicate_of_id = dup.receipt_id
+                receipt.duplicate_reason = dup.match_type
+                if should_upload and not dup.image_path and self.storage_store is not None:
+                    uploaded_path = self.storage_store.upload_receipt_file(
+                        source_file,
+                        filename=source_filename,
+                        file_hash=receipt.file_hash,
+                        user_id=user_id,
+                    )
+                    self.receipt_store.update_image_path(dup.receipt_id, uploaded_path)
+                    receipt.image_path = uploaded_path
+                    return SaveReceiptResult(
+                        receipt_id=dup.receipt_id,
+                        is_duplicate=True,
+                        duplicate_reason=dup.match_type,
+                        image_path=uploaded_path,
+                        image_backfilled=True,
+                    )
+                receipt.image_path = dup.image_path
+                return SaveReceiptResult(
+                    receipt_id=dup.receipt_id,
+                    is_duplicate=True,
+                    duplicate_reason=dup.match_type,
+                    image_path=dup.image_path,
+                    image_backfilled=False,
+                )
+
+        uploaded_path = receipt.image_path
+        if should_upload and self.storage_store is not None:
+            uploaded_path = self.storage_store.upload_receipt_file(
+                source_file,
+                filename=source_filename,
+                file_hash=receipt.file_hash,
+                user_id=user_id,
+            )
+            receipt.image_path = uploaded_path
+
+        receipt_id = self.receipt_store.save_receipt(
+            receipt,
+            source_filename=source_filename,
+            user_id=user_id,
+            file_hash=receipt.file_hash,
+            receipt_fingerprint=receipt.receipt_fingerprint,
+            image_path=uploaded_path,
+        )
+        return SaveReceiptResult(
+            receipt_id=receipt_id,
+            is_duplicate=False,
+            image_path=uploaded_path,
+        )
 
 
 def __getattr__(name: str) -> Any:
@@ -182,6 +303,7 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "CatalogItemEntry",
     "CatalogStore",
+    "DuplicateMatch",
     "EngineConfig",
     "LineItem",
     "MerchantEntry",
@@ -194,8 +316,12 @@ __all__ = [
     "ReceiptParser",
     "ReceiptValidation",
     "SQLiteCatalogStore",
+    "SaveReceiptResult",
     "SupabaseCatalogStore",
     "SupabaseReceiptStore",
+    "SupabaseStorageStore",
+    "compute_file_hash",
+    "compute_receipt_fingerprint",
     "export_excel",
     "get_supabase_credentials",
     "is_valid_korean_biz_number",

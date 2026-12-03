@@ -36,6 +36,9 @@ create table if not exists public.receipts (
     id bigint generated always as identity primary key,
     user_id uuid,
     source_filename text not null default '',
+    file_hash text not null default '',
+    receipt_fingerprint text not null default '',
+    image_path text not null default '',
     merchant_name text not null default '',
     business_number text not null default '',
     transaction_date text not null default '',
@@ -63,6 +66,20 @@ create index if not exists idx_receipts_business_number
 create index if not exists idx_receipts_created_at
     on public.receipts (created_at desc);
 
+create unique index if not exists uq_receipts_user_file_hash
+    on public.receipts (
+        coalesce(user_id, '00000000-0000-0000-0000-000000000000'::uuid),
+        file_hash
+    )
+    where file_hash <> '';
+
+create index if not exists idx_receipts_user_fingerprint
+    on public.receipts (
+        coalesce(user_id, '00000000-0000-0000-0000-000000000000'::uuid),
+        receipt_fingerprint
+    )
+    where receipt_fingerprint <> '';
+
 create table if not exists public.receipt_items (
     id bigint generated always as identity primary key,
     receipt_id bigint not null references public.receipts(id) on delete cascade,
@@ -84,3 +101,59 @@ alter table public.catalog_merchants enable row level security;
 alter table public.catalog_items enable row level security;
 alter table public.receipts enable row level security;
 alter table public.receipt_items enable row level security;
+
+-- Private Storage bucket for original receipt images / PDFs
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values (
+    'receipt-images',
+    'receipt-images',
+    false,
+    10485760,
+    array['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'application/pdf']
+)
+on conflict (id) do update
+set
+    public = excluded.public,
+    file_size_limit = excluded.file_size_limit,
+    allowed_mime_types = excluded.allowed_mime_types;
+
+-- Owner-scoped Storage RLS policies ({user_id}/...); upsert requires SELECT + INSERT + UPDATE
+create policy "receipt_images_owner_select"
+    on storage.objects
+    for select
+    to authenticated
+    using (
+        bucket_id = 'receipt-images'
+        and (storage.foldername(name))[1] = (select auth.uid())::text
+    );
+
+create policy "receipt_images_owner_insert"
+    on storage.objects
+    for insert
+    to authenticated
+    with check (
+        bucket_id = 'receipt-images'
+        and (storage.foldername(name))[1] = (select auth.uid())::text
+    );
+
+create policy "receipt_images_owner_update"
+    on storage.objects
+    for update
+    to authenticated
+    using (
+        bucket_id = 'receipt-images'
+        and (storage.foldername(name))[1] = (select auth.uid())::text
+    )
+    with check (
+        bucket_id = 'receipt-images'
+        and (storage.foldername(name))[1] = (select auth.uid())::text
+    );
+
+create policy "receipt_images_owner_delete"
+    on storage.objects
+    for delete
+    to authenticated
+    using (
+        bucket_id = 'receipt-images'
+        and (storage.foldername(name))[1] = (select auth.uid())::text
+    );

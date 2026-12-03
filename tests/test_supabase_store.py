@@ -1,8 +1,18 @@
+from pathlib import Path
+import tempfile
 import unittest
 from typing import Any
 
+from engine import EngineConfig, ReceiptOcrEngine
+from engine.normalizer import ReceiptNormalizer
 from engine.schemas import LineItem, ReceiptData, ReceiptValidation
-from engine.supabase_store import SupabaseCatalogStore, SupabaseReceiptStore
+from engine.supabase_store import (
+    SupabaseCatalogStore,
+    SupabaseReceiptStore,
+    SupabaseStorageStore,
+    compute_file_hash,
+    compute_receipt_fingerprint,
+)
 
 
 class _FakeResponse:
@@ -24,6 +34,7 @@ class _FakeHttpClient:
         self.items: list[dict[str, Any]] = []
         self.receipts: list[dict[str, Any]] = []
         self.receipt_items: list[dict[str, Any]] = []
+        self.objects: dict[str, tuple[bytes, dict[str, str]]] = {}
 
     def get(self, path: str, params: dict[str, str] | None = None) -> _FakeResponse:
         params = params or {}
@@ -47,15 +58,39 @@ class _FakeHttpClient:
                 min_c = int(params["confirm_count"].removeprefix("gte."))
                 rows = [r for r in rows if r["confirm_count"] >= min_c]
             return _FakeResponse(rows)
+        if path == "/receipts":
+            rows = list(self.receipts)
+            if "user_id" in params:
+                uf = params["user_id"]
+                if uf == "is.null":
+                    rows = [r for r in rows if r.get("user_id") is None]
+                else:
+                    uid = uf.removeprefix("eq.")
+                    rows = [r for r in rows if r.get("user_id") == uid]
+            if "file_hash" in params:
+                fh = params["file_hash"].removeprefix("eq.")
+                rows = [r for r in rows if r.get("file_hash") == fh]
+            if "receipt_fingerprint" in params:
+                fp = params["receipt_fingerprint"].removeprefix("eq.")
+                rows = [r for r in rows if r.get("receipt_fingerprint") == fp]
+            return _FakeResponse(rows)
         return _FakeResponse([])
 
     def post(
         self,
         path: str,
         json: Any = None,
+        content: bytes | None = None,
         headers: dict[str, str] | None = None,
     ) -> _FakeResponse:
-        self.calls.append(("POST", path, {"json": json}))
+        headers = headers or {}
+        self.calls.append(("POST", path, {"json": json, "headers": headers}))
+        if path.startswith("/object/sign/"):
+            rel = path.removeprefix("/object/sign/")
+            return _FakeResponse({"signedURL": f"/object/sign/{rel}?token=signed-demo"})
+        if path.startswith("/object/"):
+            self.objects[path] = (content or b"", dict(headers))
+            return _FakeResponse({"Key": path.removeprefix("/object/")})
         if path == "/catalog_merchants":
             self.merchants[json["business_number"]] = dict(json)
             return _FakeResponse([json])
@@ -92,6 +127,12 @@ class _FakeHttpClient:
             item_id = int(params["id"].removeprefix("eq."))
             for r in self.items:
                 if r["id"] == item_id:
+                    r.update(json)
+                    return _FakeResponse([r])
+        if path == "/receipts":
+            rid = int(params["id"].removeprefix("eq."))
+            for r in self.receipts:
+                if r["id"] == rid:
                     r.update(json)
                     return _FakeResponse([r])
         return _FakeResponse([])
@@ -163,6 +204,136 @@ class TestSupabaseStore(unittest.TestCase):
         self.assertEqual(fake.receipts[0]["source_filename"], "sample.jpg")
         self.assertEqual(len(fake.receipt_items), 1)
         self.assertEqual(fake.receipt_items[0]["receipt_id"], 1)
+        self.assertEqual(fake.receipts[0]["receipt_fingerprint"], "2208162517|202612040230|5000")
+
+    def test_file_hash_and_semantic_fingerprint(self) -> None:
+        raw = b"synthetic-receipt-image-bytes"
+        h_bytes = compute_file_hash(raw)
+        self.assertEqual(len(h_bytes), 64)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "sample.jpg"
+            p.write_bytes(raw)
+            self.assertEqual(compute_file_hash(p), h_bytes)
+
+        self.assertEqual(
+            compute_receipt_fingerprint("220-81-62517", "2026-11-27 오후 02:15:30", 18100),
+            "2208162517|202611271415|18100",
+        )
+        self.assertEqual(
+            compute_receipt_fingerprint("220-81-62517", "2026.11.27 오전 12:05", 18100),
+            "2208162517|202611270005|18100",
+        )
+        self.assertEqual(compute_receipt_fingerprint("", "2026-11-27 10:00", 5000), "")
+        self.assertEqual(compute_receipt_fingerprint("220-81-62517", "", 5000), "")
+        self.assertEqual(compute_receipt_fingerprint("220-81-62517", "2026-11-27", None), "")
+
+    def test_duplicate_detection_and_storage_upload(self) -> None:
+        fake = _FakeHttpClient()
+        r_store = SupabaseReceiptStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        s_store = SupabaseStorageStore(
+            "https://example.supabase.co",
+            "sb_secret_test",
+            bucket="receipt-images",
+            client=fake,
+        )
+
+        img_bytes = b"\xff\xd8\xffsynthetic-jpeg"
+        fhash = compute_file_hash(img_bytes)
+        obj_path = s_store.upload_receipt_file(
+            img_bytes,
+            filename="영수증 테스트.jpg",
+            file_hash=fhash,
+        )
+        self.assertTrue(obj_path.startswith("local/"))
+        self.assertTrue(obj_path.endswith(f"/{fhash[:16]}.jpg"))
+        self.assertIn(f"/object/receipt-images/{obj_path}", fake.objects)
+        stored_bytes, stored_headers = fake.objects[f"/object/receipt-images/{obj_path}"]
+        self.assertEqual(stored_bytes, img_bytes)
+        self.assertEqual(stored_headers["Content-Type"], "image/jpeg")
+        self.assertEqual(stored_headers["x-upsert"], "true")
+
+        signed = s_store.create_signed_url(obj_path, expires_in=600)
+        self.assertIn("/storage/v1/object/sign/receipt-images/", signed)
+
+        receipt = ReceiptData(
+            merchant_name="샘플마트",
+            business_number="220-81-62517",
+            transaction_date="2026-12-04 10:20:00",
+            total_amount=12000,
+            file_hash=fhash,
+            image_path=obj_path,
+        )
+        r_store.save_receipt(receipt, source_filename="sample.jpg")
+
+        # 1. Exact file_hash match
+        dup1 = r_store.find_duplicate(file_hash=fhash)
+        self.assertIsNotNone(dup1)
+        assert dup1 is not None
+        self.assertEqual(dup1.match_type, "file_hash")
+        self.assertEqual(dup1.image_path, obj_path)
+
+        # 2. Different file hash, same transaction fingerprint
+        fp = compute_receipt_fingerprint("220-81-62517", "2026-12-04 10:20", 12000)
+        dup2 = r_store.find_duplicate(file_hash="different_hash", receipt_fingerprint=fp)
+        self.assertIsNotNone(dup2)
+        assert dup2 is not None
+        self.assertEqual(dup2.match_type, "fingerprint")
+
+        # 3. Different user_id is isolated
+        self.assertIsNone(r_store.find_duplicate(file_hash=fhash, user_id="user-other-uuid"))
+
+    def test_engine_learn_skips_duplicate_and_backfills_missing_image(self) -> None:
+        fake = _FakeHttpClient()
+        c_store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        r_store = SupabaseReceiptStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        s_store = SupabaseStorageStore("https://example.supabase.co", "sb_secret_test", client=fake)
+
+        # Build lightweight engine instance without loading PaddleOCR weights
+        eng = object.__new__(ReceiptOcrEngine)
+        eng.config = EngineConfig()
+        eng.catalog_store = c_store
+        eng.receipt_store = r_store
+        eng.storage_store = s_store
+        eng.normalizer = ReceiptNormalizer(c_store)
+
+        img_bytes = b"fake-png-bytes"
+        receipt = ReceiptData(
+            merchant_name="샘플베이커리",
+            business_number="220-81-62517",
+            transaction_date="2026-12-04 09:00",
+            total_amount=8000,
+            items=[LineItem(name="소금빵", quantity=2, unit_price=4000, amount=8000)],
+            file_hash=compute_file_hash(img_bytes),
+        )
+
+        # First save without image (simulates SQL-seeded row)
+        res1 = eng.learn(receipt, source_filename="bread.png", upload_image=False)
+        self.assertIsNotNone(res1)
+        assert res1 is not None
+        self.assertFalse(res1.is_duplicate)
+        self.assertEqual(res1.receipt_id, 1)
+        self.assertEqual(res1.image_path, "")
+        self.assertEqual(len(fake.receipts), 1)
+
+        # Second save with original file: detected as duplicate, no new row, image backfilled!
+        res2 = eng.learn(receipt, source_filename="bread.png", source_file=img_bytes)
+        self.assertIsNotNone(res2)
+        assert res2 is not None
+        self.assertTrue(res2.is_duplicate)
+        self.assertTrue(res2.image_backfilled)
+        self.assertEqual(res2.receipt_id, 1)
+        self.assertTrue(res2.image_path.endswith(".png"))
+        self.assertEqual(len(fake.receipts), 1)
+        self.assertEqual(fake.receipts[0]["image_path"], res2.image_path)
+
+        # Third save: duplicate and image already exists -> clean skip
+        res3 = eng.learn(receipt, source_filename="bread.png", source_file=img_bytes)
+        self.assertIsNotNone(res3)
+        assert res3 is not None
+        self.assertTrue(res3.is_duplicate)
+        self.assertFalse(res3.image_backfilled)
+        self.assertEqual(len(fake.receipts), 1)
 
 
 if __name__ == "__main__":
