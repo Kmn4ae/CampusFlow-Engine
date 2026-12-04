@@ -157,6 +157,7 @@ def _render_pdf_with_pypdfium2(
     *,
     dpi: int,
     max_side: int,
+    normalize_lighting: bool,
     enhance_contrast: bool,
 ) -> list[np.ndarray]:
     import pypdfium2 as pdfium
@@ -174,6 +175,7 @@ def _render_pdf_with_pypdfium2(
                     pil_img,
                     max_side=max_side,
                     auto_crop_receipt=False,
+                    normalize_lighting=normalize_lighting,
                     enhance_contrast=enhance_contrast,
                 )
             )
@@ -187,6 +189,7 @@ def _render_pdf(
     *,
     dpi: int,
     max_side: int,
+    normalize_lighting: bool,
     enhance_contrast: bool,
 ) -> list[np.ndarray]:
     try:
@@ -194,6 +197,7 @@ def _render_pdf(
             source,
             dpi=dpi,
             max_side=max_side,
+            normalize_lighting=normalize_lighting,
             enhance_contrast=enhance_contrast,
         )
     except ImportError:
@@ -208,6 +212,7 @@ def _render_pdf(
                 page,
                 max_side=max_side,
                 auto_crop_receipt=False,
+                normalize_lighting=normalize_lighting,
                 enhance_contrast=enhance_contrast,
             )
             for page in pil_pages
@@ -247,6 +252,7 @@ def load_images(
                 path,
                 dpi=pdf_dpi,
                 max_side=max_side,
+                normalize_lighting=normalize_lighting,
                 enhance_contrast=enhance_contrast,
             )
         with Image.open(path) as img:
@@ -267,6 +273,7 @@ def load_images(
                 raw,
                 dpi=pdf_dpi,
                 max_side=max_side,
+                normalize_lighting=normalize_lighting,
                 enhance_contrast=enhance_contrast,
             )
         with Image.open(BytesIO(raw)) as img:
