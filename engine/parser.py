@@ -396,6 +396,14 @@ def _digit_variants(value: int) -> list[tuple[int, str]]:
     return out
 
 
+def _fixes_line_arithmetic(item: LineItem, new_amount: int) -> bool:
+    """True if the line is internally inconsistent now and new_amount makes it consistent."""
+    if not item.unit_price or item.quantity <= 1:
+        return False
+    expected = item.unit_price * item.quantity
+    return expected != item.amount and expected == new_amount
+
+
 def _repair_confused_digits(items: list[LineItem], target_sum: int) -> list[tuple[int, int, int]] | None:
     """Find the unique minimal (<=2) confusable-digit edits on item amounts so they sum to target.
 
@@ -417,6 +425,11 @@ def _repair_confused_digits(items: list[LineItem], target_sum: int) -> list[tupl
         return edit[2] - items[edit[0]].amount
 
     one = [e for e in singles if _delta(e) == delta_needed]
+    if len(one) > 1:
+        # Tie-break with the line's own arithmetic: prefer the edit that makes unit_price x qty == amount
+        line_fixes = [e for e in one if _fixes_line_arithmetic(items[e[0]], e[2])]
+        if len(line_fixes) == 1:
+            one = line_fixes
     if len(one) == 1:
         e = one[0]
         return [(e[0], items[e[0]].amount, e[2])]

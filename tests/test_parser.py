@@ -365,5 +365,22 @@ class TestReceiptParser(unittest.TestCase):
         self.assertTrue(any("Auto-repaired OCR digit confusion" in w for w in receipt.validation.warnings))
 
 
+    def test_digit_repair_uses_line_arithmetic_to_break_ties(self) -> None:
+        # 3,600 misread as 3,000; "생수 1,000->1,600" would also fix the sum, but only
+        # the 김밥 line has unit x qty != amount, so that one should be repaired.
+        tokens = [
+            _tok("테스트마트", 20, 10, 200, 30),
+            _tok("상품명 단가 수량 금액", 20, 40, 330, 60),
+            _tok("생수 1,000 1 1,000", 20, 70, 330, 90),
+            _tok("참치김밥 1,800 2 3,000", 20, 100, 330, 120),
+            _tok("합계 4,600", 20, 150, 330, 170),
+            _tok("카드결제 4,600", 20, 180, 330, 200),
+        ]
+        receipt = ReceiptParser().parse(group_tokens_into_lines(tokens))
+        self.assertEqual([it.amount for it in receipt.items], [1000, 3600])
+        assert receipt.validation is not None
+        self.assertTrue(receipt.validation.is_balanced)
+
+
 if __name__ == "__main__":
     unittest.main()

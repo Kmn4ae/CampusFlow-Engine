@@ -219,14 +219,6 @@ class _PostgrestBase:
         data = resp.json()
         return data if isinstance(data, list) else [data]
 
-    def _delete(self, table: str, params: dict[str, str]) -> None:
-        resp = self._client.delete(
-            f"/{table}",
-            params=params,
-            headers={"Prefer": "return=minimal"},
-        )
-        resp.raise_for_status()
-
 
 class SupabaseCatalogStore(_PostgrestBase):
     """Supabase-backed CatalogStore implementation (implements engine.catalog.CatalogStore)."""

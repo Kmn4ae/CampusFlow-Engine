@@ -158,7 +158,11 @@ class ReceiptOcrEngine:
 
         # Apply catalog-backed normalization & suggestions (Tier 1 barcode -> Tier 2 merchant -> Tier 3 global)
         if self.normalizer is not None:
-            self.normalizer.normalize(receipt)
+            try:
+                self.normalizer.normalize(receipt)
+            except Exception as exc:  # catalog is best-effort; never break offline OCR
+                if receipt.validation is not None:
+                    receipt.validation.warnings.append(f"카탈로그 보정 건너뜀: {exc}")
 
         # Compute file hash & semantic transaction fingerprint for duplicate detection
         receipt.file_hash = compute_file_hash(source)
