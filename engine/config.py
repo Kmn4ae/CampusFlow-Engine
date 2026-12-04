@@ -17,7 +17,11 @@ class EngineConfig:
     text_det_unclip_ratio: float = 1.6
     # Dedupe/stitch overlapping detector boxes (large glyphs split into several boxes); False = raw boxes.
     merge_overlapping_boxes: bool = True
-    max_image_side: int = 1600
+    # Resize budget: total pixels (same as a 1600x1600 photo) instead of the long side alone, so
+    # tall receipts aren't shrunk until small glyphs (e.g. ㄷ vs ㄹ) lose strokes. The long-side
+    # cap stays as a hard ceiling for very elongated receipts.
+    max_image_pixels: int = 1600 * 1600
+    max_image_side: int = 4000
     min_image_side: int = 250
     blur_threshold: float = 120.0
     auto_crop_receipt: bool = True

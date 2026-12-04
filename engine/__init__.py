@@ -122,6 +122,7 @@ class ReceiptOcrEngine:
         raw_pages = load_images(
             source,
             max_side=self.config.max_image_side,
+            max_pixels=self.config.max_image_pixels,
             pdf_dpi=self.config.pdf_dpi,
             auto_crop_receipt=self.config.auto_crop_receipt,
             normalize_lighting=False,
