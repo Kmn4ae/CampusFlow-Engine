@@ -20,6 +20,14 @@ class _BrokenNormalizer:
         raise ConnectionError("supabase down")
 
 
+class _HalfwayNormalizer:
+    """Applies a merchant edit, then fails on the next catalog lookup."""
+
+    def normalize(self, receipt):
+        receipt.merchant_name = "CANONICAL"
+        raise ConnectionError("GET https://x.supabase.co/rest/v1/items?secret=1")
+
+
 class _FakeBackend:
     def recognize_pages(self, pages):
         return []
@@ -43,7 +51,22 @@ class TestEngineOffline(unittest.TestCase):
 
         receipt = eng.process(_pdf_bytes())
         assert receipt.validation is not None
-        self.assertTrue(any("supabase down" in w for w in receipt.validation.warnings))
+        self.assertTrue(any("ConnectionError" in w for w in receipt.validation.warnings))
+
+    def test_partial_catalog_failure_rolls_back_and_hides_raw_error(self) -> None:
+        eng = object.__new__(ReceiptOcrEngine)
+        eng.config = EngineConfig(auto_retry_unwarping=False, normalize_lighting=False)
+        eng.backend = _FakeBackend()
+        eng.parser = ReceiptParser()
+        eng.normalizer = _HalfwayNormalizer()
+        eng.receipt_store = None
+
+        receipt = eng.process(_pdf_bytes())
+        self.assertNotEqual(receipt.merchant_name, "CANONICAL")
+        assert receipt.validation is not None
+        joined = " ".join(receipt.validation.warnings)
+        self.assertIn("카탈로그 보정 실패", joined)
+        self.assertNotIn("supabase.co", joined)
 
 
 if __name__ == "__main__":

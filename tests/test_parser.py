@@ -1,8 +1,8 @@
 import unittest
 
 from engine.ocr_paddle import group_tokens_into_lines
-from engine.parser import ReceiptParser, is_valid_korean_biz_number
-from engine.schemas import BoundingBox, OcrToken
+from engine.parser import ReceiptParser, _repair_confused_digits, is_valid_korean_biz_number
+from engine.schemas import BoundingBox, LineItem, OcrToken
 
 
 def _tok(text: str, x1: float, y1: float, x2: float, y2: float, conf: float = 0.96) -> OcrToken:
@@ -380,6 +380,15 @@ class TestReceiptParser(unittest.TestCase):
         self.assertEqual([it.amount for it in receipt.items], [1000, 3600])
         assert receipt.validation is not None
         self.assertTrue(receipt.validation.is_balanced)
+    def test_digit_repair_tie_break_skipped_on_discount_tables(self) -> None:
+        # 김밥 1,800 x 2 = 3,600 but 3,000 may be the net-of-discount amount; with a discount
+        # column the line arithmetic can't pick a side, so the ambiguous repair must be refused.
+        items = [
+            LineItem(name="생수", quantity=1, unit_price=1000, amount=1000),
+            LineItem(name="참치김밥", quantity=2, unit_price=1800, amount=3000),
+        ]
+        self.assertIsNotNone(_repair_confused_digits(items, 4600))
+        self.assertIsNone(_repair_confused_digits(items, 4600, has_discount=True))
 
 
 if __name__ == "__main__":
