@@ -82,6 +82,8 @@ class LineItem:
     confidence: float = 1.0
     raw_line: str = ""
     bbox: BoundingBox | None = None
+    # unit_price x quantity - amount when a discount column was read (in-memory only; not persisted)
+    discount: int = 0
 
 
 @dataclass(slots=True)

@@ -1,7 +1,7 @@
 from datetime import date
 import re
 
-from .schemas import BoundingBox, LineItem, OcrLine, ReceiptData, ReceiptValidation
+from .schemas import BoundingBox, LineItem, OcrLine, OcrToken, ReceiptData, ReceiptValidation
 
 _BIZ_NO_RE = re.compile(r"(\d{3})\s*[-–—−]\s*(\d{2})\s*[-–—−]\s*(\d{5})")
 _BIZ_NO_COMPACT_RE = re.compile(r"(?<!\d)(\d{3})(\d{2})(\d{5})(?!\d)")
@@ -70,6 +70,10 @@ _HEADER_SKIP_KEYWORDS = (
     "receipt",
     "계산서",
 )
+# Per-item discount rows ('행사할인 -500', '쿠폰할인 (500)', '할인 500-') vs. receipt-level discount totals
+_DISCOUNT_LINE_KEYS = ("할인", "쿠폰", "에누리")
+_DISCOUNT_TOTAL_KEYS = ("총할인", "할인합계", "할인금액", "할인액계", "할인내역")
+_DISCOUNT_AMOUNT_RE = re.compile(r"[(\[]?(-?)\s*(\d{1,3}(?:,\d{3})+|\d{2,7})\s*(-?)[)\]]?원?")
 _TABLE_HEADER_KEYWORDS = ("상품명", "품명", "품목", "메뉴", "단가", "수량", "할인", "금액")
 
 # Tax-exempt & taxable subtotals are tracked separately and summed when both exist
@@ -629,7 +633,7 @@ def _parse_single_item_line(
     if len(parts) < 2:
         return None
 
-    max_cols = 4 if has_discount else 3
+    max_cols = 4
     trailing_nums: list[int] = []
     split_idx = len(parts)
     for idx in range(len(parts) - 1, -1, -1):
@@ -644,6 +648,13 @@ def _parse_single_item_line(
 
     if not trailing_nums:
         return None
+    # Without a 할인 header, accept a 4th column only when the row is an exact discounted line and the
+    # last three numbers don't already form unit x qty = amount ('콜라 500 1,000 2 2,000' keeps '500').
+    if len(trailing_nums) == 4 and not has_discount:
+        a, b, c = trailing_nums[1:]
+        if not _exact_four_columns(trailing_nums) or a * b == c:
+            trailing_nums = trailing_nums[1:]
+            split_idx += 1
 
     raw_name = " ".join(parts[:split_idx]).strip()
     name = _clean_item_name(raw_name)
@@ -663,17 +674,56 @@ def _parse_single_item_line(
     if parsed_cols is None:
         return None
     qty, unit_price, amount = parsed_cols
+    discount = 0
+    if len(trailing_nums) == 4 and unit_price is not None and unit_price * qty > amount:
+        discount = unit_price * qty - amount
 
     return LineItem(
         name=name,
         quantity=qty,
         unit_price=unit_price,
         amount=amount,
+        discount=discount,
         barcode=_extract_barcode(line.text),
         confidence=line.avg_confidence,
         raw_line=line.text.strip(),
         bbox=line.bbox,
     )
+
+
+def _normalize_discount_line(line: OcrLine) -> tuple[OcrLine, bool]:
+    """Rewrite a pure discount row to the canonical '-N' form the item parser already understands.
+
+    Handles '500-', '(500)', '[500]' and a lost minus sign ('행사할인 500'). Only rows whose single
+    number is the last token and whose text names a discount are touched, so '(행사) 콜라 1,500 1 1,500'
+    and discount totals ('총할인액 500') are left alone. Returns (line, sign_was_inferred).
+    """
+    comp = _compact(line.text)
+    if not any(k in comp for k in _DISCOUNT_LINE_KEYS) or any(k in comp for k in _DISCOUNT_TOTAL_KEYS):
+        return line, False
+    if "합계" in comp or comp.startswith("총"):
+        return line, False
+    parts = _split_line_parts(line)
+    if len(parts) < 2 or any(_parse_int_token(p) is not None for p in parts[:-1]):
+        return line, False
+    m = _DISCOUNT_AMOUNT_RE.fullmatch(parts[-1])
+    if not m:
+        return line, False
+    value = int(m.group(2).replace(",", ""))
+    if value < 10:
+        return line, False
+    explicit = bool(m.group(1) or m.group(3) or parts[-1][0] in "([")
+    text = f"{' '.join(parts[:-1])} -{value:,}"
+    if text == line.text.strip():
+        return line, False
+    token = OcrToken(text=text, confidence=line.avg_confidence, bbox=line.bbox, page=line.page)
+    return OcrLine(tokens=[token], page=line.page), not explicit
+
+
+def _exact_four_columns(nums: list[int]) -> bool:
+    """[unit, qty, discount, amount] (either order) with exact arithmetic, e.g. 1,800 2 600 3,000."""
+    n0, n1, n2, n3 = nums
+    return (0 < n1 <= 999 or 0 < n0 <= 999) and n0 * n1 - n2 == n3 and n2 > 0
 
 
 def _merge_bboxes(a: BoundingBox, b: BoundingBox) -> BoundingBox:
@@ -708,6 +758,20 @@ class ReceiptParser:
         field_confidences: list[float] = []
         if data.merchant_name:
             field_confidences.append(merchant_conf)
+
+        # Canonicalise discount rows ('500-', '(500)', lost minus) on a working copy; raw_lines stay original
+        original_text: dict[str, str] = {}
+        sign_inferred: set[str] = set()
+        work_lines: list[OcrLine] = []
+        for ln in lines:
+            fixed, inferred = _normalize_discount_line(ln)
+            if fixed is not ln:
+                original_text[fixed.text.strip()] = ln.text.strip()
+                if inferred:
+                    sign_inferred.add(fixed.text.strip())
+            work_lines.append(fixed)
+        lines = work_lines
+        total_discount: tuple[int, str, float] | None = None
 
         unit_first = True
         has_discount = False
@@ -769,6 +833,17 @@ class ReceiptParser:
                 pending_name_line = None
                 i += 1
                 continue
+
+            # 2b. Receipt-level discount total ('총할인액 500'); applied later only if it balances
+            if any(k in comp for k in _DISCOUNT_TOTAL_KEYS):
+                amt_d = _extract_last_amount(text)
+                if amt_d is not None:
+                    total_discount = (abs(amt_d), text, line.avg_confidence)
+                    footer_amounts.append(abs(amt_d))
+                    in_footer = True
+                    pending_name_line = None
+                    i += 1
+                    continue
 
             def _grab_summary_amount(cur_idx: int, cur_text: str) -> tuple[int | None, float, int]:
                 amt = _extract_last_amount(cur_text)
@@ -1084,6 +1159,31 @@ class ReceiptParser:
             cur_sum = sum(it.amount for it in data.items)
             if abs(cur_sum + disc_sum - data.total_amount) < abs(cur_sum - data.total_amount):
                 data.items.extend(pending_discounts)
+
+        # 5b-2. Gross item amounts + receipt-level discount total: add it as one discount row
+        if total_discount is not None and data.total_amount is not None and data.items:
+            td, td_text, td_conf = total_discount
+            cur_sum = sum(it.amount for it in data.items)
+            if (
+                cur_sum != data.total_amount
+                and cur_sum - td == data.total_amount
+                and not any(it.amount < 0 for it in data.items)
+            ):
+                data.items.append(
+                    LineItem(name="총할인", quantity=1, unit_price=-td, amount=-td, confidence=td_conf, raw_line=td_text)
+                )
+
+        # 5b-3. A discount row whose minus sign was inferred: keep it positive if that is what balances
+        if sign_inferred and data.total_amount is not None:
+            guessed = [it for it in data.items if it.raw_line in sign_inferred and it.amount < 0]
+            cur_sum = sum(it.amount for it in data.items)
+            if guessed and cur_sum != data.total_amount and cur_sum - 2 * sum(it.amount for it in guessed) == data.total_amount:
+                for it in guessed:
+                    it.amount = -it.amount
+                    it.unit_price = it.amount
+        for it in data.items:
+            it.raw_line = original_text.get(it.raw_line, it.raw_line)
+        has_discount = has_discount or any(it.discount > 0 or it.amount < 0 for it in data.items)
 
         # 5c. Repair thermal digit confusions (0<->8/9, 1<->7 ...) when the total is independently confirmed
         repair_notes: list[str] = []

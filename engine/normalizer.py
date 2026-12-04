@@ -272,7 +272,8 @@ class ReceiptNormalizer:
 
         for item in receipt.items:
             name = item.name.strip()
-            if not name:
+            # Discount rows (negative) and synthetic summary rows are not products
+            if not name or item.amount < 0 or item.raw_line.startswith("[summary]"):
                 continue
             raw_name = item.raw_name.strip()
             if raw_name and _clean_for_match(raw_name) != _clean_for_match(name):
