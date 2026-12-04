@@ -15,10 +15,10 @@ class EngineConfig:
     text_det_thresh: float = 0.25
     text_det_box_thresh: float = 0.45
     text_det_unclip_ratio: float = 1.6
-    # Dedupe/stitch overlapping detector boxes (large glyphs split into several boxes); False = raw boxes.
-    merge_overlapping_boxes: bool = True
     # Re-recognize line boxes whose number columns came back glued ('1,00011,000'); False = raw text.
     split_fused_columns: bool = True
+    # Dedupe/stitch overlapping detector boxes (large glyphs split into several boxes); False = raw boxes.
+    merge_overlapping_boxes: bool = True
     max_image_side: int = 1600
     min_image_side: int = 250
     blur_threshold: float = 120.0
