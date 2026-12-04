@@ -39,6 +39,110 @@ def _rotate_polygon(poly: list[list[float]], angle_rad: float) -> list[list[floa
     return [[float(x) * c - float(y) * s, float(x) * s + float(y) * c] for x, y in poly]
 
 
+def _overlap_area(a: BoundingBox, b: BoundingBox) -> float:
+    w = min(a.x2, b.x2) - max(a.x1, b.x1)
+    h = min(a.y2, b.y2) - max(a.y1, b.y1)
+    return w * h if w > 0 and h > 0 else 0.0
+
+
+def _compact_text(text: str) -> str:
+    return "".join(text.split())
+
+
+def _is_numeric_text(text: str) -> bool:
+    digits = sum(ch.isdigit() for ch in text)
+    return digits > 0 and digits * 2 >= len(text)
+
+
+def _shared_boundary_chars(left: OcrToken, right: OcrToken) -> int:
+    """Characters duplicated where two overlapping fragments of one word meet ('상호'+'호명' -> 1).
+
+    The text overlap must be backed by a box overlap at least half that many characters wide,
+    so a few pixels of detector padding never collapse genuinely repeated letters.
+    """
+    lt, rt = _compact_text(left.text), _compact_text(right.text)
+    overlap_w = left.bbox.x2 - right.bbox.x1
+    if overlap_w <= 0 or not lt or not rt:
+        return 0
+    char_w = min(left.bbox.width / len(lt), right.bbox.width / len(rt))
+    for k in range(min(len(lt), len(rt)) - 1, 0, -1):
+        if lt.endswith(rt[:k]) and overlap_w >= 0.5 * k * char_w:
+            return k
+    return 0
+
+
+def merge_overlapping_tokens(
+    tokens: list[OcrToken],
+    polys: list[list[list[float]]],
+) -> tuple[list[OcrToken], list[list[list[float]]]]:
+    """Remove duplicate detections of the same region and stitch split fragments of one word.
+
+    Large glyphs can come back from the detector as several overlapping boxes, each recognized
+    separately. Only boxes that physically overlap are considered, so identical text that really
+    repeats elsewhere on the receipt is untouched:
+
+    1. Duplicate: >=80% of the smaller box lies inside the other and its text is contained in the
+       other's text -> keep the longer (then more confident) token.
+    2. Fragment: boxes on the same line overlap horizontally and share boundary characters backed by
+       that overlap -> one token with the duplicated characters collapsed. Numeric-looking tokens
+       are never stitched, so amounts/quantities in adjacent columns can't be fused.
+    """
+    # ponytail: O(n^2) pair scan per page; fine for receipts (~hundreds of boxes).
+    items = list(zip(tokens, polys))
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(items)):
+            for j in range(i + 1, len(items)):
+                (a, pa), (b, pb) = items[i], items[j]
+                if a.page != b.page:
+                    continue
+                inter = _overlap_area(a.bbox, b.bbox)
+                if inter <= 0:
+                    continue
+                at, bt = _compact_text(a.text), _compact_text(b.text)
+                small_area = min(
+                    a.bbox.width * a.bbox.height, b.bbox.width * b.bbox.height
+                ) or 1.0
+                if inter / small_area >= 0.8 and (at in bt or bt in at):
+                    keep_a = (len(at), a.confidence) >= (len(bt), b.confidence)
+                    del items[j if keep_a else i]
+                    changed = True
+                    break
+
+                left, right = (items[i], items[j]) if a.bbox.x1 <= b.bbox.x1 else (items[j], items[i])
+                (lt_tok, lp), (rt_tok, rp) = left, right
+                v_overlap = min(a.bbox.y2, b.bbox.y2) - max(a.bbox.y1, b.bbox.y1)
+                if (
+                    v_overlap < 0.6 * min(a.bbox.height, b.bbox.height)
+                    or _is_numeric_text(lt_tok.text)
+                    or _is_numeric_text(rt_tok.text)
+                ):
+                    continue
+                k = _shared_boundary_chars(lt_tok, rt_tok)
+                if k == 0:
+                    continue
+                merged_poly = [lp[0], rp[1], rp[2], lp[3]] if len(lp) >= 4 and len(rp) >= 4 else lp
+                merged = OcrToken(
+                    text=_compact_text(lt_tok.text) + _compact_text(rt_tok.text)[k:],
+                    confidence=min(lt_tok.confidence, rt_tok.confidence),
+                    bbox=BoundingBox(
+                        x1=min(a.bbox.x1, b.bbox.x1),
+                        y1=min(a.bbox.y1, b.bbox.y1),
+                        x2=max(a.bbox.x2, b.bbox.x2),
+                        y2=max(a.bbox.y2, b.bbox.y2),
+                    ),
+                    page=a.page,
+                )
+                items[i] = (merged, merged_poly)
+                del items[j]
+                changed = True
+                break
+            if changed:
+                break
+    return [t for t, _ in items], [p for _, p in items]
+
+
 def group_tokens_into_lines(
     tokens: list[OcrToken],
     *,
@@ -182,6 +286,8 @@ class PaddleOcrBackend:
                 toks, polys = _extract_tokens_and_polys(res, page=page_idx)
                 page_tokens.extend(toks)
                 page_polys.extend(polys)
+            if self.config.merge_overlapping_boxes:
+                page_tokens, page_polys = merge_overlapping_tokens(page_tokens, page_polys)
 
             skew = _estimate_skew_angle(page_polys)
             if abs(skew) > math.radians(0.5):
