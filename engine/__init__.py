@@ -1,3 +1,4 @@
+from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -158,11 +159,18 @@ class ReceiptOcrEngine:
 
         # Apply catalog-backed normalization & suggestions (Tier 1 barcode -> Tier 2 merchant -> Tier 3 global)
         if self.normalizer is not None:
+            # Normalize a copy so a mid-way catalog failure can't leave half-applied edits
+            # (e.g. merchant renamed but items untouched) on the receipt that may later be learned.
+            candidate = deepcopy(receipt)
             try:
-                self.normalizer.normalize(receipt)
+                self.normalizer.normalize(candidate)
+                receipt = candidate
             except Exception as exc:  # catalog is best-effort; never break offline OCR
                 if receipt.validation is not None:
-                    receipt.validation.warnings.append(f"카탈로그 보정 건너뜀: {exc}")
+                    # Exception type only: raw messages may carry request URLs / lookup params.
+                    receipt.validation.warnings.append(
+                        f"카탈로그 보정 실패 ({type(exc).__name__}): OCR 원본 결과를 그대로 사용합니다."
+                    )
 
         # Compute file hash & semantic transaction fingerprint for duplicate detection
         receipt.file_hash = compute_file_hash(source)

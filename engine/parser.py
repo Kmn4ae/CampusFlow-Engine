@@ -404,7 +404,9 @@ def _fixes_line_arithmetic(item: LineItem, new_amount: int) -> bool:
     return expected != item.amount and expected == new_amount
 
 
-def _repair_confused_digits(items: list[LineItem], target_sum: int) -> list[tuple[int, int, int]] | None:
+def _repair_confused_digits(
+    items: list[LineItem], target_sum: int, *, has_discount: bool = False
+) -> list[tuple[int, int, int]] | None:
     """Find the unique minimal (<=2) confusable-digit edits on item amounts so they sum to target.
 
     Returns [(item_index, old_amount, new_amount), ...] or None if no unique fix exists.
@@ -425,8 +427,9 @@ def _repair_confused_digits(items: list[LineItem], target_sum: int) -> list[tupl
         return edit[2] - items[edit[0]].amount
 
     one = [e for e in singles if _delta(e) == delta_needed]
-    if len(one) > 1:
-        # Tie-break with the line's own arithmetic: prefer the edit that makes unit_price x qty == amount
+    if len(one) > 1 and not has_discount:
+        # Tie-break with the line's own arithmetic: prefer the edit that makes unit_price x qty == amount.
+        # Skipped on discount tables, where amount < unit_price x qty is legitimate (net of discount).
         line_fixes = [e for e in one if _fixes_line_arithmetic(items[e[0]], e[2])]
         if len(line_fixes) == 1:
             one = line_fixes
@@ -1090,7 +1093,9 @@ class ReceiptParser:
                 tax_sum is not None and tax_sum == data.total_amount
             ) or all_totals.count(data.total_amount) >= 2
             if total_confirmed and sum(it.amount for it in data.items) != data.total_amount:
-                fixes = _repair_confused_digits(data.items, data.total_amount)
+                fixes = _repair_confused_digits(
+                    data.items, data.total_amount, has_discount=has_discount
+                )
                 if fixes:
                     for idx, old_amt, new_amt in fixes:
                         it = data.items[idx]

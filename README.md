@@ -11,11 +11,11 @@ Engineering Backend — PaddleOCR(3.x) 기반 영수증 OCR 및 엑셀 정산 �
 
 ## 빠른 시작
 
-> Python **3.10 이상** 필요 (macOS 기본 `python3`는 3.9라 import 단계에서 실패합니다).
+> Python **3.10 이상** 필요 (macOS 기본 `python3`는 3.9라 import 단계에서 실패합니다). 아래 `python3.12`는 설치된 3.10+ 실행 파일로 바꿔 쓰세요 (`python3.12 --version`으로 확인).
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e .
+python3.12 -m venv .venv && source .venv/bin/activate
+python -m pip install -e .
 python examples/cli_demo.py path/to/receipt.jpg
 ```
 
@@ -26,7 +26,7 @@ python main.py
 
 단위 테스트 실행 (PaddleOCR 모델 다운로드 없이 fixture 기반 검증):
 ```bash
-python3 -m unittest discover -s tests
+python -m unittest discover -s tests  # .venv 활성화 상태에서
 ```
 
 ## 라이선스 고지
