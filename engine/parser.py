@@ -48,7 +48,23 @@ _DATE_TIME_PATTERNS = (
 _AMOUNT_RE = re.compile(r"(-?\d{1,3}(?:,\d{3})+|-?\d+)")
 
 # Compact (whitespace-stripped) lowercase keywords
-_MERCHANT_LABEL_PREFIXES = ("가맹점명", "가맹점", "매장명", "점포명", "상호명", "상호", "업소명")
+_MERCHANT_LABEL_PREFIXES = (
+    "요양기관명", "의료기관명", "병원명",
+    "가맹점명", "가맹점", "매장명", "점포명", "상호명", "상호", "업소명",
+)
+# Card-terminal slip / medical bill markers (receipts that print no item lines)
+_CARD_SLIP_KEYS = (
+    "신용매출", "신용승인", "승인번호", "카드번호", "카드종류", "할부", "일시불",
+    "매입사", "가맹점번호", "거래일시", "유효기간",
+)
+_MEDICAL_KEYS = ("진료비", "본인부담", "요양기관", "비급여", "공단부담", "환자성명", "진료기간")
+_SUMMARY_ITEM_NAMES = {"card_slip": "카드결제", "medical": "진료비"}
+# Words that never appear in a merchant name but do appear on card-slip header lines
+_NON_NAME_KEYWORDS = (
+    "신용매출", "신용승인", "승인", "매출", "일시불", "할부", "카드", "유효기간",
+    "거래일시", "거래유형", "번호", "주소", "전화", "환자", "진료기간",
+)
+_TIME_RE = re.compile(r"\d{1,2}\s*[:;]\s*\d{2}")
 _ADDRESS_HINTS = ("광역시", "특별시", "자치시", "경기도", "강원", "충청", "전라", "경상", "제주", "대로", "로 ", "길 ")
 _HEADER_SKIP_KEYWORDS = (
     "영수증",
@@ -100,6 +116,9 @@ _PRIMARY_TOTAL_KEYS = (
     "합계금액",
     "총결제금액",
     "결제할금액",
+    "납부할금액",
+    "납부금액",
+    "수납금액",
     "결제금액",
     "청구금액",
     "받을금액",
@@ -457,7 +476,57 @@ def _repair_confused_digits(
     return None
 
 
-def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
+def _looks_like_merchant_name(text: str) -> bool:
+    """Reject card-slip noise such as '신용매출 11:08"57(L)' or '번호 1234567'."""
+    cand = _strip_trailing_phone(text.strip())
+    body = re.sub(r"\s+", "", cand)
+    if not body or _TIME_RE.search(cand):
+        return False
+    letters = sum(1 for ch in body if "가" <= ch <= "힣" or ch.isascii() and ch.isalpha())
+    if letters < 2 or letters / len(body) < 0.5:
+        return False
+    comp = _compact(cand)
+    return not any(k in comp for k in _NON_NAME_KEYWORDS)
+
+
+def _label_merchant(lines: list[OcrLine]) -> tuple[str, float] | None:
+    """Labelled merchant ('가맹점명 : OO', or the label alone with the value on the next line)."""
+    label_set = {_compact(p) for p in _MERCHANT_LABEL_PREFIXES}
+    for idx, line in enumerate(lines):
+        text = line.text.strip()
+        if _compact(text).strip(":：[]()【】") in label_set and idx + 1 < len(lines):
+            nxt = lines[idx + 1].text.strip()
+            if _looks_like_merchant_name(nxt) and not any(h in nxt for h in _ADDRESS_HINTS):
+                return _strip_trailing_phone(nxt), lines[idx + 1].avg_confidence
+            continue
+        for prefix in _MERCHANT_LABEL_PREFIXES:
+            spaced = _spaced_label_regex(prefix)
+            m = re.match(rf"^\s*[\[\(【]?\s*{spaced}\s*[\]\)】]?\s*[:：]?\s*(.+)$", text)
+            if m:
+                candidate = m.group(1).strip()
+                if (
+                    candidate
+                    and not _is_separator_line(candidate)
+                    and not any(h in candidate for h in _ADDRESS_HINTS)
+                    and _looks_like_merchant_name(candidate)
+                ):
+                    return candidate, line.avg_confidence
+                break  # longest matching label decides; don't retry with a shorter prefix
+    return None
+
+
+def _classify_document(lines: list[OcrLine]) -> str:
+    """'medical' (진료비 영수증), 'card_slip' (카드 매출전표) or 'itemized' (regular receipt)."""
+    comp = _compact(" ".join(line.text for line in lines))
+    if sum(1 for k in _MEDICAL_KEYS if k in comp) >= 2:
+        return "medical"
+    has_table = any(_is_table_header(line.text.strip())[0] for line in lines)
+    if not has_table and sum(1 for k in _CARD_SLIP_KEYS if k in comp) >= 3:
+        return "card_slip"
+    return "itemized"
+
+
+def _extract_merchant_name(lines: list[OcrLine], doc_type: str = "itemized") -> tuple[str, float]:
     # Stop scanning once the item table header or payment footer starts
     header_limit = min(len(lines), 8)
     for idx, line in enumerate(lines[:header_limit]):
@@ -468,20 +537,11 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
 
     top_lines = lines[:header_limit]
 
-    # 1. Explicit label match first (e.g., "[매장명] ...", "매 장 명 : ...", "(상호) ...")
-    for line in top_lines:
-        text = line.text.strip()
-        for prefix in _MERCHANT_LABEL_PREFIXES:
-            spaced = _spaced_label_regex(prefix)
-            m = re.match(rf"^\s*[\[\(【]?\s*{spaced}\s*[\]\)】]?\s*[:：]?\s*(.+)$", text)
-            if m:
-                candidate = m.group(1).strip()
-                if (
-                    candidate
-                    and not _is_separator_line(candidate)
-                    and not any(h in candidate for h in _ADDRESS_HINTS)
-                ):
-                    return candidate, line.avg_confidence
+    # 1. Explicit label match first (e.g., "[매장명] ...", "매 장 명 : ...", "(상호) ...").
+    # Card slips / medical bills print the label mid-page, so search the whole document there.
+    labelled = _label_merchant(top_lines) or (_label_merchant(lines) if doc_type != "itemized" else None)
+    if labelled:
+        return labelled
 
     # 2. Prefer formal store/company lines over quoted brand slogans
     candidates: list[tuple[str, float]] = []
@@ -502,6 +562,8 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
             continue
         if re.fullmatch(r"[\d\-./:\s()]+", text):
             continue
+        if not _looks_like_merchant_name(text):
+            continue
         candidates.append((text, line.avg_confidence))
 
     for cand, conf in candidates:
@@ -514,7 +576,10 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
         if not _is_quoted_slogan(cand):
             return _strip_trailing_phone(cand), conf
 
-    return candidates[0] if candidates else ("", 1.0)
+    if candidates:
+        return candidates[0]
+    # Last resort for regular receipts: a merchant label further down (e.g. card section footer)
+    return _label_merchant(lines) or ("", 1.0)
 
 
 def _split_line_parts(line: OcrLine) -> list[str]:
@@ -704,7 +769,8 @@ class ReceiptParser:
             )
             return data
 
-        data.merchant_name, merchant_conf = _extract_merchant_name(lines)
+        data.document_type = _classify_document(lines)
+        data.merchant_name, merchant_conf = _extract_merchant_name(lines, data.document_type)
         field_confidences: list[float] = []
         if data.merchant_name:
             field_confidences.append(merchant_conf)
@@ -1078,6 +1144,32 @@ class ReceiptParser:
         elif tax_sum is not None:
             data.total_amount = tax_sum
 
+        # 5a. Card slips / medical bills print no item lines: record the total as one summary item.
+        # Any parsed "items" there are field rows (금액/부가세/진찰료 ...) unless they already balance.
+        summary_note = ""
+        if (
+            data.document_type in _SUMMARY_ITEM_NAMES
+            and data.total_amount is not None
+            and sum(it.amount for it in data.items) != data.total_amount
+        ):
+            dropped = len(data.items)
+            data.items = [
+                LineItem(
+                    name=_SUMMARY_ITEM_NAMES[data.document_type],
+                    quantity=1,
+                    unit_price=data.total_amount,
+                    amount=data.total_amount,
+                    confidence=picked_total[1] if picked_total is not None else 1.0,
+                    raw_line="[summary] 품목 없는 영수증 - 합계 기준",
+                )
+            ]
+            pending_discounts = []
+            summary_note = (
+                f"품목이 없는 영수증({data.document_type})으로 판단해 합계 {data.total_amount:,}원을 "
+                "단일 요약 항목으로 기록했습니다"
+                + (f" (불일치 행 {dropped}개 제외)." if dropped else ".")
+            )
+
         # 5b. Apply footer discounts only when they move the item sum closer to the total
         if pending_discounts and data.total_amount is not None:
             disc_sum = sum(d.amount for d in pending_discounts)
@@ -1124,6 +1216,8 @@ class ReceiptParser:
                     data.subtotal += missing_exempt
 
         data.validation = self._validate(data, lines, field_confidences)
+        if summary_note:
+            data.validation.warnings.append(summary_note)
         if repair_notes:
             data.validation.warnings.append(
                 "Auto-repaired OCR digit confusion using total arithmetic: " + "; ".join(repair_notes)

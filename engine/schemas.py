@@ -118,6 +118,8 @@ class ReceiptData:
     image_path: str = ""
     duplicate_of_id: int | None = None
     duplicate_reason: str = ""
+    # "itemized" | "card_slip" | "medical" (in-memory only; not persisted to the DB)
+    document_type: str = "itemized"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
