@@ -518,12 +518,16 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
 
 
 _APPROVAL_RE = re.compile(r"승\s*인\s*번\s*호\s*[\]\)】>]?\s*[:：]?\s*(.*)")
-# A date or time on the same line ends the approval field, so its digits are not swallowed
-_APPROVAL_STOP_RE = re.compile(r"\d{2,4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}:\d{2}")
-# Greedy with nothing after it, so the whole label is consumed and never captured as the name.
-# shortcut: a name starting with 자/명/이사 right after "대표" loses that syllable; fine for real slips.
+# A separate date or time token on the same line ends the approval field, so its digits are not
+# swallowed; hyphens inside the number itself (1234-56-78) are kept
+_APPROVAL_STOP_RE = re.compile(r"\s(?:\d{2,4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}:\d{2})")
+# Label suffix after "대표": 이사 / 자 / 자명 / 자성명 / 성명 / 명. Joined to "대표" it is always the label;
+# after a space it is the label only if a boundary follows, so "대표 이사라" keeps 이사라 as the name.
+# The match is greedy with nothing after it, so a bare label is never captured as the name.
+# shortcut: a name joined to "대표" with no space ("대표이사라") loses its label-like start; rare on real slips.
+_REP_SUFFIX = r"(?:이\s*사|자\s*(?:성\s*명|명)?|성\s*명|명)"
 _REPRESENTATIVE_LABEL_RE = re.compile(
-    r"대\s*표\s*(?:이\s*사|자\s*(?:성\s*)?명?|성\s*명|명)?\s*[\]\)】>]?\s*[:：]?\s*"
+    rf"대\s*표(?:{_REP_SUFFIX}|\s+{_REP_SUFFIX}(?=[\s:：\]\)】>]|$))?\s*[\]\)】>]?\s*[:：]?\s*"
 )
 _REPRESENTATIVE_NAME_RE = re.compile(r"[가-힣]{2,12}|[A-Za-z][A-Za-z.]*(?:\s[A-Za-z][A-Za-z.]*){0,3}")
 # Words that follow "대표" but are not a person's name (대표전화, 대표메뉴, …), or trail a name without spacing

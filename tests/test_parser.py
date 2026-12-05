@@ -502,3 +502,24 @@ class TestReceiptFormatGate(unittest.TestCase):
         edited = replace(r, validation=replace(r.validation))
         classify_receipt_format(edited, image_quality_poor=edited.validation.image_quality_poor)
         self.assertEqual(edited.validation.format_status, "review")
+
+    def test_representative_names_that_look_like_label_suffixes(self) -> None:
+        from types import SimpleNamespace
+
+        from engine.parser import _extract_representative
+
+        cases = {
+            "대표자 성민": "성민",
+            "대표자 성민수": "성민수",
+            "대표 이사라": "이사라",
+            "대표 이사 홍길동": "홍길동",
+            "대표자 성명: 김철수": "김철수",
+            "대표이사:": "",
+            "대표 이사": "",
+        }
+        for text, expected in cases.items():
+            self.assertEqual(_extract_representative([SimpleNamespace(text=text)]), expected, text)
+
+    def test_hyphenated_approval_number(self) -> None:
+        r = self._parse(self.BASE + ["승인번호 1234-56-78"])
+        self.assertEqual(r.approval_number, "12345678")

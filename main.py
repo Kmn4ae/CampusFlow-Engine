@@ -592,7 +592,7 @@ class ReceiptReviewApp:
         img_note = f", 원본 이미지 보관됨({res.image_path})" if res.image_path else ""
         return f"Supabase DB 신규 저장 및 학습 완료 (id={res.receipt_id}{img_note})"
 
-    def _is_rejected(self) -> bool:
+    def _is_rejected(self, note: str = "반환된 영수증은 저장할 수 없습니다.") -> bool:
         """Re-run the format gate on the user's edited fields, so a correction can clear a reject
         (and clearing a required field cannot slip through)."""
         val = self.current_receipt.validation if self.current_receipt else None
@@ -610,7 +610,7 @@ class ReceiptReviewApp:
         if edited.validation.format_status == "reject":
             reasons = ", ".join(edited.validation.format_reasons)
             messagebox.showwarning(
-                "반환", f"{edited.validation.format_message}\n사유: {reasons}\n반환된 영수증은 저장할 수 없습니다."
+                "반환", f"{edited.validation.format_message}\n사유: {reasons}\n{note}"
             )
             return True
         return False
@@ -620,8 +620,8 @@ class ReceiptReviewApp:
         if self.current_receipt is None:
             messagebox.showwarning("안내", "먼저 영수증을 열어 OCR을 실행해 주세요.")
             return
-        if self._is_rejected():
-            return
+        # A rejected receipt is not stored, but its store-name/item corrections are still learned
+        rejected = self._is_rejected("영수증은 저장하지 않고 점포명·품목 사전과 별칭만 학습합니다.")
         edited = self._collect_edited_receipt()
         engine = self._get_engine()
         fname = self.current_file.name if self.current_file else ""
@@ -631,8 +631,9 @@ class ReceiptReviewApp:
                 source_filename=fname,
                 source_file=self.current_file,
                 update_if_duplicate=True,
+                save_receipt=not rejected,
             )
-            msg = self._format_save_message(res)
+            msg = "반환 영수증 — 영수증은 저장하지 않고 사전·별칭 학습만 완료" if rejected else self._format_save_message(res)
             self.status_label.config(text=f"DB 반영 완료 — {msg}", fg="#047857")
             messagebox.showinfo("수정 확정 완료", msg)
         except Exception as exc:

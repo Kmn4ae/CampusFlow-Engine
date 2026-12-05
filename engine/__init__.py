@@ -239,8 +239,12 @@ class ReceiptOcrEngine:
         upload_image: bool | None = None,
         allow_duplicate: bool = False,
         update_if_duplicate: bool = False,
+        save_receipt: bool = True,
     ) -> SaveReceiptResult | None:
-        """Store human-verified receipt into catalog/aliases and Supabase DB/Storage."""
+        """Store human-verified receipt into catalog/aliases and Supabase DB/Storage.
+
+        save_receipt=False learns catalog/alias corrections only (e.g. a rejected receipt format).
+        """
         if source_file is not None and not receipt.file_hash:
             receipt.file_hash = compute_file_hash(source_file)
         receipt.receipt_fingerprint = compute_receipt_fingerprint(
@@ -252,7 +256,7 @@ class ReceiptOcrEngine:
         if self.normalizer is not None:
             self.normalizer.learn(receipt)
 
-        if self.receipt_store is None:
+        if self.receipt_store is None or not save_receipt:
             return None
 
         should_upload = (

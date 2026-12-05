@@ -376,6 +376,25 @@ class TestSupabaseStore(unittest.TestCase):
         self.assertFalse(res3.image_backfilled)
         self.assertEqual(len(fake.receipts), 1)
 
+    def test_engine_learn_catalog_only_does_not_store_receipt(self) -> None:
+        fake = _FakeHttpClient()
+        c_store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        eng = object.__new__(ReceiptOcrEngine)
+        eng.config = EngineConfig()
+        eng.catalog_store = c_store
+        eng.receipt_store = SupabaseReceiptStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        eng.storage_store = None
+        eng.normalizer = ReceiptNormalizer(c_store)
+
+        receipt = ReceiptData(
+            merchant_name="샘플베이커리",
+            business_number="220-81-62517",
+            items=[LineItem(name="소금빵", quantity=1, unit_price=4000, amount=4000)],
+        )
+        self.assertIsNone(eng.learn(receipt, source_filename="bill.png", save_receipt=False))
+        self.assertEqual(fake.receipts, [])
+        self.assertIsNotNone(c_store.get_merchant("220-81-62517"))
+
     def test_engine_learn_updates_existing_receipt_and_learns_alias(self) -> None:
         fake = _FakeHttpClient()
         c_store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
