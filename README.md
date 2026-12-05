@@ -11,8 +11,8 @@ Engineering Backend — PaddleOCR(3.x) 기반 영수증 OCR 및 엑셀 정산 �
 
 ## 빠른 시작
 
-> Python **3.10 이상** 필요 (macOS 기본 `python3`는 3.9라 import 단계에서 실패합니다). 권장 버전은 **3.13**입니다 (`.python-version`). 아래 `python3.13`은 설치된 3.10+ 실행 파일로 바꿔 쓸 수 있습니다 (`python3.13 --version`으로 확인).
-> Homebrew Python은 tkinter가 분리되어 있어 GUI(`main.py`)가 `No module named '_tkinter'`로 실패합니다. `brew install python-tk@3.13`으로 함께 설치하세요.
+> Python **3.10 ~ 3.13** 필요 (3.14는 `paddlepaddle` 미지원) (macOS 기본 `python3`는 3.9라 import 단계에서 실패합니다). 권장 버전은 **3.13**입니다 (`.python-version`). 아래 `python3.13`은 설치된 3.10+ 실행 파일로 바꿔 쓸 수 있습니다 (`python3.13 --version`으로 확인).
+> Homebrew Python은 tkinter가 분리되어 있어 GUI(`main.py`)가 `No module named '_tkinter'`로 실패합니다. 사용하는 Python 버전에 맞는 `python-tk@3.X`를 함께 설치하세요 (예: Python 3.13이면 `brew install python-tk@3.13`).
 
 ```bash
 python3.13 -m venv .venv && source .venv/bin/activate

@@ -606,7 +606,7 @@ class ReceiptReviewApp:
             business_number_valid=is_valid_korean_biz_number(biz) if biz else None,
             format_reasons=[],
         )
-        classify_receipt_format(edited)
+        classify_receipt_format(edited, image_quality_poor=val.image_quality_poor)
         if edited.validation.format_status == "reject":
             reasons = ", ".join(edited.validation.format_reasons)
             messagebox.showwarning(

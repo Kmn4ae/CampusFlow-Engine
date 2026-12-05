@@ -205,7 +205,8 @@ class ReceiptOcrEngine:
             # Re-run the format gate now that image quality is known: a missing field on a
             # poor image may be an OCR miss, so it goes to review instead of reject.
             is_blurry = min_blur is not None and min_blur < self.config.blur_threshold
-            classify_receipt_format(receipt, image_quality_poor=is_too_small or is_blurry)
+            receipt.validation.image_quality_poor = is_too_small or is_blurry
+            classify_receipt_format(receipt, image_quality_poor=receipt.validation.image_quality_poor)
 
         # Check Supabase for existing duplicate receipt (best-effort; never breaks offline OCR)
         if self.receipt_store is not None and (receipt.file_hash or receipt.receipt_fingerprint):

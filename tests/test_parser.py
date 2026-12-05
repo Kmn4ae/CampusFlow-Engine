@@ -467,3 +467,38 @@ class TestReceiptFormatGate(unittest.TestCase):
         r = self._parse(self.BASE + ["[승인번호] 30012345"])
         self.assertEqual(r.approval_number, "30012345")
         self.assertEqual(r.validation.format_status, "pass")
+
+    def test_label_without_name_is_not_a_representative(self) -> None:
+        for label in ("대표자명", "대표이사", "대표자 :"):
+            texts = [t.replace("대표: 홍길동", label) for t in self.BASE] + ["승인번호 30012345"]
+            r = self._parse(texts)
+            self.assertEqual(r.representative, "", label)
+            self.assertEqual(r.validation.format_status, "reject", label)
+
+    def test_bracketed_representative_label(self) -> None:
+        texts = [t.replace("대표: 홍길동", "[대표자] 홍길동") for t in self.BASE] + ["승인번호 30012345"]
+        r = self._parse(texts)
+        self.assertEqual(r.representative, "홍길동")
+        self.assertEqual(r.validation.format_status, "pass")
+
+    def test_approval_number_stops_before_date(self) -> None:
+        for line in ("승인번호 30012345 2026-12-03", "승인번호 30012345 2026.12.03 14:22", "승인번호 1234 5678 14:22"):
+            r = self._parse(self.BASE + [line])
+            self.assertIn(r.approval_number, ("30012345", "12345678"), line)
+
+    def test_one_character_merchant_passes(self) -> None:
+        texts = ["봄"] + self.BASE[1:] + ["승인번호 30012345"]
+        r = self._parse(texts)
+        self.assertEqual(r.merchant_name, "봄")
+        self.assertEqual(r.validation.format_status, "pass")
+
+    def test_gui_recheck_keeps_poor_image_review(self) -> None:
+        from dataclasses import replace
+
+        from engine.parser import classify_receipt_format
+
+        r = self._parse(self.BASE)
+        r.validation.image_quality_poor = True
+        edited = replace(r, validation=replace(r.validation))
+        classify_receipt_format(edited, image_quality_poor=edited.validation.image_quality_poor)
+        self.assertEqual(edited.validation.format_status, "review")

@@ -517,10 +517,15 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
     return candidates[0] if candidates else ("", 1.0)
 
 
-_APPROVAL_RE = re.compile(r"승\s*인\s*번\s*호\s*[\]\)】>]?\s*[:：]?\s*([0-9][0-9\s\-]*)?")
-_REPRESENTATIVE_RE = re.compile(
-    r"대\s*표\s*(?:이\s*사|자)?\s*(?:명|성\s*명)?\s*[:：]?\s*([가-힣]{2,12}|[A-Za-z][A-Za-z.]*(?:\s[A-Za-z][A-Za-z.]*){0,3})"
+_APPROVAL_RE = re.compile(r"승\s*인\s*번\s*호\s*[\]\)】>]?\s*[:：]?\s*(.*)")
+# A date or time on the same line ends the approval field, so its digits are not swallowed
+_APPROVAL_STOP_RE = re.compile(r"\d{2,4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}:\d{2}")
+# Greedy with nothing after it, so the whole label is consumed and never captured as the name.
+# shortcut: a name starting with 자/명/이사 right after "대표" loses that syllable; fine for real slips.
+_REPRESENTATIVE_LABEL_RE = re.compile(
+    r"대\s*표\s*(?:이\s*사|자\s*(?:성\s*)?명?|성\s*명|명)?\s*[\]\)】>]?\s*[:：]?\s*"
 )
+_REPRESENTATIVE_NAME_RE = re.compile(r"[가-힣]{2,12}|[A-Za-z][A-Za-z.]*(?:\s[A-Za-z][A-Za-z.]*){0,3}")
 # Words that follow "대표" but are not a person's name (대표전화, 대표메뉴, …), or trail a name without spacing
 _REPRESENTATIVE_STOP = ("전화", "번호", "메뉴", "상품", "사업자", "주소", "tel", "TEL", "Tel", "팩스")
 
@@ -534,7 +539,9 @@ def _extract_approval_number(lines: list[OcrLine]) -> str:
         m = _APPROVAL_RE.search(line.text)
         if not m:
             continue
-        digits = re.sub(r"\D", "", m.group(1) or "")
+        field = _APPROVAL_STOP_RE.split(m.group(1))[0]
+        lead = re.match(r"[0-9][0-9\s\-]*", field)
+        digits = re.sub(r"\D", "", lead.group(0)) if lead else ""
         if not digits and idx + 1 < len(lines):
             nxt = lines[idx + 1].text.strip()
             if re.fullmatch(r"[0-9\s\-]+", nxt):
@@ -547,8 +554,11 @@ def _extract_approval_number(lines: list[OcrLine]) -> str:
 def _extract_representative(lines: list[OcrLine]) -> str:
     """Representative name (대표 / 대표자 / 대표자명 / 대표이사)."""
     for line in lines:
-        for m in _REPRESENTATIVE_RE.finditer(line.text):
-            name = m.group(1).strip()
+        for m in _REPRESENTATIVE_LABEL_RE.finditer(line.text):
+            nm = _REPRESENTATIVE_NAME_RE.match(line.text, m.end())
+            if not nm:
+                continue
+            name = nm.group(0).strip()
             for stop in _REPRESENTATIVE_STOP:
                 cut = name.find(stop)
                 if cut != -1:
@@ -575,7 +585,7 @@ def classify_receipt_format(receipt: ReceiptData, *, image_quality_poor: bool = 
     missing: list[str] = []
     if not receipt.approval_number:
         missing.append("승인번호 없음")
-    if len(re.sub(r"[^가-힣A-Za-z]", "", receipt.merchant_name)) < 2:
+    if not re.search(r"[가-힣A-Za-z]", receipt.merchant_name):
         missing.append("점포명 없음")
     if not receipt.representative:
         missing.append("대표자명 없음")

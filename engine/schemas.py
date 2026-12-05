@@ -101,6 +101,8 @@ class ReceiptValidation:
     format_status: str = ""
     format_message: str = ""
     format_reasons: list[str] = field(default_factory=list)
+    # Low resolution or blur: a missing field may be an OCR miss (review, not reject)
+    image_quality_poor: bool = False
 
 
 @dataclass(slots=True)
@@ -110,8 +112,6 @@ class ReceiptData:
     merchant_name: str = ""
     raw_merchant_name: str = ""
     business_number: str = ""
-    representative: str = ""
-    approval_number: str = ""
     transaction_date: str = ""
     subtotal: int | None = None
     tax: int | None = None
@@ -124,6 +124,9 @@ class ReceiptData:
     image_path: str = ""
     duplicate_of_id: int | None = None
     duplicate_reason: str = ""
+    # Appended last so existing positional constructor calls keep their meaning
+    representative: str = ""
+    approval_number: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
