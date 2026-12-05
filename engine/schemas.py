@@ -97,6 +97,10 @@ class ReceiptValidation:
     tax_consistent: bool | None = None
     blur_score: float | None = None
     warnings: list[str] = field(default_factory=list)
+    # Receipt format gate: "pass" | "review" | "reject" (see parser.classify_receipt_format)
+    format_status: str = ""
+    format_message: str = ""
+    format_reasons: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -106,6 +110,8 @@ class ReceiptData:
     merchant_name: str = ""
     raw_merchant_name: str = ""
     business_number: str = ""
+    representative: str = ""
+    approval_number: str = ""
     transaction_date: str = ""
     subtotal: int | None = None
     tax: int | None = None

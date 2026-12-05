@@ -5,7 +5,12 @@ from typing import TYPE_CHECKING, Any
 from .catalog import AliasEntry, CatalogItemEntry, CatalogStore, MerchantEntry, SQLiteCatalogStore
 from .config import EngineConfig
 from .normalizer import ReceiptNormalizer, jamo_similarity, to_jamo_sequence
-from .parser import ReceiptParser, is_valid_korean_biz_number
+from .parser import (
+    FORMAT_REJECT_MESSAGE,
+    ReceiptParser,
+    classify_receipt_format,
+    is_valid_korean_biz_number,
+)
 from .schemas import LineItem, OcrLine, OcrToken, ReceiptData, ReceiptValidation
 from .supabase_store import (
     DuplicateMatch,
@@ -40,6 +45,12 @@ def _score_receipt(receipt: ReceiptData) -> float:
     if receipt.transaction_date:
         score += 10.0
     if receipt.merchant_name:
+        score += 5.0
+    if val and val.format_status == "pass":
+        score += 30.0
+    if receipt.approval_number:
+        score += 15.0
+    if receipt.representative:
         score += 5.0
     score += min(len(receipt.items), 20) * 2.0
     if receipt.items:
@@ -191,6 +202,10 @@ class ReceiptOcrEngine:
                 receipt.validation.warnings.append(
                     f"Image appears slightly blurry (sharpness={min_blur:.1f} < {self.config.blur_threshold:.0f}); please verify text."
                 )
+            # Re-run the format gate now that image quality is known: a missing field on a
+            # poor image may be an OCR miss, so it goes to review instead of reject.
+            is_blurry = min_blur is not None and min_blur < self.config.blur_threshold
+            classify_receipt_format(receipt, image_quality_poor=is_too_small or is_blurry)
 
         # Check Supabase for existing duplicate receipt (best-effort; never breaks offline OCR)
         if self.receipt_store is not None and (receipt.file_hash or receipt.receipt_fingerprint):
@@ -332,6 +347,7 @@ __all__ = [
     "CatalogStore",
     "DuplicateMatch",
     "EngineConfig",
+    "FORMAT_REJECT_MESSAGE",
     "LineItem",
     "MerchantEntry",
     "OcrLine",
@@ -342,6 +358,7 @@ __all__ = [
     "ReceiptOcrEngine",
     "ReceiptParser",
     "ReceiptValidation",
+    "classify_receipt_format",
     "SQLiteCatalogStore",
     "SaveReceiptResult",
     "SupabaseCatalogStore",

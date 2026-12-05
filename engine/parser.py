@@ -517,6 +517,88 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
     return candidates[0] if candidates else ("", 1.0)
 
 
+_APPROVAL_RE = re.compile(r"승\s*인\s*번\s*호\s*[\]\)】>]?\s*[:：]?\s*([0-9][0-9\s\-]*)?")
+_REPRESENTATIVE_RE = re.compile(
+    r"대\s*표\s*(?:이\s*사|자)?\s*(?:명|성\s*명)?\s*[:：]?\s*([가-힣]{2,12}|[A-Za-z][A-Za-z.]*(?:\s[A-Za-z][A-Za-z.]*){0,3})"
+)
+# Words that follow "대표" but are not a person's name (대표전화, 대표메뉴, …), or trail a name without spacing
+_REPRESENTATIVE_STOP = ("전화", "번호", "메뉴", "상품", "사업자", "주소", "tel", "TEL", "Tel", "팩스")
+
+FORMAT_REJECT_MESSAGE = "올바르지 않은 영수증 형식입니다."
+FORMAT_REVIEW_MESSAGE = "영수증 형식 검수가 필요합니다."
+
+
+def _extract_approval_number(lines: list[OcrLine]) -> str:
+    """Card / cash-receipt approval number (승인번호), label on the same line or value on the next."""
+    for idx, line in enumerate(lines):
+        m = _APPROVAL_RE.search(line.text)
+        if not m:
+            continue
+        digits = re.sub(r"\D", "", m.group(1) or "")
+        if not digits and idx + 1 < len(lines):
+            nxt = lines[idx + 1].text.strip()
+            if re.fullmatch(r"[0-9\s\-]+", nxt):
+                digits = re.sub(r"\D", "", nxt)
+        if 6 <= len(digits) <= 12:
+            return digits
+    return ""
+
+
+def _extract_representative(lines: list[OcrLine]) -> str:
+    """Representative name (대표 / 대표자 / 대표자명 / 대표이사)."""
+    for line in lines:
+        for m in _REPRESENTATIVE_RE.finditer(line.text):
+            name = m.group(1).strip()
+            for stop in _REPRESENTATIVE_STOP:
+                cut = name.find(stop)
+                if cut != -1:
+                    name = name[:cut].strip()
+            if len(name) >= 2:
+                return name
+    return ""
+
+
+def classify_receipt_format(receipt: ReceiptData, *, image_quality_poor: bool = False) -> None:
+    """Accept only card/cash-receipt slips: approval number, store name, representative and
+    business number must all be present. Fills validation.format_* in place.
+
+    reject: 간이영수증, or a required field is absent (order bills and plain cash slips have no
+            approval number). If the image itself is poor, an absent field may be an OCR miss,
+            so it becomes review instead.
+    review: every field is present but the business number fails the NTS checksum.
+    """
+    val = receipt.validation
+    if val is None:
+        return
+    raw_comp = "".join(_compact(line.text) for line in receipt.raw_lines)
+
+    missing: list[str] = []
+    if not receipt.approval_number:
+        missing.append("승인번호 없음")
+    if len(re.sub(r"[^가-힣A-Za-z]", "", receipt.merchant_name)) < 2:
+        missing.append("점포명 없음")
+    if not receipt.representative:
+        missing.append("대표자명 없음")
+    if not receipt.business_number:
+        missing.append("사업자등록번호 없음")
+
+    if "간이영수증" in raw_comp:
+        status, reasons = "reject", ["간이영수증은 처리 대상이 아닙니다"] + missing
+    elif missing:
+        status, reasons = ("review" if image_quality_poor else "reject"), missing
+    elif val.business_number_valid is False:
+        status, reasons = "review", ["사업자등록번호 체크섬 불일치"]
+    else:
+        status, reasons = "pass", []
+
+    val.format_status = status
+    val.format_reasons = reasons
+    val.format_message = {
+        "reject": FORMAT_REJECT_MESSAGE,
+        "review": FORMAT_REVIEW_MESSAGE,
+    }.get(status, "")
+
+
 def _split_line_parts(line: OcrLine) -> list[str]:
     joined = _normalize_number_spacing(" ".join(tok.text.strip() for tok in line.tokens if tok.text.strip()))
     return [piece for piece in joined.split() if piece]
@@ -702,9 +784,12 @@ class ReceiptParser:
                 has_low_confidence=False,
                 warnings=["No text lines detected."],
             )
+            classify_receipt_format(data)
             return data
 
         data.merchant_name, merchant_conf = _extract_merchant_name(lines)
+        data.approval_number = _extract_approval_number(lines)
+        data.representative = _extract_representative(lines)
         field_confidences: list[float] = []
         if data.merchant_name:
             field_confidences.append(merchant_conf)
@@ -1128,6 +1213,7 @@ class ReceiptParser:
             data.validation.warnings.append(
                 "Auto-repaired OCR digit confusion using total arithmetic: " + "; ".join(repair_notes)
             )
+        classify_receipt_format(data)
         return data
 
     def _validate(

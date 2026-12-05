@@ -393,3 +393,77 @@ class TestReceiptParser(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReceiptFormatGate(unittest.TestCase):
+    """Accept only slips with approval number, store name, representative and business number."""
+
+    def _parse(self, texts: list[str]):
+        tokens = [_tok(t, 20, 10 + i * 30, 300, 34 + i * 30) for i, t in enumerate(texts)]
+        return ReceiptParser().parse(group_tokens_into_lines(tokens))
+
+    BASE = [
+        "샘플카페 강남점",
+        "사업자: 220-81-62517 대표: 홍길동",
+        "2026-12-03 14:22:10",
+        "아메리카노 4,500",
+        "합계 4,500",
+    ]
+
+    def test_pass_when_all_required_fields_present(self) -> None:
+        r = self._parse(self.BASE + ["승인번호: 30012345"])
+        self.assertEqual(r.approval_number, "30012345")
+        self.assertEqual(r.representative, "홍길동")
+        self.assertEqual(r.validation.format_status, "pass")
+        self.assertEqual(r.validation.format_reasons, [])
+
+    def test_order_bill_without_approval_number_is_rejected(self) -> None:
+        r = self._parse(self.BASE)
+        self.assertEqual(r.validation.format_status, "reject")
+        self.assertEqual(r.validation.format_message, "올바르지 않은 영수증 형식입니다.")
+        self.assertIn("승인번호 없음", r.validation.format_reasons)
+
+    def test_missing_representative_is_rejected(self) -> None:
+        texts = [t.replace(" 대표: 홍길동", "") for t in self.BASE] + ["승인번호 30012345"]
+        r = self._parse(texts)
+        self.assertEqual(r.validation.format_status, "reject")
+        self.assertEqual(r.validation.format_reasons, ["대표자명 없음"])
+
+    def test_simple_receipt_is_rejected(self) -> None:
+        r = self._parse(["간이영수증"] + self.BASE + ["승인번호 30012345"])
+        self.assertEqual(r.validation.format_status, "reject")
+        self.assertIn("간이영수증은 처리 대상이 아닙니다", r.validation.format_reasons)
+
+    def test_bad_checksum_needs_review(self) -> None:
+        texts = [t.replace("220-81-62517", "123-45-67890") for t in self.BASE] + ["승인번호 30012345"]
+        r = self._parse(texts)
+        self.assertEqual(r.validation.format_status, "review")
+        self.assertEqual(r.validation.format_reasons, ["사업자등록번호 체크섬 불일치"])
+
+    def test_poor_image_turns_missing_field_into_review(self) -> None:
+        from engine.parser import classify_receipt_format
+
+        r = self._parse(self.BASE)
+        classify_receipt_format(r, image_quality_poor=True)
+        self.assertEqual(r.validation.format_status, "review")
+
+    def test_field_variants(self) -> None:
+        r = self._parse(
+            [
+                "샘플마트",
+                "대표전화 1588-0000",
+                "대표자명 : 김철수 TEL 02-123-4567",
+                "사업자번호 220-81-62517",
+                "합계 1,000",
+                "승인번호",
+                "1234 5678",
+            ]
+        )
+        self.assertEqual(r.representative, "김철수")
+        self.assertEqual(r.approval_number, "12345678")
+        self.assertEqual(r.validation.format_status, "pass")
+
+    def test_bracketed_approval_label(self) -> None:
+        r = self._parse(self.BASE + ["[승인번호] 30012345"])
+        self.assertEqual(r.approval_number, "30012345")
+        self.assertEqual(r.validation.format_status, "pass")
