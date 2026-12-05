@@ -543,10 +543,17 @@ FORMAT_REJECT_MESSAGE = "올바르지 않은 영수증 형식입니다."
 FORMAT_REVIEW_MESSAGE = "영수증 형식 검수가 필요합니다."
 
 
+# A standalone 6-12 digit run: not part of an amount (59,200), date, time, masked card or phone number
+_APPROVAL_STANDALONE_RE = re.compile(r"(?<![\d,.\-*/:])\d{6,12}(?![\d,.\-*:])")
+
+
 def _approval_digits(text: str) -> str:
     """Leading digits of an approval field, cut at a following date or time."""
-    lead = re.match(r"[\s:：.=#\-]*([0-9][0-9\s\-]*)", _APPROVAL_STOP_RE.split(text)[0])
-    return re.sub(r"\D", "", lead.group(1)) if lead else ""
+    field = _APPROVAL_STOP_RE.split(text)[0]
+    lead = re.match(r"[\s:：.=#\-]*([0-9][0-9\s\-]*)", field)
+    if not lead or field[lead.end():lead.end() + 1] in ("*", "＊"):
+        return ""  # a masked card number (5409-12**-…) is not an approval number
+    return re.sub(r"\D", "", lead.group(1))
 
 
 def _extract_approval_number(lines: list[OcrLine]) -> str:
@@ -563,7 +570,12 @@ def _extract_approval_number(lines: list[OcrLine]) -> str:
                 and (m.group(1) or not field.strip())
                 and idx + 1 < len(lines)
             ):
-                digits = _approval_digits(lines[idx + 1].text)
+                nxt = lines[idx + 1].text
+                digits = _approval_digits(nxt)
+                if not 6 <= len(digits) <= 12:
+                    # Table layout: "카드종류 할부 승인번호" over "신한카드 일시불 30012345"
+                    standalone = _APPROVAL_STANDALONE_RE.search(nxt)
+                    digits = standalone.group(0) if standalone else ""
             if 6 <= len(digits) <= 12:
                 return digits
     return ""
