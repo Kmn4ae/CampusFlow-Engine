@@ -6,12 +6,16 @@ import numpy as np
 from PIL import Image, ImageOps
 
 
-def _resize_bgr(bgr: np.ndarray, max_side: int) -> np.ndarray:
+def _resize_bgr(bgr: np.ndarray, max_side: int, max_pixels: int | None = None) -> np.ndarray:
+    """Downscale only. ``max_pixels`` caps total area so a tall, narrow receipt keeps the same
+    pixel budget as a square photo instead of being shrunk by its long side alone."""
     height, width = bgr.shape[:2]
     longest = max(width, height)
-    if longest <= max_side:
+    scale = min(1.0, max_side / float(longest))
+    if max_pixels:
+        scale = min(scale, (max_pixels / float(width * height)) ** 0.5)
+    if scale >= 1.0:
         return bgr
-    scale = max_side / float(longest)
     new_w = max(1, int(round(width * scale)))
     new_h = max(1, int(round(height * scale)))
     try:
@@ -22,6 +26,54 @@ def _resize_bgr(bgr: np.ndarray, max_side: int) -> np.ndarray:
         rgb_img = Image.fromarray(bgr[:, :, ::-1])
         resized = rgb_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
         return np.ascontiguousarray(np.asarray(resized, dtype=np.uint8)[:, :, ::-1])
+
+
+def _crop_to_text_content_bgr(bgr: np.ndarray) -> np.ndarray:
+    """Crop empty margins around the printed text so the resize budget goes to the receipt.
+
+    Complements ``_auto_crop_receipt_bgr`` (which needs a darker desk around bright paper):
+    this one finds ink directly, so it also works on white/same-colour backgrounds. Text lines
+    are found as wide, short ink blobs; big blobs (desk edges, shadows, objects) are ignored.
+    It never crops unless the text clearly sits inside a smaller region, so on failure the
+    image is returned unchanged.
+    """
+    try:
+        import cv2
+
+        h, w = bgr.shape[:2]
+        if min(h, w) < 200:
+            return bgr
+        scale = min(1.0, 1000.0 / float(max(h, w)))
+        small = cv2.resize(bgr, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+        sh, sw = small.shape[:2]
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 15)
+        ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))  # drop paper grain
+        lines = cv2.dilate(ink, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 3)))
+        n, _, stats, _ = cv2.connectedComponentsWithStats(lines)
+
+        boxes = [
+            (x, y, x + bw, y + bh)
+            for x, y, bw, bh, _area in stats[1:n]
+            if bw >= 0.03 * sw and bh <= 0.12 * sh and bw > bh  # text-line shaped
+        ]
+        if len(boxes) < 3:
+            return bgr
+        x1 = min(b[0] for b in boxes)
+        y1 = min(b[1] for b in boxes)
+        x2 = max(b[2] for b in boxes)
+        y2 = max(b[3] for b in boxes)
+        if (x2 - x1) * (y2 - y1) > 0.85 * sw * sh:
+            return bgr  # no real margin to remove
+
+        pad = int(0.04 * max(x2 - x1, y2 - y1)) + 8  # keep faint edge text / logo outlines
+        X1 = max(0, int((x1 - pad) / scale))
+        Y1 = max(0, int((y1 - pad) / scale))
+        X2 = min(w, int((x2 + pad) / scale))
+        Y2 = min(h, int((y2 + pad) / scale))
+        return np.ascontiguousarray(bgr[Y1:Y2, X1:X2])
+    except Exception:
+        return bgr
 
 
 def _auto_crop_receipt_bgr(bgr: np.ndarray) -> np.ndarray:
@@ -130,6 +182,7 @@ def _pil_to_bgr_array(
     img: Image.Image,
     *,
     max_side: int,
+    max_pixels: int | None = None,
     auto_crop_receipt: bool = True,
     normalize_lighting: bool = True,
     enhance_contrast: bool = False,
@@ -140,7 +193,8 @@ def _pil_to_bgr_array(
     bgr = np.ascontiguousarray(rgb[:, :, ::-1])
     if auto_crop_receipt:
         bgr = _auto_crop_receipt_bgr(bgr)
-    bgr = _resize_bgr(bgr, max_side=max_side)
+        bgr = _crop_to_text_content_bgr(bgr)
+    bgr = _resize_bgr(bgr, max_side=max_side, max_pixels=max_pixels)
     if normalize_lighting:
         bgr = _normalize_lighting_bgr(bgr)
     if enhance_contrast:
@@ -157,6 +211,7 @@ def _render_pdf_with_pypdfium2(
     *,
     dpi: int,
     max_side: int,
+    max_pixels: int | None = None,
     normalize_lighting: bool,
     enhance_contrast: bool,
 ) -> list[np.ndarray]:
@@ -174,6 +229,7 @@ def _render_pdf_with_pypdfium2(
                 _pil_to_bgr_array(
                     pil_img,
                     max_side=max_side,
+                    max_pixels=max_pixels,
                     auto_crop_receipt=False,
                     normalize_lighting=normalize_lighting,
                     enhance_contrast=enhance_contrast,
@@ -189,6 +245,7 @@ def _render_pdf(
     *,
     dpi: int,
     max_side: int,
+    max_pixels: int | None = None,
     normalize_lighting: bool,
     enhance_contrast: bool,
 ) -> list[np.ndarray]:
@@ -197,6 +254,7 @@ def _render_pdf(
             source,
             dpi=dpi,
             max_side=max_side,
+            max_pixels=max_pixels,
             normalize_lighting=normalize_lighting,
             enhance_contrast=enhance_contrast,
         )
@@ -211,6 +269,7 @@ def _render_pdf(
             _pil_to_bgr_array(
                 page,
                 max_side=max_side,
+                max_pixels=max_pixels,
                 auto_crop_receipt=False,
                 normalize_lighting=normalize_lighting,
                 enhance_contrast=enhance_contrast,
@@ -223,6 +282,7 @@ def load_images(
     source: str | Path | bytes,
     *,
     max_side: int = 1600,
+    max_pixels: int | None = None,
     pdf_dpi: int = 200,
     auto_crop_receipt: bool = True,
     normalize_lighting: bool = True,
@@ -235,8 +295,9 @@ def load_images(
     Args:
         source: File path or raw file bytes.
         max_side: Maximum pixel length for the longer image side.
+        max_pixels: Optional cap on total pixels (width x height); the stricter cap wins.
         pdf_dpi: DPI used when rasterizing PDF pages.
-        auto_crop_receipt: Auto-crop bright receipt paper from darker desk background.
+        auto_crop_receipt: Auto-crop receipt paper from the desk, then trim empty margins around the text.
         normalize_lighting: Normalize uneven shadows/lighting on photographed receipts.
         enhance_contrast: Apply gentle LAB CLAHE enhancement for faint photos.
 
@@ -252,6 +313,7 @@ def load_images(
                 path,
                 dpi=pdf_dpi,
                 max_side=max_side,
+                max_pixels=max_pixels,
                 normalize_lighting=normalize_lighting,
                 enhance_contrast=enhance_contrast,
             )
@@ -260,6 +322,7 @@ def load_images(
                 _pil_to_bgr_array(
                     img,
                     max_side=max_side,
+                    max_pixels=max_pixels,
                     auto_crop_receipt=auto_crop_receipt,
                     normalize_lighting=normalize_lighting,
                     enhance_contrast=enhance_contrast,
@@ -273,6 +336,7 @@ def load_images(
                 raw,
                 dpi=pdf_dpi,
                 max_side=max_side,
+                max_pixels=max_pixels,
                 normalize_lighting=normalize_lighting,
                 enhance_contrast=enhance_contrast,
             )
@@ -281,6 +345,7 @@ def load_images(
                 _pil_to_bgr_array(
                     img,
                     max_side=max_side,
+                    max_pixels=max_pixels,
                     auto_crop_receipt=auto_crop_receipt,
                     normalize_lighting=normalize_lighting,
                     enhance_contrast=enhance_contrast,
