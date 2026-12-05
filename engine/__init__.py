@@ -159,7 +159,8 @@ class ReceiptOcrEngine:
         classify_receipt_format(receipt, image_quality_poor=image_quality_poor)
 
         # 2-Pass automatic fallback: enable UVDoc unwarping only when Pass 1 looks incomplete.
-        # A reject on a good image is final, so it skips the slow retry; a poor-image review still retries.
+        # A reject on a good image is final, so it skips the slow retry. Any other receipt (including a
+        # poor-image review) retries only when _needs_second_pass finds it unbalanced or missing total/items.
         is_rejected = receipt.validation is not None and receipt.validation.format_status == "reject"
         if (
             self.config.auto_retry_unwarping

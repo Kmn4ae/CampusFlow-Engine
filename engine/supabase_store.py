@@ -782,7 +782,12 @@ class SupabaseStorageStore:
             raw_bytes = path.read_bytes()
             resolved_name = filename or path.name
 
-        resolved_hash = file_hash.strip() or hashlib.sha256(raw_bytes).hexdigest()
+        actual_hash = hashlib.sha256(raw_bytes).hexdigest()
+        # The hash comes from the OCR'd file; a mismatch means the file changed after review,
+        # so the bytes about to be archived were never checked.
+        if file_hash.strip() and file_hash.strip() != actual_hash:
+            raise ValueError("영수증 파일이 인식 이후 변경되었습니다. 파일을 다시 열어 인식한 뒤 저장해 주세요.")
+        resolved_hash = actual_hash
         _, mime = self._detect_ext_and_mime(resolved_name)
         object_path = self.build_object_path(
             file_hash=resolved_hash,

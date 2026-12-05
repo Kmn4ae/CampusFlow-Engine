@@ -324,6 +324,15 @@ class TestSupabaseStore(unittest.TestCase):
         # 3. Different user_id is isolated
         self.assertIsNone(r_store.find_duplicate(file_hash=fhash, user_id="user-other-uuid"))
 
+    def test_upload_refuses_file_changed_after_ocr(self) -> None:
+        fake = _FakeHttpClient()
+        s_store = SupabaseStorageStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        with self.assertRaises(ValueError):
+            s_store.upload_receipt_file(
+                b"edited-bytes", filename="r.png", file_hash=compute_file_hash(b"ocr-bytes")
+            )
+        self.assertEqual(fake.objects, {})
+
     def test_engine_learn_skips_duplicate_and_backfills_missing_image(self) -> None:
         fake = _FakeHttpClient()
         c_store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)

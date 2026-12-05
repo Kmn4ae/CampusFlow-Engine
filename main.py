@@ -659,12 +659,16 @@ class ReceiptReviewApp:
         res = None
         if self.engine is not None:
             fname = self.current_file.name if self.current_file else ""
-            res = self.engine.learn(
-                edited,
-                source_filename=fname,
-                source_file=self.current_file,
-                update_if_duplicate=True,
-            )
+            try:
+                res = self.engine.learn(
+                    edited,
+                    source_filename=fname,
+                    source_file=self.current_file,
+                    update_if_duplicate=True,
+                )
+            except Exception as exc:
+                messagebox.showerror("DB 저장 오류", f"엑셀은 저장되었지만 DB 반영에 실패했습니다:\n{exc}\n{save_path}")
+                return
         target_msg = self._format_save_message(res)
         messagebox.showinfo("완료", f"엑셀 저장 및 {target_msg}:\n{save_path}")
 
