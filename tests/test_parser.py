@@ -523,3 +523,14 @@ class TestReceiptFormatGate(unittest.TestCase):
     def test_hyphenated_approval_number(self) -> None:
         r = self._parse(self.BASE + ["승인번호 1234-56-78"])
         self.assertEqual(r.approval_number, "12345678")
+
+    def test_date_is_not_an_approval_number(self) -> None:
+        cases = {
+            "승인번호 2026-12-03 14:22": "",
+            "승인번호 1234-56-78": "12345678",
+            "승인번호 30012345 2026-12-03": "30012345",
+            "승인번호 30012345 26.12.03": "30012345",
+        }
+        for line, expected in cases.items():
+            self.assertEqual(self._parse(self.BASE + [line]).approval_number, expected, line)
+        self.assertEqual(self._parse(self.BASE + ["승인번호", "2026-12-03"]).approval_number, "")

@@ -151,18 +151,26 @@ class ReceiptOcrEngine:
             else raw_pages
         )
 
+        is_blurry = min_blur is not None and min_blur < self.config.blur_threshold
+        image_quality_poor = is_too_small or is_blurry
+
         lines = self.backend.recognize_pages(ocr_pages)
         receipt = self.parser.parse(lines)
+        classify_receipt_format(receipt, image_quality_poor=image_quality_poor)
 
-        # 2-Pass automatic fallback: enable UVDoc unwarping only when Pass 1 looks incomplete
+        # 2-Pass automatic fallback: enable UVDoc unwarping only when Pass 1 looks incomplete.
+        # A reject on a good image is final, so it skips the slow retry; a poor-image review still retries.
+        is_rejected = receipt.validation is not None and receipt.validation.format_status == "reject"
         if (
             self.config.auto_retry_unwarping
             and not self.config.use_doc_unwarping
+            and not is_rejected
             and self._needs_second_pass(receipt)
         ):
             try:
                 retry_lines = self._get_unwarp_backend().recognize_pages(ocr_pages)
                 retry_receipt = self.parser.parse(retry_lines)
+                classify_receipt_format(retry_receipt, image_quality_poor=image_quality_poor)
                 if _score_receipt(retry_receipt) > _score_receipt(receipt):
                     receipt = retry_receipt
             except Exception:
@@ -198,15 +206,14 @@ class ReceiptOcrEngine:
                 receipt.validation.warnings.append(
                     f"Image resolution is very low (< {self.config.min_image_side}px); OCR accuracy may be degraded."
                 )
-            elif min_blur is not None and min_blur < self.config.blur_threshold:
+            elif is_blurry:
                 receipt.validation.warnings.append(
                     f"Image appears slightly blurry (sharpness={min_blur:.1f} < {self.config.blur_threshold:.0f}); please verify text."
                 )
-            # Re-run the format gate now that image quality is known: a missing field on a
-            # poor image may be an OCR miss, so it goes to review instead of reject.
-            is_blurry = min_blur is not None and min_blur < self.config.blur_threshold
-            receipt.validation.image_quality_poor = is_too_small or is_blurry
-            classify_receipt_format(receipt, image_quality_poor=receipt.validation.image_quality_poor)
+            # Re-run the format gate after catalog normalization (it may fill the store name): a missing
+            # field on a poor image may be an OCR miss, so it goes to review instead of reject.
+            receipt.validation.image_quality_poor = image_quality_poor
+            classify_receipt_format(receipt, image_quality_poor=image_quality_poor)
 
         # Check Supabase for existing duplicate receipt (best-effort; never breaks offline OCR)
         if self.receipt_store is not None and (receipt.file_hash or receipt.receipt_fingerprint):

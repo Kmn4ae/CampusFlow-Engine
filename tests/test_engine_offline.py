@@ -69,5 +69,31 @@ class TestEngineOffline(unittest.TestCase):
         self.assertNotIn("supabase.co", joined)
 
 
+    def _retry_engine(self, sharpness: float):
+        retry = mock.Mock()
+        retry.recognize_pages.return_value = []
+        eng = object.__new__(ReceiptOcrEngine)
+        eng.config = EngineConfig(auto_retry_unwarping=True, normalize_lighting=False)
+        eng.backend = _FakeBackend()
+        eng.parser = ReceiptParser()
+        eng.normalizer = None
+        eng.receipt_store = None
+        eng._unwarp_backend = retry
+        with mock.patch("engine.converter.measure_sharpness", return_value=sharpness):
+            receipt = eng.process(_pdf_bytes())
+        return receipt, retry
+
+    def test_rejected_receipt_on_good_image_skips_retry(self) -> None:
+        receipt, retry = self._retry_engine(sharpness=500.0)
+        assert receipt.validation is not None
+        self.assertEqual(receipt.validation.format_status, "reject")
+        retry.recognize_pages.assert_not_called()
+
+    def test_poor_image_review_still_retries(self) -> None:
+        receipt, retry = self._retry_engine(sharpness=1.0)
+        assert receipt.validation is not None
+        self.assertEqual(receipt.validation.format_status, "review")
+        retry.recognize_pages.assert_called_once()
+
 if __name__ == "__main__":
     unittest.main()

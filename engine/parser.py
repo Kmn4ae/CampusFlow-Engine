@@ -518,9 +518,11 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
 
 
 _APPROVAL_RE = re.compile(r"승\s*인\s*번\s*호\s*[\]\)】>]?\s*[:：]?\s*(.*)")
-# A separate date or time token on the same line ends the approval field, so its digits are not
-# swallowed; hyphens inside the number itself (1234-56-78) are kept
-_APPROVAL_STOP_RE = re.compile(r"\s(?:\d{2,4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}:\d{2})")
+# A calendar date or a time on the same line ends the approval field, so its digits are not taken.
+# A date is recognised by a real year/month/day (2026-12-03), so separators inside the number itself
+# (1234-56-78) are kept; a two-digit-year date (26.12.03) counts only as a separate token.
+_DATE_MD = r"[-./](?:0?[1-9]|1[0-2])[-./](?:0?[1-9]|[12]\d|3[01])(?!\d)"
+_APPROVAL_STOP_RE = re.compile(rf"(?:^|\s)(?:(?:19|20)\d{{2}}{_DATE_MD}|\d{{1,2}}:\d{{2}})|\s\d{{2}}{_DATE_MD}")
 # Label suffix after "대표": 이사 / 자 / 자명 / 자성명 / 성명 / 명. Joined to "대표" it is always the label;
 # after a space it is the label only if a boundary follows, so "대표 이사라" keeps 이사라 as the name.
 # The match is greedy with nothing after it, so a bare label is never captured as the name.
@@ -537,19 +539,23 @@ FORMAT_REJECT_MESSAGE = "올바르지 않은 영수증 형식입니다."
 FORMAT_REVIEW_MESSAGE = "영수증 형식 검수가 필요합니다."
 
 
+def _approval_digits(text: str) -> str:
+    """Leading digits of an approval field, cut at a following date or time."""
+    lead = re.match(r"[0-9][0-9\s\-]*", _APPROVAL_STOP_RE.split(text)[0])
+    return re.sub(r"\D", "", lead.group(0)) if lead else ""
+
+
 def _extract_approval_number(lines: list[OcrLine]) -> str:
     """Card / cash-receipt approval number (승인번호), label on the same line or value on the next."""
     for idx, line in enumerate(lines):
         m = _APPROVAL_RE.search(line.text)
         if not m:
             continue
-        field = _APPROVAL_STOP_RE.split(m.group(1))[0]
-        lead = re.match(r"[0-9][0-9\s\-]*", field)
-        digits = re.sub(r"\D", "", lead.group(0)) if lead else ""
+        digits = _approval_digits(m.group(1))
         if not digits and idx + 1 < len(lines):
             nxt = lines[idx + 1].text.strip()
             if re.fullmatch(r"[0-9\s\-]+", nxt):
-                digits = re.sub(r"\D", "", nxt)
+                digits = _approval_digits(nxt)
         if 6 <= len(digits) <= 12:
             return digits
     return ""
