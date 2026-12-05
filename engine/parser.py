@@ -517,7 +517,11 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
     return candidates[0] if candidates else ("", 1.0)
 
 
-_APPROVAL_RE = re.compile(r"승\s*인\s*번\s*호\s*[\]\)】>]?\s*[:：]?\s*(.*)")
+# 승인번호 / 승인No / 승인 alone, with common OCR misreads (숭인, 빈호, 번효) and a short bracketed note
+# such as 승인번호(카드). Bare "승인" stays safe: 승인금액 / 승인일시 continue with Hangul, not digits.
+_APPROVAL_RE = re.compile(
+    r"[승숭]\s*인\s*([번빈]\s*[호효]|[Nn]\s*[Oo0])?\s*(?:\([^)]{0,6}\))?\s*[\]\)】>]?(.*?)(?=[승숭]\s*인|$)"
+)
 # A calendar date or a time on the same line ends the approval field, so its digits are not taken.
 # A date is recognised by a real year/month/day (2026-12-03), so separators inside the number itself
 # (1234-56-78) are kept; a two-digit-year date (26.12.03) counts only as a separate token.
@@ -539,25 +543,41 @@ FORMAT_REJECT_MESSAGE = "올바르지 않은 영수증 형식입니다."
 FORMAT_REVIEW_MESSAGE = "영수증 형식 검수가 필요합니다."
 
 
+# A standalone 6-12 digit run: not part of an amount (59,200), date, time, masked card or phone number
+_APPROVAL_STANDALONE_RE = re.compile(r"(?<![\d,.\-*/:])\d{6,12}(?![\d,.\-*:])")
+
+
 def _approval_digits(text: str) -> str:
     """Leading digits of an approval field, cut at a following date or time."""
-    lead = re.match(r"[0-9][0-9\s\-]*", _APPROVAL_STOP_RE.split(text)[0])
-    return re.sub(r"\D", "", lead.group(0)) if lead else ""
+    field = _APPROVAL_STOP_RE.split(text)[0]
+    lead = re.match(r"[\s:：.=#\-]*([0-9][0-9\s\-]*)", field)
+    if not lead or field[lead.end():lead.end() + 1] in ("*", "＊"):
+        return ""  # a masked card number (5409-12**-…) is not an approval number
+    return re.sub(r"\D", "", lead.group(1))
 
 
 def _extract_approval_number(lines: list[OcrLine]) -> str:
     """Card / cash-receipt approval number (승인번호), label on the same line or value on the next."""
     for idx, line in enumerate(lines):
-        m = _APPROVAL_RE.search(line.text)
-        if not m:
-            continue
-        digits = _approval_digits(m.group(1))
-        if not digits and idx + 1 < len(lines):
-            nxt = lines[idx + 1].text.strip()
-            if re.fullmatch(r"[0-9\s\-]+", nxt):
+        # Every label on the line: "승인금액 59,200 승인번호 30012345" must reach the second one
+        for m in _APPROVAL_RE.finditer(line.text):
+            field = m.group(2)
+            digits = _approval_digits(field)
+            # No number after the label: it leads the next line. A bare "승인" qualifies only when
+            # nothing follows it, so 승인일시 / 승인금액 never borrow the next line's digits.
+            if (
+                not re.search(r"\d", field)
+                and (m.group(1) or not field.strip())
+                and idx + 1 < len(lines)
+            ):
+                nxt = lines[idx + 1].text
                 digits = _approval_digits(nxt)
-        if 6 <= len(digits) <= 12:
-            return digits
+                if not 6 <= len(digits) <= 12:
+                    # Table layout: "카드종류 할부 승인번호" over "신한카드 일시불 30012345"
+                    standalone = _APPROVAL_STANDALONE_RE.search(nxt)
+                    digits = standalone.group(0) if standalone else ""
+            if 6 <= len(digits) <= 12:
+                return digits
     return ""
 
 
@@ -579,8 +599,9 @@ def _extract_representative(lines: list[OcrLine]) -> str:
 
 
 def classify_receipt_format(receipt: ReceiptData, *, image_quality_poor: bool = False) -> None:
-    """Accept only card/cash-receipt slips: approval number, store name, representative and
-    business number must all be present. Fills validation.format_* in place.
+    """Accept only card/cash-receipt slips: approval number, store name and business number must
+    all be present. Fills validation.format_* in place. The representative name is extracted but
+    not required: large chains (e.g. 이마트) often print it small or not at all.
 
     reject: 간이영수증, or a required field is absent (order bills and plain cash slips have no
             approval number). If the image itself is poor, an absent field may be an OCR miss,
@@ -597,8 +618,6 @@ def classify_receipt_format(receipt: ReceiptData, *, image_quality_poor: bool = 
         missing.append("승인번호 없음")
     if not re.search(r"[가-힣A-Za-z]", receipt.merchant_name):
         missing.append("점포명 없음")
-    if not receipt.representative:
-        missing.append("대표자명 없음")
     if not receipt.business_number:
         missing.append("사업자등록번호 없음")
 
