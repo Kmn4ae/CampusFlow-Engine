@@ -69,6 +69,26 @@ class TestEngineOffline(unittest.TestCase):
         self.assertNotIn("supabase.co", joined)
 
 
+    def test_process_reads_the_file_once_for_ocr_and_hash(self) -> None:
+        import hashlib
+        import tempfile
+        from pathlib import Path
+
+        eng = object.__new__(ReceiptOcrEngine)
+        eng.config = EngineConfig(auto_retry_unwarping=False, normalize_lighting=False)
+        eng.backend = _FakeBackend()
+        eng.parser = ReceiptParser()
+        eng.normalizer = None
+        eng.receipt_store = None
+        data = _pdf_bytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "r.pdf"
+            path.write_bytes(data)
+            with mock.patch("engine.converter.load_images", wraps=load_images) as loader:
+                receipt = eng.process(path)
+        self.assertEqual(loader.call_args.args[0], data)
+        self.assertEqual(receipt.file_hash, hashlib.sha256(data).hexdigest())
+
     def _retry_engine(self, sharpness: float):
         retry = mock.Mock()
         retry.recognize_pages.return_value = []

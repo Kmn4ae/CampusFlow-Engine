@@ -31,6 +31,14 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+FILE_CHANGED_MESSAGE = "영수증 파일이 인식 이후 변경되었습니다. 파일을 다시 열어 인식한 뒤 저장해 주세요."
+
+
+def read_source_bytes(source: str | Path | bytes) -> bytes:
+    """Read a receipt file once, so OCR, hashing and upload can all use the same bytes."""
+    return bytes(source) if isinstance(source, (bytes, bytearray)) else Path(source).read_bytes()
+
+
 def compute_file_hash(source: str | Path | bytes) -> str:
     """Compute SHA-256 hex digest of a receipt file path or raw bytes."""
     if isinstance(source, (bytes, bytearray)):
@@ -786,7 +794,7 @@ class SupabaseStorageStore:
         # The hash comes from the OCR'd file; a mismatch means the file changed after review,
         # so the bytes about to be archived were never checked.
         if file_hash.strip() and file_hash.strip() != actual_hash:
-            raise ValueError("영수증 파일이 인식 이후 변경되었습니다. 파일을 다시 열어 인식한 뒤 저장해 주세요.")
+            raise ValueError(FILE_CHANGED_MESSAGE)
         resolved_hash = actual_hash
         _, mime = self._detect_ext_and_mime(resolved_name)
         object_path = self.build_object_path(

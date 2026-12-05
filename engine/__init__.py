@@ -1,5 +1,7 @@
 from copy import deepcopy
 from dataclasses import replace
+import hashlib
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .catalog import AliasEntry, CatalogItemEntry, CatalogStore, MerchantEntry, SQLiteCatalogStore
@@ -19,12 +21,13 @@ from .supabase_store import (
     SupabaseReceiptStore,
     SupabaseStorageStore,
     compute_file_hash,
+    FILE_CHANGED_MESSAGE,
     compute_receipt_fingerprint,
     get_supabase_credentials,
+    read_source_bytes,
 )
 
 if TYPE_CHECKING:
-    from pathlib import Path
     from .converter import load_images, measure_sharpness
     from .exporter import export_excel
     from .ocr_paddle import PaddleOcrBackend
@@ -128,6 +131,10 @@ class ReceiptOcrEngine:
 
     def process(self, source: "str | Path | bytes") -> ReceiptData:
         from .converter import _normalize_lighting_bgr, load_images, measure_sharpness
+
+        # Read the file once: OCR and file_hash then describe the same bytes, which a later upload is
+        # checked against (a second read could see a file replaced mid-OCR).
+        source = read_source_bytes(source)
 
         # Load raw cropped/resized pages first so sharpness is measured accurately
         raw_pages = load_images(
@@ -253,7 +260,24 @@ class ReceiptOcrEngine:
 
         save_receipt=False learns catalog/alias corrections only (e.g. a rejected receipt format).
         """
-        if source_file is not None and not receipt.file_hash:
+        will_store = save_receipt and self.receipt_store is not None
+        should_upload = (
+            will_store
+            and (self.config.upload_receipt_images if upload_image is None else upload_image)
+            and source_file is not None
+            and self.storage_store is not None
+        )
+        if should_upload:
+            # Snapshot the file now and check it against the OCR-time hash before any catalog write,
+            # so a changed file is refused cleanly and exactly these bytes are archived.
+            if not source_filename and not isinstance(source_file, (bytes, bytearray)):
+                source_filename = Path(source_file).name
+            source_file = read_source_bytes(source_file)
+            snapshot_hash = hashlib.sha256(source_file).hexdigest()
+            if receipt.file_hash and receipt.file_hash != snapshot_hash:
+                raise ValueError(FILE_CHANGED_MESSAGE)
+            receipt.file_hash = snapshot_hash
+        elif source_file is not None and not receipt.file_hash:
             receipt.file_hash = compute_file_hash(source_file)
         receipt.receipt_fingerprint = compute_receipt_fingerprint(
             receipt.business_number,
@@ -264,12 +288,8 @@ class ReceiptOcrEngine:
         if self.normalizer is not None:
             self.normalizer.learn(receipt)
 
-        if self.receipt_store is None or not save_receipt:
+        if not will_store:
             return None
-
-        should_upload = (
-            self.config.upload_receipt_images if upload_image is None else upload_image
-        ) and (source_file is not None and self.storage_store is not None)
 
         if not allow_duplicate:
             dup = self.receipt_store.find_duplicate(
