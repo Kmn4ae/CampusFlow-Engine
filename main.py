@@ -340,6 +340,8 @@ class ReceiptReviewApp:
             self.current_receipt = receipt
             self._populate(receipt)
         except Exception as exc:
+            # Drop the previous receipt so its edits can't be saved under the newly selected file
+            self.current_receipt = None
             self.status_label.config(text=f"오류: {exc}", fg="red")
             messagebox.showerror("OCR 오류", str(exc))
 
