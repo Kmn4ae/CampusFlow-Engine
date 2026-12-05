@@ -393,3 +393,144 @@ class TestReceiptParser(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReceiptFormatGate(unittest.TestCase):
+    """Accept only slips with approval number, store name, representative and business number."""
+
+    def _parse(self, texts: list[str]):
+        tokens = [_tok(t, 20, 10 + i * 30, 300, 34 + i * 30) for i, t in enumerate(texts)]
+        return ReceiptParser().parse(group_tokens_into_lines(tokens))
+
+    BASE = [
+        "샘플카페 강남점",
+        "사업자: 220-81-62517 대표: 홍길동",
+        "2026-12-03 14:22:10",
+        "아메리카노 4,500",
+        "합계 4,500",
+    ]
+
+    def test_pass_when_all_required_fields_present(self) -> None:
+        r = self._parse(self.BASE + ["승인번호: 30012345"])
+        self.assertEqual(r.approval_number, "30012345")
+        self.assertEqual(r.representative, "홍길동")
+        self.assertEqual(r.validation.format_status, "pass")
+        self.assertEqual(r.validation.format_reasons, [])
+
+    def test_order_bill_without_approval_number_is_rejected(self) -> None:
+        r = self._parse(self.BASE)
+        self.assertEqual(r.validation.format_status, "reject")
+        self.assertEqual(r.validation.format_message, "올바르지 않은 영수증 형식입니다.")
+        self.assertIn("승인번호 없음", r.validation.format_reasons)
+
+    def test_missing_representative_is_rejected(self) -> None:
+        texts = [t.replace(" 대표: 홍길동", "") for t in self.BASE] + ["승인번호 30012345"]
+        r = self._parse(texts)
+        self.assertEqual(r.validation.format_status, "reject")
+        self.assertEqual(r.validation.format_reasons, ["대표자명 없음"])
+
+    def test_simple_receipt_is_rejected(self) -> None:
+        r = self._parse(["간이영수증"] + self.BASE + ["승인번호 30012345"])
+        self.assertEqual(r.validation.format_status, "reject")
+        self.assertIn("간이영수증은 처리 대상이 아닙니다", r.validation.format_reasons)
+
+    def test_bad_checksum_needs_review(self) -> None:
+        texts = [t.replace("220-81-62517", "123-45-67890") for t in self.BASE] + ["승인번호 30012345"]
+        r = self._parse(texts)
+        self.assertEqual(r.validation.format_status, "review")
+        self.assertEqual(r.validation.format_reasons, ["사업자등록번호 체크섬 불일치"])
+
+    def test_poor_image_turns_missing_field_into_review(self) -> None:
+        from engine.parser import classify_receipt_format
+
+        r = self._parse(self.BASE)
+        classify_receipt_format(r, image_quality_poor=True)
+        self.assertEqual(r.validation.format_status, "review")
+
+    def test_field_variants(self) -> None:
+        r = self._parse(
+            [
+                "샘플마트",
+                "대표전화 1588-0000",
+                "대표자명 : 김철수 TEL 02-123-4567",
+                "사업자번호 220-81-62517",
+                "합계 1,000",
+                "승인번호",
+                "1234 5678",
+            ]
+        )
+        self.assertEqual(r.representative, "김철수")
+        self.assertEqual(r.approval_number, "12345678")
+        self.assertEqual(r.validation.format_status, "pass")
+
+    def test_bracketed_approval_label(self) -> None:
+        r = self._parse(self.BASE + ["[승인번호] 30012345"])
+        self.assertEqual(r.approval_number, "30012345")
+        self.assertEqual(r.validation.format_status, "pass")
+
+    def test_label_without_name_is_not_a_representative(self) -> None:
+        for label in ("대표자명", "대표이사", "대표자 :"):
+            texts = [t.replace("대표: 홍길동", label) for t in self.BASE] + ["승인번호 30012345"]
+            r = self._parse(texts)
+            self.assertEqual(r.representative, "", label)
+            self.assertEqual(r.validation.format_status, "reject", label)
+
+    def test_bracketed_representative_label(self) -> None:
+        texts = [t.replace("대표: 홍길동", "[대표자] 홍길동") for t in self.BASE] + ["승인번호 30012345"]
+        r = self._parse(texts)
+        self.assertEqual(r.representative, "홍길동")
+        self.assertEqual(r.validation.format_status, "pass")
+
+    def test_approval_number_stops_before_date(self) -> None:
+        for line in ("승인번호 30012345 2026-12-03", "승인번호 30012345 2026.12.03 14:22", "승인번호 1234 5678 14:22"):
+            r = self._parse(self.BASE + [line])
+            self.assertIn(r.approval_number, ("30012345", "12345678"), line)
+
+    def test_one_character_merchant_passes(self) -> None:
+        texts = ["봄"] + self.BASE[1:] + ["승인번호 30012345"]
+        r = self._parse(texts)
+        self.assertEqual(r.merchant_name, "봄")
+        self.assertEqual(r.validation.format_status, "pass")
+
+    def test_gui_recheck_keeps_poor_image_review(self) -> None:
+        from dataclasses import replace
+
+        from engine.parser import classify_receipt_format
+
+        r = self._parse(self.BASE)
+        r.validation.image_quality_poor = True
+        edited = replace(r, validation=replace(r.validation))
+        classify_receipt_format(edited, image_quality_poor=edited.validation.image_quality_poor)
+        self.assertEqual(edited.validation.format_status, "review")
+
+    def test_representative_names_that_look_like_label_suffixes(self) -> None:
+        from types import SimpleNamespace
+
+        from engine.parser import _extract_representative
+
+        cases = {
+            "대표자 성민": "성민",
+            "대표자 성민수": "성민수",
+            "대표 이사라": "이사라",
+            "대표 이사 홍길동": "홍길동",
+            "대표자 성명: 김철수": "김철수",
+            "대표이사:": "",
+            "대표 이사": "",
+        }
+        for text, expected in cases.items():
+            self.assertEqual(_extract_representative([SimpleNamespace(text=text)]), expected, text)
+
+    def test_hyphenated_approval_number(self) -> None:
+        r = self._parse(self.BASE + ["승인번호 1234-56-78"])
+        self.assertEqual(r.approval_number, "12345678")
+
+    def test_date_is_not_an_approval_number(self) -> None:
+        cases = {
+            "승인번호 2026-12-03 14:22": "",
+            "승인번호 1234-56-78": "12345678",
+            "승인번호 30012345 2026-12-03": "30012345",
+            "승인번호 30012345 26.12.03": "30012345",
+        }
+        for line, expected in cases.items():
+            self.assertEqual(self._parse(self.BASE + [line]).approval_number, expected, line)
+        self.assertEqual(self._parse(self.BASE + ["승인번호", "2026-12-03"]).approval_number, "")

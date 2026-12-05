@@ -1,11 +1,18 @@
 from copy import deepcopy
 from dataclasses import replace
+import hashlib
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .catalog import AliasEntry, CatalogItemEntry, CatalogStore, MerchantEntry, SQLiteCatalogStore
 from .config import EngineConfig
 from .normalizer import ReceiptNormalizer, jamo_similarity, to_jamo_sequence
-from .parser import ReceiptParser, is_valid_korean_biz_number
+from .parser import (
+    FORMAT_REJECT_MESSAGE,
+    ReceiptParser,
+    classify_receipt_format,
+    is_valid_korean_biz_number,
+)
 from .schemas import LineItem, OcrLine, OcrToken, ReceiptData, ReceiptValidation
 from .supabase_store import (
     DuplicateMatch,
@@ -14,12 +21,13 @@ from .supabase_store import (
     SupabaseReceiptStore,
     SupabaseStorageStore,
     compute_file_hash,
+    FILE_CHANGED_MESSAGE,
     compute_receipt_fingerprint,
     get_supabase_credentials,
+    read_source_bytes,
 )
 
 if TYPE_CHECKING:
-    from pathlib import Path
     from .converter import load_images, measure_sharpness
     from .exporter import export_excel
     from .ocr_paddle import PaddleOcrBackend
@@ -40,6 +48,12 @@ def _score_receipt(receipt: ReceiptData) -> float:
     if receipt.transaction_date:
         score += 10.0
     if receipt.merchant_name:
+        score += 5.0
+    if val and val.format_status == "pass":
+        score += 30.0
+    if receipt.approval_number:
+        score += 15.0
+    if receipt.representative:
         score += 5.0
     score += min(len(receipt.items), 20) * 2.0
     if receipt.items:
@@ -118,6 +132,10 @@ class ReceiptOcrEngine:
     def process(self, source: "str | Path | bytes") -> ReceiptData:
         from .converter import _normalize_lighting_bgr, load_images, measure_sharpness
 
+        # Read the file once: OCR and file_hash then describe the same bytes, which a later upload is
+        # checked against (a second read could see a file replaced mid-OCR).
+        source = read_source_bytes(source)
+
         # Load raw cropped/resized pages first so sharpness is measured accurately
         raw_pages = load_images(
             source,
@@ -140,18 +158,27 @@ class ReceiptOcrEngine:
             else raw_pages
         )
 
+        is_blurry = min_blur is not None and min_blur < self.config.blur_threshold
+        image_quality_poor = is_too_small or is_blurry
+
         lines = self.backend.recognize_pages(ocr_pages)
         receipt = self.parser.parse(lines)
+        classify_receipt_format(receipt, image_quality_poor=image_quality_poor)
 
-        # 2-Pass automatic fallback: enable UVDoc unwarping only when Pass 1 looks incomplete
+        # 2-Pass automatic fallback: enable UVDoc unwarping only when Pass 1 looks incomplete.
+        # A reject on a good image is final, so it skips the slow retry. Any other receipt (including a
+        # poor-image review) retries only when _needs_second_pass finds it unbalanced or missing total/items.
+        is_rejected = receipt.validation is not None and receipt.validation.format_status == "reject"
         if (
             self.config.auto_retry_unwarping
             and not self.config.use_doc_unwarping
+            and not is_rejected
             and self._needs_second_pass(receipt)
         ):
             try:
                 retry_lines = self._get_unwarp_backend().recognize_pages(ocr_pages)
                 retry_receipt = self.parser.parse(retry_lines)
+                classify_receipt_format(retry_receipt, image_quality_poor=image_quality_poor)
                 if _score_receipt(retry_receipt) > _score_receipt(receipt):
                     receipt = retry_receipt
             except Exception:
@@ -187,10 +214,14 @@ class ReceiptOcrEngine:
                 receipt.validation.warnings.append(
                     f"Image resolution is very low (< {self.config.min_image_side}px); OCR accuracy may be degraded."
                 )
-            elif min_blur is not None and min_blur < self.config.blur_threshold:
+            elif is_blurry:
                 receipt.validation.warnings.append(
                     f"Image appears slightly blurry (sharpness={min_blur:.1f} < {self.config.blur_threshold:.0f}); please verify text."
                 )
+            # Re-run the format gate after catalog normalization (it may fill the store name): a missing
+            # field on a poor image may be an OCR miss, so it goes to review instead of reject.
+            receipt.validation.image_quality_poor = image_quality_poor
+            classify_receipt_format(receipt, image_quality_poor=image_quality_poor)
 
         # Check Supabase for existing duplicate receipt (best-effort; never breaks offline OCR)
         if self.receipt_store is not None and (receipt.file_hash or receipt.receipt_fingerprint):
@@ -223,9 +254,30 @@ class ReceiptOcrEngine:
         upload_image: bool | None = None,
         allow_duplicate: bool = False,
         update_if_duplicate: bool = False,
+        save_receipt: bool = True,
     ) -> SaveReceiptResult | None:
-        """Store human-verified receipt into catalog/aliases and Supabase DB/Storage."""
-        if source_file is not None and not receipt.file_hash:
+        """Store human-verified receipt into catalog/aliases and Supabase DB/Storage.
+
+        save_receipt=False learns catalog/alias corrections only (e.g. a rejected receipt format).
+        """
+        will_store = save_receipt and self.receipt_store is not None
+        should_upload = (
+            will_store
+            and (self.config.upload_receipt_images if upload_image is None else upload_image)
+            and source_file is not None
+            and self.storage_store is not None
+        )
+        if should_upload:
+            # Snapshot the file now and check it against the OCR-time hash before any catalog write,
+            # so a changed file is refused cleanly and exactly these bytes are archived.
+            if not source_filename and not isinstance(source_file, (bytes, bytearray)):
+                source_filename = Path(source_file).name
+            source_file = read_source_bytes(source_file)
+            snapshot_hash = hashlib.sha256(source_file).hexdigest()
+            if receipt.file_hash and receipt.file_hash != snapshot_hash:
+                raise ValueError(FILE_CHANGED_MESSAGE)
+            receipt.file_hash = snapshot_hash
+        elif source_file is not None and not receipt.file_hash:
             receipt.file_hash = compute_file_hash(source_file)
         receipt.receipt_fingerprint = compute_receipt_fingerprint(
             receipt.business_number,
@@ -236,12 +288,8 @@ class ReceiptOcrEngine:
         if self.normalizer is not None:
             self.normalizer.learn(receipt)
 
-        if self.receipt_store is None:
+        if not will_store:
             return None
-
-        should_upload = (
-            self.config.upload_receipt_images if upload_image is None else upload_image
-        ) and (source_file is not None and self.storage_store is not None)
 
         if not allow_duplicate:
             dup = self.receipt_store.find_duplicate(
@@ -332,6 +380,7 @@ __all__ = [
     "CatalogStore",
     "DuplicateMatch",
     "EngineConfig",
+    "FORMAT_REJECT_MESSAGE",
     "LineItem",
     "MerchantEntry",
     "OcrLine",
@@ -342,6 +391,7 @@ __all__ = [
     "ReceiptOcrEngine",
     "ReceiptParser",
     "ReceiptValidation",
+    "classify_receipt_format",
     "SQLiteCatalogStore",
     "SaveReceiptResult",
     "SupabaseCatalogStore",

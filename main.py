@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -13,8 +13,10 @@ from engine import (
     ReceiptData,
     ReceiptOcrEngine,
     SaveReceiptResult,
+    classify_receipt_format,
     export_excel,
     get_supabase_credentials,
+    is_valid_korean_biz_number,
     load_images,
 )
 
@@ -153,6 +155,8 @@ class ReceiptReviewApp:
         fields = [
             ("merchant_name", "가맹점명"),
             ("business_number", "사업자번호"),
+            ("representative", "대표자"),
+            ("approval_number", "승인번호"),
             ("transaction_date", "거래일시"),
             ("subtotal", "공급가액"),
             ("tax", "부가세"),
@@ -336,6 +340,8 @@ class ReceiptReviewApp:
             self.current_receipt = receipt
             self._populate(receipt)
         except Exception as exc:
+            # Drop the previous receipt so its edits can't be saved under the newly selected file
+            self.current_receipt = None
             self.status_label.config(text=f"오류: {exc}", fg="red")
             messagebox.showerror("OCR 오류", str(exc))
 
@@ -461,6 +467,8 @@ class ReceiptReviewApp:
         values = {
             "merchant_name": receipt.merchant_name,
             "business_number": receipt.business_number,
+            "representative": receipt.representative,
+            "approval_number": receipt.approval_number,
             "transaction_date": receipt.transaction_date,
             "subtotal": "" if receipt.subtotal is None else str(receipt.subtotal),
             "tax": "" if receipt.tax is None else str(receipt.tax),
@@ -507,6 +515,15 @@ class ReceiptReviewApp:
             )
 
         val = receipt.validation
+        if val and val.format_status == "reject":
+            reasons = ", ".join(val.format_reasons)
+            self.status_label.config(text=f"반환 — {val.format_message} ({reasons})", fg="#B91C1C")
+            messagebox.showwarning("반환", f"{val.format_message}\n사유: {reasons}")
+            return
+        if val and val.format_status == "review":
+            reasons = ", ".join(val.format_reasons)
+            self.status_label.config(text=f"검수 필요 — {val.format_message} ({reasons})", fg="#B45309")
+            return
         if val and val.is_balanced and not val.warnings:
             self.status_label.config(
                 text=f"완료 ({len(receipt.items)}건 품목) — 검산 일치 (OK)", fg="#047857"
@@ -547,6 +564,8 @@ class ReceiptReviewApp:
                 self.current_receipt.raw_merchant_name if self.current_receipt else ""
             ),
             business_number=self.meta_entries["business_number"].get().strip(),
+            representative=self.meta_entries["representative"].get().strip(),
+            approval_number=self.meta_entries["approval_number"].get().strip(),
             transaction_date=self.meta_entries["transaction_date"].get().strip(),
             subtotal=_parse_int_safe(self.meta_entries["subtotal"].get()),
             tax=_parse_int_safe(self.meta_entries["tax"].get()),
@@ -575,12 +594,35 @@ class ReceiptReviewApp:
         img_note = f", 원본 이미지 보관됨({res.image_path})" if res.image_path else ""
         return f"Supabase DB 신규 저장 및 학습 완료 (id={res.receipt_id}{img_note})"
 
+    def _checked_receipt(self, note: str) -> tuple[ReceiptData, bool]:
+        """Collect the user's edits and re-run the format gate on them, so a correction can clear a
+        reject (and clearing a required field cannot slip through). Returns the reclassified receipt,
+        which is what gets saved and learned, and whether it is rejected (a warning is shown)."""
+        edited = self._collect_edited_receipt()
+        val = self.current_receipt.validation if self.current_receipt else None
+        if val is None:
+            return edited, False
+        edited.raw_lines = self.current_receipt.raw_lines  # 간이영수증 is judged on the original OCR text
+        biz = edited.business_number
+        edited.validation = replace(
+            val,
+            business_number_valid=is_valid_korean_biz_number(biz) if biz else None,
+            format_reasons=[],
+        )
+        classify_receipt_format(edited, image_quality_poor=val.image_quality_poor)
+        if edited.validation.format_status != "reject":
+            return edited, False
+        reasons = ", ".join(edited.validation.format_reasons)
+        messagebox.showwarning("반환", f"{edited.validation.format_message}\n사유: {reasons}\n{note}")
+        return edited, True
+
     def confirm_to_db(self) -> None:
         """Persist human-verified typo corrections directly to DB/catalog without Excel export."""
         if self.current_receipt is None:
             messagebox.showwarning("안내", "먼저 영수증을 열어 OCR을 실행해 주세요.")
             return
-        edited = self._collect_edited_receipt()
+        # A rejected receipt is not stored, but its store-name/item corrections are still learned
+        edited, rejected = self._checked_receipt("영수증은 저장하지 않고 점포명·품목 사전과 별칭만 학습합니다.")
         engine = self._get_engine()
         fname = self.current_file.name if self.current_file else ""
         try:
@@ -589,8 +631,9 @@ class ReceiptReviewApp:
                 source_filename=fname,
                 source_file=self.current_file,
                 update_if_duplicate=True,
+                save_receipt=not rejected,
             )
-            msg = self._format_save_message(res)
+            msg = "반환 영수증 — 영수증은 저장하지 않고 사전·별칭 학습만 완료" if rejected else self._format_save_message(res)
             self.status_label.config(text=f"DB 반영 완료 — {msg}", fg="#047857")
             messagebox.showinfo("수정 확정 완료", msg)
         except Exception as exc:
@@ -601,6 +644,9 @@ class ReceiptReviewApp:
         if self.current_receipt is None:
             messagebox.showwarning("안내", "먼저 영수증을 열어 OCR을 실행해 주세요.")
             return
+        edited, rejected = self._checked_receipt("반환된 영수증은 저장할 수 없습니다.")
+        if rejected:
+            return
         save_path = filedialog.asksaveasfilename(
             title="엑셀 저장",
             defaultextension=".xlsx",
@@ -609,17 +655,20 @@ class ReceiptReviewApp:
         )
         if not save_path:
             return
-        edited = self._collect_edited_receipt()
         export_excel([edited], output_path=save_path)
         res = None
         if self.engine is not None:
             fname = self.current_file.name if self.current_file else ""
-            res = self.engine.learn(
-                edited,
-                source_filename=fname,
-                source_file=self.current_file,
-                update_if_duplicate=True,
-            )
+            try:
+                res = self.engine.learn(
+                    edited,
+                    source_filename=fname,
+                    source_file=self.current_file,
+                    update_if_duplicate=True,
+                )
+            except Exception as exc:
+                messagebox.showerror("DB 저장 오류", f"엑셀은 저장되었지만 DB 반영에 실패했습니다:\n{exc}\n{save_path}")
+                return
         target_msg = self._format_save_message(res)
         messagebox.showinfo("완료", f"엑셀 저장 및 {target_msg}:\n{save_path}")
 

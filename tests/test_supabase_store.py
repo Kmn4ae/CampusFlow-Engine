@@ -324,6 +324,43 @@ class TestSupabaseStore(unittest.TestCase):
         # 3. Different user_id is isolated
         self.assertIsNone(r_store.find_duplicate(file_hash=fhash, user_id="user-other-uuid"))
 
+    def test_upload_refuses_file_changed_after_ocr(self) -> None:
+        fake = _FakeHttpClient()
+        s_store = SupabaseStorageStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        with self.assertRaises(ValueError):
+            s_store.upload_receipt_file(
+                b"edited-bytes", filename="r.png", file_hash=compute_file_hash(b"ocr-bytes")
+            )
+        self.assertEqual(fake.objects, {})
+
+    def test_engine_learn_refuses_changed_file_before_catalog_write(self) -> None:
+        fake = _FakeHttpClient()
+        c_store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        eng = object.__new__(ReceiptOcrEngine)
+        eng.config = EngineConfig()
+        eng.catalog_store = c_store
+        eng.receipt_store = SupabaseReceiptStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        eng.storage_store = SupabaseStorageStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        eng.normalizer = ReceiptNormalizer(c_store)
+
+        receipt = ReceiptData(
+            merchant_name="샘플베이커리",
+            business_number="220-81-62517",
+            items=[LineItem(name="소금빵", quantity=1, unit_price=4000, amount=4000)],
+            file_hash=compute_file_hash(b"ocr-bytes"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "r.png"
+            path.write_bytes(b"replaced-after-ocr")
+            with self.assertRaises(ValueError):
+                eng.learn(receipt, source_file=path)
+            self.assertIsNone(c_store.get_merchant("220-81-62517"))
+            self.assertEqual((fake.receipts, fake.objects), ([], {}))
+
+            # Catalog-only learning (rejected receipt) never uploads, so it is not refused
+            self.assertIsNone(eng.learn(receipt, source_file=path, save_receipt=False))
+            self.assertIsNotNone(c_store.get_merchant("220-81-62517"))
+
     def test_engine_learn_skips_duplicate_and_backfills_missing_image(self) -> None:
         fake = _FakeHttpClient()
         c_store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
@@ -375,6 +412,25 @@ class TestSupabaseStore(unittest.TestCase):
         self.assertTrue(res3.is_duplicate)
         self.assertFalse(res3.image_backfilled)
         self.assertEqual(len(fake.receipts), 1)
+
+    def test_engine_learn_catalog_only_does_not_store_receipt(self) -> None:
+        fake = _FakeHttpClient()
+        c_store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        eng = object.__new__(ReceiptOcrEngine)
+        eng.config = EngineConfig()
+        eng.catalog_store = c_store
+        eng.receipt_store = SupabaseReceiptStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        eng.storage_store = None
+        eng.normalizer = ReceiptNormalizer(c_store)
+
+        receipt = ReceiptData(
+            merchant_name="샘플베이커리",
+            business_number="220-81-62517",
+            items=[LineItem(name="소금빵", quantity=1, unit_price=4000, amount=4000)],
+        )
+        self.assertIsNone(eng.learn(receipt, source_filename="bill.png", save_receipt=False))
+        self.assertEqual(fake.receipts, [])
+        self.assertIsNotNone(c_store.get_merchant("220-81-62517"))
 
     def test_engine_learn_updates_existing_receipt_and_learns_alias(self) -> None:
         fake = _FakeHttpClient()
