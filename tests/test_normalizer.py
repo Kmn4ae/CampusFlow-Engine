@@ -89,6 +89,17 @@ class TestReceiptNormalizer(unittest.TestCase):
         )
         self.assertIsNotNone(self.store.find_alias("328-39-00887", "리얼핍(송도점)"))
 
+    def test_stale_merchant_alias_does_not_override_an_exact_match(self) -> None:
+        biz = "206-86-50913"
+        # A typo-sized correction learned earlier, then the real 청주점 confirmed
+        self.normalizer.learn(
+            ReceiptData(merchant_name="이마트 충주점", raw_merchant_name="이마트 청주점", business_number=biz)
+        )
+        self.normalizer.learn(ReceiptData(merchant_name="이마트 청주점", business_number=biz))
+        r = ReceiptData(merchant_name="이마트 청주점", business_number=biz)
+        self.normalizer.normalize(r)
+        self.assertEqual(r.merchant_name, "이마트 청주점")
+
     def test_tier2_merchant_price_auto_apply_vs_short_word_suggestion(self) -> None:
         # Learn verified items twice so confirm_count >= 2
         verified = ReceiptData(

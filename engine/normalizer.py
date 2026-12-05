@@ -142,12 +142,17 @@ class ReceiptNormalizer:
         # 1. Merchant name: fix OCR typos only, never fill or swap the name from the business number.
         #    One number can cover many branches (e.g. 이마트), so a learned name is applied only when
         #    it is a near-identical spelling of what was read; a missing name stays missing.
-        if receipt.merchant_name:
+        merchant = self.store.get_merchant(biz) if biz and receipt.merchant_name else None
+        exact = merchant is not None and _clean_for_match(merchant.canonical_name) == _clean_for_match(
+            receipt.merchant_name
+        )
+        # A name that already matches the merchant record is correct as read; a stale alias
+        # (e.g. 이마트 청주점 -> 이마트 충주점) must not override it.
+        if receipt.merchant_name and not exact:
             candidates: list[str] = []
             m_alias = self.store.find_alias(biz, receipt.merchant_name)
             if m_alias is not None:
                 candidates.append(m_alias.canonical_name)
-            merchant = self.store.get_merchant(biz) if biz else None
             if merchant is not None:
                 candidates.append(merchant.canonical_name)
             for cand in candidates:

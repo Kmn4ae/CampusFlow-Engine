@@ -552,14 +552,13 @@ class TestReceiptFormatGate(unittest.TestCase):
             ("승인번효 30012345",): "30012345",
             ("승인번호(카드) 30012345",): "30012345",
             ("승인번호", "30012345 일시불"): "30012345",
-            ("승인번호 일시불", "30012345"): "30012345",
             ("승인", "30012345"): "30012345",
             ("승인금액 59,200 승인번호 30012345",): "30012345",
-            # Card-slip table: labels on one row, values on the next
-            ("카드종류 할부 승인번호", "신한카드 일시불 30012345"): "30012345",
-            ("할부 승인번호 승인금액", "일시불 30012345 69,250"): "30012345",
+            ("승인:", "30012345"): "30012345",
             # Not approval numbers
             ("승인번호", "5409-12**-****-3456"): "",  # masked card number
+            ("승인번호", "540912 ****** 3456"): "",
+            ("승인번호", "승인일시 20261203"): "",  # another labelled row
             ("승인번호 5409 1234 **** 3456",): "",
             ("승인번호", "BILL:000005 2026-12-05"): "",
             ("승인금액 59,200",): "",
@@ -570,3 +569,33 @@ class TestReceiptFormatGate(unittest.TestCase):
         for lines, expected in cases.items():
             got = _extract_approval_number([SimpleNamespace(text=t) for t in lines])
             self.assertEqual(got, expected, lines)
+
+    def test_approval_number_comes_only_from_its_column(self) -> None:
+        from engine.parser import _extract_approval_number
+        from engine.schemas import OcrLine
+
+        def row(y: float, *cells: tuple[str, float]) -> OcrLine:
+            # cells: (text, x1); each character ~20px wide
+            return OcrLine(tokens=[_tok(t, x, y, x + 20 * len(t), y + 24) for t, x in cells])
+
+        cases = [
+            # 카드종류 | 할부 | 승인번호 over 신한카드 | 일시불 | 30012345
+            ([row(0, ("카드종류", 0), ("할부", 140), ("승인번호", 260)),
+              row(30, ("신한카드", 0), ("일시불", 140), ("30012345", 250))], "30012345"),
+            # 승인금액 | 승인번호 over 100000 | 30012345: the amount column is not the approval number
+            ([row(0, ("승인금액", 0), ("승인번호", 200)),
+              row(30, ("100000", 0), ("30012345", 190))], "30012345"),
+            # Label row with a value only under another column
+            ([row(0, ("할부", 0), ("승인번호", 200)),
+              row(30, ("100000", 0), ("일시불", 200))], ""),
+            ([row(0, ("승인번호", 0), ("일시불", 200)),
+              row(30, ("30012345", 0))], "30012345"),
+            # Merged OCR token: position inside the token still decides the column
+            ([row(0, ("카드종류 할부 승인번호", 0)),
+              row(30, ("신한카드 일시불 30012345", 0))], "30012345"),
+            # No coordinates under the label: nothing is guessed
+            ([row(0, ("승인금액", 0), ("승인번호", 200)),
+              row(30, ("100000", 0))], ""),
+        ]
+        for lines, expected in cases:
+            self.assertEqual(_extract_approval_number(lines), expected, [ln.text for ln in lines])
