@@ -396,7 +396,7 @@ if __name__ == "__main__":
 
 
 class TestReceiptFormatGate(unittest.TestCase):
-    """Accept only slips with approval number, store name, representative and business number."""
+    """Accept only slips with approval number, store name and business number."""
 
     def _parse(self, texts: list[str]):
         tokens = [_tok(t, 20, 10 + i * 30, 300, 34 + i * 30) for i, t in enumerate(texts)]
@@ -423,11 +423,11 @@ class TestReceiptFormatGate(unittest.TestCase):
         self.assertEqual(r.validation.format_message, "올바르지 않은 영수증 형식입니다.")
         self.assertIn("승인번호 없음", r.validation.format_reasons)
 
-    def test_missing_representative_is_rejected(self) -> None:
+    def test_missing_representative_still_passes(self) -> None:
         texts = [t.replace(" 대표: 홍길동", "") for t in self.BASE] + ["승인번호 30012345"]
         r = self._parse(texts)
-        self.assertEqual(r.validation.format_status, "reject")
-        self.assertEqual(r.validation.format_reasons, ["대표자명 없음"])
+        self.assertEqual(r.representative, "")
+        self.assertEqual(r.validation.format_status, "pass")
 
     def test_simple_receipt_is_rejected(self) -> None:
         r = self._parse(["간이영수증"] + self.BASE + ["승인번호 30012345"])
@@ -473,7 +473,6 @@ class TestReceiptFormatGate(unittest.TestCase):
             texts = [t.replace("대표: 홍길동", label) for t in self.BASE] + ["승인번호 30012345"]
             r = self._parse(texts)
             self.assertEqual(r.representative, "", label)
-            self.assertEqual(r.validation.format_status, "reject", label)
 
     def test_bracketed_representative_label(self) -> None:
         texts = [t.replace("대표: 홍길동", "[대표자] 홍길동") for t in self.BASE] + ["승인번호 30012345"]
@@ -534,3 +533,34 @@ class TestReceiptFormatGate(unittest.TestCase):
         for line, expected in cases.items():
             self.assertEqual(self._parse(self.BASE + [line]).approval_number, expected, line)
         self.assertEqual(self._parse(self.BASE + ["승인번호", "2026-12-03"]).approval_number, "")
+
+    def test_approval_label_variants(self) -> None:
+        from types import SimpleNamespace
+
+        from engine.parser import _extract_approval_number
+
+        cases = {
+            ("승인번호=30012345",): "30012345",
+            ("승인번호 #30012345",): "30012345",
+            ("승인번호 :: 30012345",): "30012345",
+            ("승인:30012345",): "30012345",
+            ("승인 : 30012345",): "30012345",
+            ("승인No: 30012345",): "30012345",
+            ("승인NO. 30012345",): "30012345",
+            ("카드승인번호 30012345",): "30012345",
+            ("숭인번호 30012345",): "30012345",  # OCR misreads
+            ("승인번효 30012345",): "30012345",
+            ("승인번호(카드) 30012345",): "30012345",
+            ("승인번호", "30012345 일시불"): "30012345",
+            ("승인번호 일시불", "30012345"): "30012345",
+            ("승인", "30012345"): "30012345",
+            ("승인금액 59,200 승인번호 30012345",): "30012345",
+            # Not approval numbers
+            ("승인금액 59,200",): "",
+            ("승인일시 20261203",): "",
+            ("승인일시", "20261203"): "",
+            ("승인번호", "59,200"): "",
+        }
+        for lines, expected in cases.items():
+            got = _extract_approval_number([SimpleNamespace(text=t) for t in lines])
+            self.assertEqual(got, expected, lines)

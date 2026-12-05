@@ -124,8 +124,10 @@ class ReceiptNormalizer:
         suggest_threshold: float = 0.65,
         global_auto_threshold: float = 0.88,
         global_suggest_threshold: float = 0.75,
+        merchant_typo_threshold: float = 0.9,
     ) -> None:
         self.store = store
+        self.merchant_typo_threshold = merchant_typo_threshold
         self.auto_apply_threshold = auto_apply_threshold
         self.suggest_threshold = suggest_threshold
         self.global_auto_threshold = global_auto_threshold
@@ -137,15 +139,21 @@ class ReceiptNormalizer:
         if not receipt.raw_merchant_name:
             receipt.raw_merchant_name = receipt.merchant_name
 
-        # 1. Merchant canonical name lookup by business number (or exact alias fallback)
-        if biz:
-            merchant = self.store.get_merchant(biz)
-            if merchant is not None and merchant.canonical_name:
-                receipt.merchant_name = merchant.canonical_name
-        elif receipt.merchant_name:
-            m_alias = self.store.find_alias("", receipt.merchant_name)
-            if m_alias is not None and m_alias.canonical_name:
-                receipt.merchant_name = m_alias.canonical_name
+        # 1. Merchant name: fix OCR typos only, never fill or swap the name from the business number.
+        #    One number can cover many branches (e.g. 이마트), so a learned name is applied only when
+        #    it is a near-identical spelling of what was read; a missing name stays missing.
+        if receipt.merchant_name:
+            candidates: list[str] = []
+            m_alias = self.store.find_alias(biz, receipt.merchant_name)
+            if m_alias is not None:
+                candidates.append(m_alias.canonical_name)
+            merchant = self.store.get_merchant(biz) if biz else None
+            if merchant is not None:
+                candidates.append(merchant.canonical_name)
+            for cand in candidates:
+                if cand and self._is_merchant_typo(receipt.merchant_name, cand):
+                    receipt.merchant_name = cand
+                    break
 
         merchant_items = self.store.list_merchant_items(biz) if biz else []
         global_items = self.store.list_global_items(min_confirm_count=2)
@@ -255,6 +263,10 @@ class ReceiptNormalizer:
                 item.suggested_name = entry.canonical_name
                 item.match_score = round(sim, 3)
 
+    def _is_merchant_typo(self, read: str, canonical: str) -> bool:
+        """True when two store names differ only by an OCR-sized typo (not a different branch)."""
+        return jamo_similarity(_clean_for_match(read), _clean_for_match(canonical)) >= self.merchant_typo_threshold
+
     def learn(self, receipt: ReceiptData) -> None:
         """Persist human-verified merchant/items, record typo->canonical aliases, and clean stale typos."""
         biz = receipt.business_number.strip()
@@ -267,7 +279,14 @@ class ReceiptNormalizer:
         if biz and biz_ok and merchant_clean:
             self.store.upsert_merchant(biz, merchant_clean)
         raw_merchant = receipt.raw_merchant_name.strip()
-        if raw_merchant and merchant_clean and _clean_for_match(raw_merchant) != _clean_for_match(merchant_clean):
+        # Only a typo-sized fix becomes an alias; a wholly different name (another branch, or a name the
+        # catalog substituted) must not be replayed onto future receipts.
+        if (
+            raw_merchant
+            and merchant_clean
+            and _clean_for_match(raw_merchant) != _clean_for_match(merchant_clean)
+            and self._is_merchant_typo(raw_merchant, merchant_clean)
+        ):
             self.store.upsert_alias(biz_key, raw_merchant, merchant_clean)
 
         for item in receipt.items:

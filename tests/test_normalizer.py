@@ -56,6 +56,39 @@ class TestReceiptNormalizer(unittest.TestCase):
         self.assertEqual(noisy.items[0].match_score, 1.0)
         self.assertEqual(noisy.items[0].suggested_name, "")
 
+    def test_merchant_name_is_never_taken_from_the_business_number(self) -> None:
+        # One corporate business number covers many branches (e.g. 이마트)
+        self.store.upsert_merchant("206-86-50913", "이마트 충주점")
+
+        def normalized(name: str) -> str:
+            r = ReceiptData(merchant_name=name, business_number="206-86-50913")
+            self.normalizer.normalize(r)
+            return r.merchant_name
+
+        self.assertEqual(normalized("이마트에브리데이 서초내곡점"), "이마트에브리데이 서초내곡점")
+        self.assertEqual(normalized("이마트 서초점"), "이마트 서초점")
+        self.assertEqual(normalized(""), "")  # a missing name is not filled in
+        self.assertEqual(normalized("이마트충주잠"), "이마트 충주점")  # an OCR typo is still fixed
+
+    def test_merchant_alias_is_learned_only_for_typos(self) -> None:
+        # A name the old logic had swapped in must not become a replayed alias
+        self.normalizer.learn(
+            ReceiptData(
+                merchant_name="이마트 충주점",
+                raw_merchant_name="이마트에브리데이 서초내곡점",
+                business_number="206-86-50913",
+            )
+        )
+        self.assertIsNone(self.store.find_alias("206-86-50913", "이마트에브리데이 서초내곡점"))
+        self.normalizer.learn(
+            ReceiptData(
+                merchant_name="리얼펍(송도점)",
+                raw_merchant_name="리얼핍(송도점)",
+                business_number="328-39-00887",
+            )
+        )
+        self.assertIsNotNone(self.store.find_alias("328-39-00887", "리얼핍(송도점)"))
+
     def test_tier2_merchant_price_auto_apply_vs_short_word_suggestion(self) -> None:
         # Learn verified items twice so confirm_count >= 2
         verified = ReceiptData(
