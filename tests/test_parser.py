@@ -596,6 +596,25 @@ class TestReceiptFormatGate(unittest.TestCase):
             # No coordinates under the label: nothing is guessed
             ([row(0, ("승인금액", 0), ("승인번호", 200)),
               row(30, ("100000", 0))], ""),
+            # Another field elsewhere on the value row does not discard the aligned number
+            ([row(0, ("카드종류", 0), ("할부", 140), ("승인번호", 260)),
+              row(30, ("신한카드", 0), ("일시불", 140), ("30012345", 250), ("승인금액", 450), ("100000", 560))],
+             "30012345"),
+            # Grouped numbers inside the column are joined
+            ([row(0, ("승인번호", 0), ("할부", 260)),
+              row(30, ("1234", 0), ("5678", 100), ("일시불", 260))], "12345678"),
+            ([row(0, ("승인번호", 0), ("할부", 260)),
+              row(30, ("1234-56-78", 0), ("일시불", 260))], "12345678"),
+            # A prefix glued to the label ("카드승인번호") is part of the label, not another column
+            ([row(0, ("카드승인번호", 0)), row(30, ("1234", 0), ("5678", 100))], "12345678"),
+            # A number wider than its label is still read whole
+            ([row(0, ("승인번호", 0), ("일시불", 200)),
+              row(30, ("300123456789", 0))], "300123456789"),
+            # Masked card number and date stay excluded inside the column
+            ([row(0, ("승인번호", 0), ("할부", 300)),
+              row(30, ("540912", 0), ("******", 130), ("일시불", 300))], ""),
+            ([row(0, ("할부", 0), ("승인번호", 200)),
+              row(30, ("일시불", 0), ("2026-12-03", 200))], ""),
         ]
         for lines, expected in cases:
             self.assertEqual(_extract_approval_number(lines), expected, [ln.text for ln in lines])

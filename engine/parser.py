@@ -543,18 +543,22 @@ FORMAT_REJECT_MESSAGE = "올바르지 않은 영수증 형식입니다."
 FORMAT_REVIEW_MESSAGE = "영수증 형식 검수가 필요합니다."
 
 
-# A standalone 6-12 digit run: not part of an amount (59,200), date, time, masked card or phone number
-_APPROVAL_STANDALONE_RE = re.compile(r"(?<![\d,.\-*/:])\d{6,12}(?![\d,.\-*:])")
 _APPROVAL_SEPARATORS = " \t:：.=#-[]()【】>"
 
 
 def _approval_digits(text: str) -> str:
-    """Leading digits of an approval field, cut at a following date or time."""
+    """Approval number leading a field, normalised to digits.
+
+    Space- or hyphen-separated groups are joined (OCR splits 1234 5678); if joining would exceed
+    12 digits the first group alone is the number (30012345 100000: the next column's amount).
+    The field ends at a date or time; a number running into a mask (5409-12**) is a card number."""
     field = _APPROVAL_STOP_RE.split(text)[0]
     lead = re.match(r"[\s:：.=#\-]*([0-9][0-9\s\-]*)", field)
     if not lead or field[lead.end():lead.end() + 1] in ("*", "＊"):
-        return ""  # a masked card number (5409-12**-…) is not an approval number
-    return re.sub(r"\D", "", lead.group(1))
+        return ""
+    groups = [re.sub(r"\D", "", g) for g in lead.group(1).split()]
+    joined = "".join(groups)
+    return joined if len(joined) <= 12 else groups[0]
 
 
 def _token_spans(line: OcrLine) -> list[tuple[int, int, float, float]]:
@@ -580,36 +584,55 @@ def _x_extent(spans: list[tuple[int, int, float, float]], start: int, end: int) 
     return (min(xs), max(xs)) if xs else None
 
 
-def _approval_under_label(label_line: OcrLine, label_start: int, label_end: int, value_line: OcrLine) -> str:
-    """Card-slip table ("카드종류 할부 승인번호" over "신한카드 일시불 30012345"): the number printed under
-    the 승인번호 label. Without coordinates, or with nothing under the label, nothing is returned:
-    a value from another column (승인금액, 승인일시) must never pass as the approval number."""
-    value_text = value_line.text
-    if re.search(r"[승숭]\s*인", value_text):
-        return ""  # another labelled row (승인일시 20261203), not the value row of this table
-    label_x = _x_extent(_token_spans(label_line), label_start, label_end)
-    value_spans = _token_spans(value_line)
+def _approval_cell_below(label_line: OcrLine, label_start: int, label_end: int, value_line: OcrLine) -> str:
+    """Text of value_line that sits in the 승인번호 column, for a label with no number after it.
+
+    Header words are whitespace-separated runs; the label's word(s) form the column ("카드승인번호" is one
+    word). Alone on its line, the column is the whole next line. Otherwise the column runs to the
+    midpoints with the neighbouring header words, and only next-line words centred inside it count, so
+    a value under 승인금액 / 승인일시 never becomes the approval number. Without coordinates a
+    multi-column header yields nothing rather than a guess."""
+    header = [w for w in re.finditer(r"\S+", label_line.text) if w.group(0).strip(_APPROVAL_SEPARATORS)]
+    label_words = [w for w in header if w.start() < label_end and w.end() > label_start]
+    if not label_words:
+        return ""
+    others_left = [w for w in header if w.end() <= label_words[0].start()]
+    others_right = [w for w in header if w.start() >= label_words[-1].end()]
+    if not others_left and not others_right:
+        return value_line.text
+
+    header_spans, value_spans = _token_spans(label_line), _token_spans(value_line)
+    label_x = _x_extent(header_spans, label_words[0].start(), label_words[-1].end())
     if label_x is None or not value_spans:
         return ""
-    best, best_overlap = "", 0.0
-    for cand in _APPROVAL_STANDALONE_RE.finditer(value_text):
-        if re.match(r"\s*[*＊]", value_text[cand.end():]):
-            continue  # digits in front of a mask (540912 ****** 3456) are a card number
-        cand_x = _x_extent(value_spans, cand.start(), cand.end())
-        if cand_x is None:
-            continue
-        overlap = min(label_x[1], cand_x[1]) - max(label_x[0], cand_x[0])
-        if overlap > best_overlap:
-            best, best_overlap = cand.group(0), overlap
-    return best
+    left, right = float("-inf"), float("inf")
+    if others_left:
+        prev_x = _x_extent(header_spans, others_left[-1].start(), others_left[-1].end())
+        if prev_x is not None:
+            left = (prev_x[1] + label_x[0]) / 2
+    if others_right:
+        next_x = _x_extent(header_spans, others_right[0].start(), others_right[0].end())
+        if next_x is not None:
+            right = (label_x[1] + next_x[0]) / 2
+
+    cell: list[str] = []
+    prev_in = False
+    for w in re.finditer(r"\S+", value_line.text):
+        wx = _x_extent(value_spans, w.start(), w.end())
+        inside = wx is not None and left <= (wx[0] + wx[1]) / 2 < right
+        # A mask continuing a number in the column ("540912 ******") belongs to it, so the
+        # masked-card check still sees it even when the mask spills into the next column.
+        if inside or (prev_in and w.group(0)[0] in "*＊"):
+            cell.append(w.group(0))
+        prev_in = inside
+    return " ".join(cell)
 
 
 def _extract_approval_number(lines: list[OcrLine]) -> str:
     """Card / cash-receipt approval number (승인번호), label on the same line or value on the next."""
     for idx, line in enumerate(lines):
-        text = line.text
         # Every label on the line: "승인금액 59,200 승인번호 30012345" must reach the second one
-        for m in _APPROVAL_RE.finditer(text):
+        for m in _APPROVAL_RE.finditer(line.text):
             field = m.group(2)
             digits = _approval_digits(field)
             # No number after the label: it is on the next line. A bare "승인" qualifies only when
@@ -619,13 +642,7 @@ def _extract_approval_number(lines: list[OcrLine]) -> str:
                 and (m.group(1) or not field.strip(_APPROVAL_SEPARATORS))
                 and idx + 1 < len(lines)
             ):
-                nxt = lines[idx + 1]
-                # Label alone on its line: the number leads the next line (OCR may split it: 1234 5678).
-                # Otherwise the line is a table header and only the column under the label counts.
-                rest = (text[: m.start()] + text[m.start(2) :]).strip(_APPROVAL_SEPARATORS)
-                digits = _approval_digits(nxt.text) if not rest else ""
-                if not 6 <= len(digits) <= 12:
-                    digits = _approval_under_label(line, m.start(), m.start(2), nxt)
+                digits = _approval_digits(_approval_cell_below(line, m.start(), m.start(2), lines[idx + 1]))
             if 6 <= len(digits) <= 12:
                 return digits
     return ""
