@@ -42,6 +42,8 @@ class CatalogStore(Protocol):
 
     def upsert_merchant(self, business_number: str, canonical_name: str) -> None: ...
 
+    def delete_merchant(self, business_number: str, canonical_name: str) -> None: ...
+
     def find_by_barcode(self, barcode: str) -> CatalogItemEntry | None: ...
 
     def list_merchant_items(self, business_number: str) -> list[CatalogItemEntry]: ...
@@ -103,7 +105,10 @@ class SQLiteCatalogStore:
             self._conn.execute(_MERCHANTS_DDL.format(if_not_exists="IF NOT EXISTS "))
             pk_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(catalog_merchants)") if r["pk"]]
             if pk_cols == ["business_number"]:
-                # A database created before branches were supported: one name per business number
+                # A database created before branches were supported: one name per business number.
+                # sqlite3 autocommits DDL, so open the transaction explicitly: the rename, the new table
+                # and the copy then commit together or roll back together.
+                self._conn.execute("BEGIN")
                 self._conn.execute("ALTER TABLE catalog_merchants RENAME TO catalog_merchants_v1")
                 self._conn.execute(_MERCHANTS_DDL.format(if_not_exists=""))
                 self._conn.execute(
@@ -198,6 +203,17 @@ class SQLiteCatalogStore:
                 DO UPDATE SET confirm_count = confirm_count + 1, updated_at = excluded.updated_at
                 """,
                 (biz, name, _utc_now_iso()),
+            )
+
+    def delete_merchant(self, business_number: str, canonical_name: str) -> None:
+        biz = business_number.strip()
+        name = canonical_name.strip()
+        if not biz or not name:
+            return
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM catalog_merchants WHERE business_number = ? AND canonical_name = ?",
+                (biz, name),
             )
 
     def find_by_barcode(self, barcode: str) -> CatalogItemEntry | None:

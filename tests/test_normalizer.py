@@ -132,6 +132,43 @@ class TestReceiptNormalizer(unittest.TestCase):
         self.normalizer.normalize(r)
         self.assertEqual(r.merchant_name, "이마트 청주점")
 
+    def test_correcting_a_saved_misread_retires_it_as_a_store(self) -> None:
+        biz = "220-81-62517"
+        self.normalizer.learn(ReceiptData(merchant_name="샘플식딩", business_number=biz))  # typo saved
+        self.normalizer.learn(
+            ReceiptData(merchant_name="샘플식당", raw_merchant_name="샘플식딩", business_number=biz)
+        )
+        self.assertEqual([m.canonical_name for m in self.store.list_merchants(biz)], ["샘플식당"])
+        r = ReceiptData(merchant_name="샘플식딩", merchant_confidence=0.7, business_number=biz)
+        self.normalizer.normalize(r)
+        self.assertEqual(r.merchant_name, "샘플식당")
+
+    def test_legacy_merchant_table_migration_is_all_or_nothing(self) -> None:
+        import os
+        import sqlite3
+        import tempfile
+
+        path = os.path.join(tempfile.mkdtemp(), "catalog.db")
+        conn = sqlite3.connect(path)
+        # A legacy table whose row cannot be copied (NULL name) makes the copy fail mid-migration
+        conn.execute(
+            "CREATE TABLE catalog_merchants (business_number TEXT PRIMARY KEY, canonical_name TEXT,"
+            " confirm_count INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)"
+        )
+        conn.execute("INSERT INTO catalog_merchants VALUES ('206-86-50913', NULL, 1, 'x')")
+        conn.commit()
+        conn.close()
+        with self.assertRaises(sqlite3.IntegrityError):
+            SQLiteCatalogStore(path)
+        conn = sqlite3.connect(path)
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        pk = [r[1] for r in conn.execute("PRAGMA table_info(catalog_merchants)") if r[5]]
+        rows = conn.execute("SELECT business_number FROM catalog_merchants").fetchall()
+        conn.close()
+        self.assertNotIn("catalog_merchants_v1", tables)  # rolled back, nothing stranded
+        self.assertEqual(pk, ["business_number"])
+        self.assertEqual(rows, [("206-86-50913",)])
+
     def test_tier2_merchant_price_auto_apply_vs_short_word_suggestion(self) -> None:
         # Learn verified items twice so confirm_count >= 2
         verified = ReceiptData(

@@ -238,6 +238,7 @@ class SupabaseCatalogStore(_PostgrestBase):
 
     def list_merchants(self, business_number: str) -> list[MerchantEntry]:
         """Every store name confirmed under this business number, most confirmed first."""
+        # shortcut: one response page (Supabase default 1,000 rows); page with Range if a business ever has more branches
         biz = business_number.strip()
         if not biz:
             return []
@@ -267,8 +268,17 @@ class SupabaseCatalogStore(_PostgrestBase):
         if not biz or not name:
             return
         now = _utc_now_iso()
-        existing = next((m for m in self.list_merchants(biz) if m.canonical_name == name), None)
-        if existing is None:
+        # Look up the exact pair: a listing is one response page and can miss the row
+        rows = self._get(
+            "catalog_merchants",
+            {
+                "select": "confirm_count",
+                "business_number": f"eq.{biz}",
+                "canonical_name": f"eq.{name}",
+                "limit": "1",
+            },
+        )
+        if not rows:
             self._post(
                 "catalog_merchants",
                 {
@@ -283,8 +293,15 @@ class SupabaseCatalogStore(_PostgrestBase):
             self._patch(
                 "catalog_merchants",
                 {"business_number": f"eq.{biz}", "canonical_name": f"eq.{name}"},
-                {"confirm_count": existing.confirm_count + 1, "updated_at": now},
+                {"confirm_count": int(rows[0].get("confirm_count", 1)) + 1, "updated_at": now},
             )
+
+    def delete_merchant(self, business_number: str, canonical_name: str) -> None:
+        biz = business_number.strip()
+        name = canonical_name.strip()
+        if not biz or not name:
+            return
+        self._delete("catalog_merchants", {"business_number": f"eq.{biz}", "canonical_name": f"eq.{name}"})
 
     def find_by_barcode(self, barcode: str) -> CatalogItemEntry | None:
         code = barcode.strip()

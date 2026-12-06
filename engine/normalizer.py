@@ -310,6 +310,10 @@ class ReceiptNormalizer:
             and self._is_merchant_typo(raw_merchant, merchant_clean)
         ):
             self.store.upsert_alias(biz_key, raw_merchant, merchant_clean)
+            # The reviewer just said the raw name was a misread: drop it if it had been saved as a
+            # store, or it would stay an exact match and block the correction (as for items below)
+            if biz_key:
+                self.store.delete_merchant(biz_key, raw_merchant)
 
         for item in receipt.items:
             name = item.name.strip()

@@ -43,6 +43,9 @@ class _FakeHttpClient:
         if path == "/catalog_merchants":
             biz = params.get("business_number", "").removeprefix("eq.")
             rows = [r for (b, _), r in self.merchants.items() if b == biz]
+            if "canonical_name" in params:
+                name = params["canonical_name"].removeprefix("eq.")
+                rows = [r for r in rows if r["canonical_name"] == name]
             rows.sort(key=lambda r: (-r["confirm_count"], r["updated_at"]))
             return _FakeResponse(rows)
         if path == "/catalog_items":
@@ -169,6 +172,10 @@ class _FakeHttpClient:
     ) -> _FakeResponse:
         params = params or {}
         self.calls.append(("DELETE", path, params))
+        if path == "/catalog_merchants":
+            key = (params["business_number"].removeprefix("eq."), params["canonical_name"].removeprefix("eq."))
+            self.merchants.pop(key, None)
+            return _FakeResponse([])
         if path == "/catalog_items":
             biz = params.get("business_number", "").removeprefix("eq.")
             name = params.get("canonical_name", "").removeprefix("eq.")
