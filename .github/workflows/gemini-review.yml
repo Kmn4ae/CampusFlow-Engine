@@ -31,12 +31,12 @@ jobs:
       - name: Review the diff with Gemini
         id: review
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_SECRET_KEY }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ -z "$GEMINI_API_KEY" ]; then
-            echo "::warning::GEMINI_API_KEY secret is not set (or this is a fork PR); skipping the review"
+            echo "::warning::GEMINI_SECRET_KEY secret is not set (or this is a fork PR); skipping the review"
             exit 0
           fi
 
