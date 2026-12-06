@@ -261,6 +261,8 @@ class TestSupabaseStore(unittest.TestCase):
         receipt = ReceiptData(
             merchant_name="샘플카페",
             business_number="220-81-62517",
+            representative="홍길동",
+            approval_number="00501694",
             transaction_date="2026-12-04 02:30:00",
             subtotal=4545,
             tax=455,
@@ -285,6 +287,8 @@ class TestSupabaseStore(unittest.TestCase):
         self.assertEqual(fake.receipts[0]["source_filename"], "sample.jpg")
         self.assertEqual(len(fake.receipt_items), 1)
         self.assertEqual(fake.receipt_items[0]["receipt_id"], 1)
+        self.assertEqual(fake.receipts[0]["representative"], "홍길동")
+        self.assertEqual(fake.receipts[0]["approval_number"], "00501694")
         self.assertEqual(fake.receipts[0]["receipt_fingerprint"], "2208162517|202612040230|5000")
 
     def test_file_hash_and_semantic_fingerprint(self) -> None:
@@ -506,6 +510,8 @@ class TestSupabaseStore(unittest.TestCase):
             merchant_name="샘플식당",
             raw_merchant_name="샘플식딩",
             business_number="220-81-62517",
+            representative="김철수",
+            approval_number="30012345",
             transaction_date="2026-12-04 12:00",
             total_amount=12000,
             items=[
@@ -531,6 +537,8 @@ class TestSupabaseStore(unittest.TestCase):
         self.assertTrue(r2.image_backfilled)
         self.assertEqual(len(fake.receipts), 1)
         self.assertEqual(fake.receipts[0]["merchant_name"], "샘플식당")
+        self.assertEqual(fake.receipts[0]["representative"], "김철수")
+        self.assertEqual(fake.receipts[0]["approval_number"], "30012345")
         self.assertEqual(len(fake.receipt_items), 1)
         self.assertEqual(fake.receipt_items[0]["name"], "쫄비빔만두")
 
@@ -541,6 +549,19 @@ class TestSupabaseStore(unittest.TestCase):
         self.assertEqual(alias.canonical_name, "쫄비빔만두")
         remaining_names = [e.canonical_name for e in c_store.list_merchant_items("220-81-62517")]
         self.assertEqual(remaining_names, ["쫄비빔만두"])
+
+        # Re-scanned without a representative (OCR missed it) and saved again: the confirmed value stays
+        rescan = ReceiptData(
+            merchant_name="샘플식당",
+            business_number="220-81-62517",
+            transaction_date="2026-12-04 12:00",
+            total_amount=12000,
+            items=[LineItem(name="쫄비빔만두", quantity=1, unit_price=12000, amount=12000)],
+            file_hash=fhash,
+        )
+        eng.learn(rescan, source_filename="meal.jpg", update_if_duplicate=True)
+        self.assertEqual(fake.receipts[0]["representative"], "김철수")
+        self.assertEqual(fake.receipts[0]["approval_number"], "30012345")
 
 
 if __name__ == "__main__":

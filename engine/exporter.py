@@ -20,7 +20,9 @@ def export_excel(
     writes to disk if ``output_path`` is provided.
     """
     buffer = BytesIO()
-    workbook = xlsxwriter.Workbook(buffer, {"in_memory": True})
+    # OCR and operator text (store, representative, item names) is data: "=..." must stay text, never
+    # become a formula that runs when the recipient opens the workbook
+    workbook = xlsxwriter.Workbook(buffer, {"in_memory": True, "strings_to_formulas": False})
 
     header_fmt = workbook.add_format({"bold": True, "bg_color": "#EEF2F7", "border": 1})
     money_fmt = workbook.add_format({"num_format": "#,##0"})
@@ -30,6 +32,8 @@ def export_excel(
         "번호",
         "가맹점명",
         "사업자번호",
+        "대표자",
+        "승인번호",
         "거래일시",
         "공급가액",
         "부가세",
@@ -61,13 +65,15 @@ def export_excel(
         summary_ws.write(idx, 0, idx)
         summary_ws.write(idx, 1, receipt.merchant_name)
         summary_ws.write(idx, 2, receipt.business_number)
-        summary_ws.write(idx, 3, receipt.transaction_date)
-        summary_ws.write(idx, 4, receipt.subtotal if receipt.subtotal is not None else "", money_fmt)
-        summary_ws.write(idx, 5, receipt.tax if receipt.tax is not None else "", money_fmt)
-        summary_ws.write(idx, 6, receipt.total_amount if receipt.total_amount is not None else "", money_fmt)
-        summary_ws.write(idx, 7, val.items_sum if val else "", money_fmt)
-        summary_ws.write(idx, 8, "OK" if (val and val.is_balanced) else "CHECK")
-        summary_ws.write(idx, 9, val.diff_amount if val else "", money_fmt)
+        summary_ws.write(idx, 3, receipt.representative)
+        summary_ws.write_string(idx, 4, receipt.approval_number)
+        summary_ws.write(idx, 5, receipt.transaction_date)
+        summary_ws.write(idx, 6, receipt.subtotal if receipt.subtotal is not None else "", money_fmt)
+        summary_ws.write(idx, 7, receipt.tax if receipt.tax is not None else "", money_fmt)
+        summary_ws.write(idx, 8, receipt.total_amount if receipt.total_amount is not None else "", money_fmt)
+        summary_ws.write(idx, 9, val.items_sum if val else "", money_fmt)
+        summary_ws.write(idx, 10, "OK" if (val and val.is_balanced) else "CHECK")
+        summary_ws.write(idx, 11, val.diff_amount if val else "", money_fmt)
 
         for item in receipt.items:
             items_ws.write(item_row, 0, idx)
