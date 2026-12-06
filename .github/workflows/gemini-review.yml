@@ -39,16 +39,49 @@ jobs:
             echo "::warning::GEMINI_API_KEY secret is not set (or this is a fork PR); skipping the review"
             exit 0
           fi
-          npm install -g @google/gemini-cli@0.49.0
+
           git diff "$BASE...$HEAD" > "$RUNNER_TEMP/diff.patch"
-          # shortcut: a diff over 300 KB is cut off; split very large PRs to review them whole
-          head -c 300000 "$RUNNER_TEMP/diff.patch" \
-            | gemini --approval-mode plan -p "$(cat .github/gemini-review-prompt.md)" \
+          if [ ! -s "$RUNNER_TEMP/diff.patch" ]; then
+            echo "Empty diff; skipping Gemini review."
+            exit 0
+          fi
+
+          # Prefer the review prompt from the base branch so a PR cannot tamper with its own prompt
+          if git cat-file -e "$BASE:.github/gemini-review-prompt.md" 2>/dev/null; then
+            git show "$BASE:.github/gemini-review-prompt.md" > "$RUNNER_TEMP/prompt.md"
+          else
+            cp .github/gemini-review-prompt.md "$RUNNER_TEMP/prompt.md"
+          fi
+
+          # UTF-8 safe truncation at 300 KB so Korean multi-byte characters are never split mid-byte
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          raw = (tmp / "diff.patch").read_bytes()
+          limit = 300_000
+          trimmed = raw[:limit].decode("utf-8", errors="ignore")
+          (tmp / "diff_trimmed.patch").write_text(trimmed, encoding="utf-8")
+          (tmp / "truncated.flag").write_text("1" if len(raw) > limit else "0", encoding="utf-8")
+          PY
+
+          npm install -g @google/gemini-cli@0.49.0
+          PROMPT="$(cat "$RUNNER_TEMP/prompt.md")"
+          gemini --approval-mode plan --skip-trust -o text -p "$PROMPT" \
+            < "$RUNNER_TEMP/diff_trimmed.patch" \
             > "$RUNNER_TEMP/review.md"
+
+          if [ ! -s "$RUNNER_TEMP/review.md" ]; then
+            echo "::error::Gemini produced an empty review output."
+            exit 1
+          fi
+
           {
+            echo "<!-- gemini-review-comment -->"
             echo "## Gemini 리뷰 (커밋 ${HEAD:0:7})"
             echo
-            if [ "$(wc -c < "$RUNNER_TEMP/diff.patch")" -gt 300000 ]; then
+            if [ "$(cat "$RUNNER_TEMP/truncated.flag")" = "1" ]; then
               echo "> 변경이 300 KB를 넘어 앞부분만 검토했습니다."
               echo
             fi
@@ -62,4 +95,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
-        run: gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md" --edit-last --create-if-none
+        run: |
+          COMMENT_ID=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" \
+            --jq '.[] | select((.body // "") | contains("<!-- gemini-review-comment -->")) | .id' \
+            | tail -n 1)
+          if [ -n "$COMMENT_ID" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}" \
+              -F "body=@${RUNNER_TEMP}/comment.md" > /dev/null
+          else
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
+          fi
