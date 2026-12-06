@@ -603,6 +603,8 @@ class SupabaseReceiptStore(_PostgrestBase):
         patch_payload: dict[str, Any] = {
             "merchant_name": receipt.merchant_name,
             "business_number": receipt.business_number,
+            "representative": receipt.representative.strip(),
+            "approval_number": receipt.approval_number.strip(),
             "transaction_date": receipt.transaction_date,
             "receipt_fingerprint": fp,
             "subtotal": receipt.subtotal,
@@ -673,6 +675,8 @@ class SupabaseReceiptStore(_PostgrestBase):
             "image_path": resolved_img,
             "merchant_name": receipt.merchant_name,
             "business_number": receipt.business_number,
+            "representative": receipt.representative.strip(),
+            "approval_number": receipt.approval_number.strip(),
             "transaction_date": receipt.transaction_date,
             "subtotal": receipt.subtotal,
             "tax": receipt.tax,

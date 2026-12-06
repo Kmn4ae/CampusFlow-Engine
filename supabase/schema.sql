@@ -62,6 +62,8 @@ create table if not exists public.receipts (
     image_path text not null default '',
     merchant_name text not null default '',
     business_number text not null default '',
+    representative text not null default '',
+    approval_number text not null default '',
     transaction_date text not null default '',
     subtotal bigint,
     tax bigint,
@@ -83,6 +85,10 @@ create index if not exists idx_receipts_user_id
 create index if not exists idx_receipts_business_number
     on public.receipts (business_number)
     where business_number <> '';
+
+create index if not exists idx_receipts_approval_number
+    on public.receipts (approval_number)
+    where approval_number <> '';
 
 create index if not exists idx_receipts_created_at
     on public.receipts (created_at desc);
