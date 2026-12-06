@@ -589,9 +589,11 @@ def _approval_digits(text: str, *, skip_spill: bool = False) -> str:
             break  # only bare digit groups continue an OCR-split number
         groups.append(digits)
         if rest or len("".join(groups)) >= 6:
-            following = words[i + 1] if not rest and i + 1 < len(words) else ""
+            # 540912 ****** 3456 / 540912 - ******: a mask after the number (past any lone
+            # separators) means it is the visible prefix of a card number
+            following = "" if rest else next((w for w in words[i + 1 :] if w.strip("-–—~")), "")
             if following[:1] and following[0] in _APPROVAL_MASK_CHARS:
-                return ""  # 540912 ****** 3456: the mask continues a card number
+                return ""
             break
     joined = "".join(groups)
     return joined if 6 <= len(joined) <= 12 else ""
@@ -660,10 +662,25 @@ def _approval_cell_below(
         inside = wx is not None and left <= (wx[0] + wx[1]) / 2 < right
         # A mask continuing a number in the column ("540912 ******") belongs to it, so the
         # masked-card check still sees it even when the mask spills into the next column.
+        if prev_in and not inside and not w.group(0).strip("-–—~"):
+            cell.append(w.group(0))  # a lone separator inside a card number: keep following it
+            continue
         if inside or (prev_in and w.group(0)[0] in _APPROVAL_MASK_CHARS):
             cell.append(w.group(0))
         prev_in = inside
     return " ".join(cell), True
+
+
+def _is_next_row(label_line: OcrLine, value_line: OcrLine) -> bool:
+    """value_line is the row printed right under label_line: same page and no more than about one
+    line of gap. Lines without coordinates cannot be checked and are taken as adjacent."""
+    if not getattr(label_line, "tokens", None) or not getattr(value_line, "tokens", None):
+        return True
+    if value_line.page != label_line.page:
+        return False
+    lb, vb = label_line.bbox, value_line.bbox
+    height = max(1.0, lb.y2 - lb.y1)
+    return vb.y1 > lb.y1 and vb.y1 - lb.y2 <= 1.5 * height
 
 
 def _extract_approval_number(lines: list[OcrLine]) -> str:
@@ -679,6 +696,7 @@ def _extract_approval_number(lines: list[OcrLine]) -> str:
                 not re.search(r"\d", field)
                 and (m.group(1) or not field.strip(_APPROVAL_SEPARATORS))
                 and idx + 1 < len(lines)
+                and _is_next_row(line, lines[idx + 1])
             ):
                 cell, is_table = _approval_cell_below(line, m.start(), m.start(2), lines[idx + 1])
                 digits = _approval_digits(cell, skip_spill=is_table)

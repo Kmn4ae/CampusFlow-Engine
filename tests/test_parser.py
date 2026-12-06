@@ -628,6 +628,17 @@ class TestReceiptFormatGate(unittest.TestCase):
             ([row(0, ("승인", 0), ("5409-12##-####-3456", 100))], ""),
             ([row(0, ("승인번호", 0), ("5409-12XX-XXXX-3456", 200))], ""),
             ([row(0, ("승인:", 0)), row(30, ("02-1234-5678", 0))], ""),
+            # A lone hyphen between the visible digits and the mask still marks a card number
+            ([row(0, ("승인번호", 0), ("할부", 200)),
+              row(30, ("540912", 0), ("-", 150), ("******", 170), ("3456", 320))], ""),
+            # Only the row right below the header counts, not one far down the receipt
+            ([row(0, ("승인번호", 0), ("할부", 200)), row(900, ("30012345", 0))], ""),
+            ([row(0, ("승인번호", 0)), row(900, ("30012345", 0))], ""),
         ]
         for lines, expected in cases:
             self.assertEqual(_extract_approval_number(lines), expected, [ln.text for ln in lines])
+
+        # A value row on the next page is not under this header
+        header = row(0, ("승인번호", 0))
+        other_page = OcrLine(tokens=[_tok("30012345", 0, 30, 160, 54)], page=2)
+        self.assertEqual(_extract_approval_number([header, other_page]), "")
