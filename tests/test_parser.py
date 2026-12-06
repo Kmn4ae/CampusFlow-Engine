@@ -556,10 +556,13 @@ class TestReceiptFormatGate(unittest.TestCase):
             ("승인금액 59,200 승인번호 30012345",): "30012345",
             ("승인:", "30012345"): "30012345",
             ("승인번호 1234 - 5678",): "12345678",  # OCR-split around a lone hyphen
-            # Real card receipts: 승 misread as 증 / dropped, and a bracketed suffix after the number
+            # Real card receipts: 승 misread as 증/즘 / dropped, VAN prefix, bracketed suffix
             ("증인번호41272214(0) 승인금액14,000",): "41272214",
             ("증인번호 30037044",): "30037044",
             ("[ 인 번호] 58462121일시불",): "58462121",
+            ("인번호:00539181",): "00539181",
+            ("[즘인번호] KIS 70152251",): "70152251",
+            ("승인번호 NICE 30012345",): "30012345",
             ("송인번호 30037044",): "30037044",
             ("승인번호 41272214(0)",): "41272214",
             # A misread label after another 승인 label on the same line is not swallowed by it
@@ -574,6 +577,10 @@ class TestReceiptFormatGate(unittest.TestCase):
             ("승인번호 30012345 100000",): "",
             # Not approval numbers
             ("[개인번호] 12345678",): "",
+            ("개인번호: 12345678",): "",
+            ("승인번호 TID 12345678",): "",  # terminal ID, not a VAN prefix
+            ("승인번호 POS 100000",): "",
+            ("승인번호 XXXX 12345678",): "",
             ("승인금액 59,200 [개인번호] 12345678",): "",
             ("승인금액 59,200 보증인 12345678",): "",
             ("[법인번호] 1234567890",): "",
@@ -670,3 +677,99 @@ class TestReceiptFormatGate(unittest.TestCase):
         header = row(0, ("승인번호", 0))
         other_page = OcrLine(tokens=[_tok("30012345", 0, 30, 160, 54)], page=2)
         self.assertEqual(_extract_approval_number([header, other_page]), "")
+
+    def test_same_line_subtotal_tax_and_fuzzy_footer_stop(self) -> None:
+        r = self._parse(
+            [
+                "상호:샘플카페25",
+                "220-81-62517",
+                "상품 단 가 수량 금 액",
+                "01아메리카노",
+                "6,000 2 10,990",
+                "판매글액 12,000",
+                "할긴금액 1,010",
+                "받물금액 10,990",
+                "과세금액 9,991 면세금액(*) 0",
+                "공급가액 9,991 부 가 세 999",
+                "받은금액 10,990",
+                "승인번호: 30028561",
+            ]
+        )
+        self.assertEqual(len(r.items), 1)
+        self.assertEqual((r.items[0].name, r.items[0].amount), ("01아메리카노", 10990))
+        self.assertEqual((r.subtotal, r.tax, r.total_amount), (9991, 999, 10990))
+        assert r.validation is not None
+        self.assertTrue(r.validation.is_balanced)
+        self.assertTrue(r.validation.tax_consistent)
+
+    def test_exempt_marker_in_item_name_and_combined_subtotal(self) -> None:
+        r = self._parse(
+            [
+                "샘플푸드마켓",
+                "220-81-62517",
+                "상품명 수량 금액",
+                "*샘플꽃농원(면세) 1 100,000",
+                "소 계 100,000",
+                "면세물품가액 100,000",
+                "합계 100,000",
+                "승인번호 48542946",
+            ]
+        )
+        self.assertEqual([(it.name, it.amount) for it in r.items], [("샘플꽃농원(면세)", 100000)])
+        self.assertEqual((r.subtotal, r.total_amount), (100000, 100000))
+        assert r.validation is not None
+        self.assertTrue(r.validation.is_balanced)
+
+    def test_inline_discount_net_price_and_trailing_tax_flag_and_address_guard(self) -> None:
+        # 1. Inline discount + resulting net price (135,000 - 40,500 = 94,500)
+        r1 = self._parse(
+            [
+                "샘플패션 강남점",
+                "서울 강남구 테헤란로 517",
+                "220-81-62517",
+                "니트 135,000",
+                "할인30% 30% -40,500 94,500",
+                "쇼핑백 100",
+                "합계 94,600",
+                "승인번호 10002820",
+            ]
+        )
+        self.assertEqual([(it.name, it.amount) for it in r1.items], [("니트", 135000), ("할인30% 30%", -40500), ("쇼핑백", 100)])
+        assert r1.validation is not None
+        self.assertTrue(r1.validation.is_balanced)
+
+        # 2. Trailing standalone 'T' taxable marker + agricultural item name (not an address)
+        r2 = self._parse(
+            [
+                "샘플리테일",
+                "서울특별시 강남구 선릉로 431 306",
+                "220-81-62517",
+                "상품명 수량 금액",
+                "가디건",
+                "2000205248137 1 59,900 T",
+                "* 강원햇 당근(중량 1,000 1 1,000",
+                "Shopping bag 100 T",
+                "합계 61,000",
+                "승인번호 30012345",
+            ]
+        )
+        self.assertEqual(len(r2.items), 3)
+        self.assertEqual([it.amount for it in r2.items], [59900, 1000, 100])
+        assert r2.validation is not None
+        self.assertTrue(r2.validation.is_balanced)
+
+    def test_merchant_extraction_skips_credit_sale_timestamp_and_strips_tid(self) -> None:
+        r = self._parse(
+            [
+                "신고안내(포상금 10만원 지급)",
+                "여신금융협회 02-2011-0700",
+                "신용매출 11:08:57(L)",
+                "샘플의원 TID:***2506093",
+                "220-81-62517",
+                "합계 17,300",
+                "승인No: 75100652",
+            ]
+        )
+        self.assertEqual(r.merchant_name, "샘플의원")
+        assert r.validation is not None
+        self.assertEqual(r.validation.format_status, "pass")
