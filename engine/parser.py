@@ -526,7 +526,7 @@ _APPROVAL_RE = re.compile(
 # A date is recognised by a real year/month/day (2026-12-03), so separators inside the number itself
 # (1234-56-78) are kept; a two-digit-year date (26.12.03) counts only as a separate token.
 _DATE_MD = r"[-./](?:0?[1-9]|1[0-2])[-./](?:0?[1-9]|[12]\d|3[01])(?!\d)"
-_APPROVAL_STOP_RE = re.compile(rf"(?:^|\s)(?:(?:19|20)\d{{2}}{_DATE_MD}|\d{{1,2}}:\d{{2}})|\s\d{{2}}{_DATE_MD}")
+_APPROVAL_STOP_RE = re.compile(rf"(?:^|\s)(?:(?:19|20)\d{{2}}{_DATE_MD}|\d{{1,2}}:\d{{2}}(?::\d{{2}})?)|\s\d{{2}}{_DATE_MD}")
 # Label suffix after "대표": 이사 / 자 / 자명 / 자성명 / 성명 / 명. Joined to "대표" it is always the label;
 # after a space it is the label only if a boundary follows, so "대표 이사라" keeps 이사라 as the name.
 # The match is greedy with nothing after it, so a bare label is never captured as the name.
@@ -546,19 +546,55 @@ FORMAT_REVIEW_MESSAGE = "영수증 형식 검수가 필요합니다."
 _APPROVAL_SEPARATORS = " \t:：.=#-[]()【】>"
 
 
-def _approval_digits(text: str) -> str:
-    """Approval number leading a field, normalised to digits.
+_APPROVAL_MASK_CHARS = "*＊#Xx"
+_PHONE_RE = re.compile(r"0\d{1,2}-\d{3,4}-\d{4}")
 
-    Space- or hyphen-separated groups are joined (OCR splits 1234 5678); if joining would exceed
-    12 digits the first group alone is the number (30012345 100000: the next column's amount).
-    The field ends at a date or time; a number running into a mask (5409-12**) is a card number."""
-    field = _APPROVAL_STOP_RE.split(text)[0]
-    lead = re.match(r"[\s:：.=#\-]*([0-9][0-9\s\-]*)", field)
-    if not lead or field[lead.end():lead.end() + 1] in ("*", "＊"):
-        return ""
-    groups = [re.sub(r"\D", "", g) for g in lead.group(1).split()]
+
+def _approval_digits(text: str, *, skip_spill: bool = False) -> str:
+    """Approval number at the start of a field, normalised to digits ("" when there is none).
+
+    An approval number is a run of digits (hyphens allowed inside) that ends at whitespace, Hangul
+    text or the end. A run continuing into , : 원 개 is an amount / time / quantity; one continuing
+    into a mask (*, #, X) is a masked card number; a 0x-xxxx-xxxx run is a phone number. OCR-split
+    groups (1234 5678) are joined only until the number reaches 6 digits, so trailing values on the
+    same line (12/03, 59,200원, 00 개월) are never glued on. skip_spill lets a table cell skip values
+    that spilled in from the neighbouring column (a long 2026/12/03 14:22:01 under 승인일시)."""
+    # Same line: a date or time ends the field. Table cell: the approval column never holds one, so a
+    # date/time there is spill from the left column and is dropped instead.
+    field = _APPROVAL_STOP_RE.sub(" ", text) if skip_spill else _APPROVAL_STOP_RE.split(text)[0]
+    field = field.lstrip(_APPROVAL_SEPARATORS)
+    groups: list[str] = []
+    words = field.split()
+    for i, word in enumerate(words):
+        run_m = re.match(r"\d[\d-]*", word)
+        run = run_m.group(0).rstrip("-") if run_m else ""
+        rest = word[run_m.end():] if run_m else word
+        digits = re.sub(r"\D", "", run)
+        if rest[:1] and rest[0] in _APPROVAL_MASK_CHARS:
+            return ""
+        if run and _PHONE_RE.fullmatch(run):
+            return ""
+        number_like = bool(run) and (
+            not rest
+            or re.match(r"[가-힣]", rest) is not None and rest[0] not in "원개"
+            or rest[0] in "/." and len(digits) >= 6
+        )
+        if not number_like:
+            if groups:
+                break
+            if skip_spill and "승인" not in word:
+                continue
+            return ""
+        if groups and rest:
+            break  # only bare digit groups continue an OCR-split number
+        groups.append(digits)
+        if rest or len("".join(groups)) >= 6:
+            following = words[i + 1] if not rest and i + 1 < len(words) else ""
+            if following[:1] and following[0] in _APPROVAL_MASK_CHARS:
+                return ""  # 540912 ****** 3456: the mask continues a card number
+            break
     joined = "".join(groups)
-    return joined if len(joined) <= 12 else groups[0]
+    return joined if 6 <= len(joined) <= 12 else ""
 
 
 def _token_spans(line: OcrLine) -> list[tuple[int, int, float, float]]:
@@ -584,27 +620,29 @@ def _x_extent(spans: list[tuple[int, int, float, float]], start: int, end: int) 
     return (min(xs), max(xs)) if xs else None
 
 
-def _approval_cell_below(label_line: OcrLine, label_start: int, label_end: int, value_line: OcrLine) -> str:
+def _approval_cell_below(
+    label_line: OcrLine, label_start: int, label_end: int, value_line: OcrLine
+) -> tuple[str, bool]:
     """Text of value_line that sits in the 승인번호 column, for a label with no number after it.
 
     Header words are whitespace-separated runs; the label's word(s) form the column ("카드승인번호" is one
     word). Alone on its line, the column is the whole next line. Otherwise the column runs to the
     midpoints with the neighbouring header words, and only next-line words centred inside it count, so
     a value under 승인금액 / 승인일시 never becomes the approval number. Without coordinates a
-    multi-column header yields nothing rather than a guess."""
+    multi-column header yields nothing rather than a guess. Returns (cell text, is_table)."""
     header = [w for w in re.finditer(r"\S+", label_line.text) if w.group(0).strip(_APPROVAL_SEPARATORS)]
     label_words = [w for w in header if w.start() < label_end and w.end() > label_start]
     if not label_words:
-        return ""
+        return "", False
     others_left = [w for w in header if w.end() <= label_words[0].start()]
     others_right = [w for w in header if w.start() >= label_words[-1].end()]
     if not others_left and not others_right:
-        return value_line.text
+        return value_line.text, False
 
     header_spans, value_spans = _token_spans(label_line), _token_spans(value_line)
     label_x = _x_extent(header_spans, label_words[0].start(), label_words[-1].end())
     if label_x is None or not value_spans:
-        return ""
+        return "", True
     left, right = float("-inf"), float("inf")
     if others_left:
         prev_x = _x_extent(header_spans, others_left[-1].start(), others_left[-1].end())
@@ -622,10 +660,10 @@ def _approval_cell_below(label_line: OcrLine, label_start: int, label_end: int, 
         inside = wx is not None and left <= (wx[0] + wx[1]) / 2 < right
         # A mask continuing a number in the column ("540912 ******") belongs to it, so the
         # masked-card check still sees it even when the mask spills into the next column.
-        if inside or (prev_in and w.group(0)[0] in "*＊"):
+        if inside or (prev_in and w.group(0)[0] in _APPROVAL_MASK_CHARS):
             cell.append(w.group(0))
         prev_in = inside
-    return " ".join(cell)
+    return " ".join(cell), True
 
 
 def _extract_approval_number(lines: list[OcrLine]) -> str:
@@ -642,7 +680,8 @@ def _extract_approval_number(lines: list[OcrLine]) -> str:
                 and (m.group(1) or not field.strip(_APPROVAL_SEPARATORS))
                 and idx + 1 < len(lines)
             ):
-                digits = _approval_digits(_approval_cell_below(line, m.start(), m.start(2), lines[idx + 1]))
+                cell, is_table = _approval_cell_below(line, m.start(), m.start(2), lines[idx + 1])
+                digits = _approval_digits(cell, skip_spill=is_table)
             if 6 <= len(digits) <= 12:
                 return digits
     return ""

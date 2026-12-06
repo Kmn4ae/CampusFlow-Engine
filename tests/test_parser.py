@@ -615,6 +615,19 @@ class TestReceiptFormatGate(unittest.TestCase):
               row(30, ("540912", 0), ("******", 130), ("일시불", 300))], ""),
             ([row(0, ("할부", 0), ("승인번호", 200)),
               row(30, ("일시불", 0), ("2026-12-03", 200))], ""),
+            # A long date/time under 승인일시 spills into the approval column (left-aligned thermal print)
+            ([row(0, ("승인일시", 0), ("승인번호", 252)),
+              row(30, ("2026/12/03", 0), ("14:22:01", 132), ("30012345", 252))], "30012345"),
+            ([row(0, ("승인일시", 0), ("승인번호", 252)),
+              row(30, ("2026/12/03 14:22:01", 0), ("30012345", 252))], "30012345"),
+            # Trailing values on the same line are never glued onto the number
+            ([row(0, ("승인번호", 0), ("30012345", 200), ("12/03", 400), ("14:22", 520))], "30012345"),
+            ([row(0, ("승인번호", 0), ("30012345", 200), ("59,200원", 400))], "30012345"),
+            ([row(0, ("승인번호", 0), ("30012345", 200), ("00", 400), ("개월", 460))], "30012345"),
+            # Other mask characters and phone numbers
+            ([row(0, ("승인", 0), ("5409-12##-####-3456", 100))], ""),
+            ([row(0, ("승인번호", 0), ("5409-12XX-XXXX-3456", 200))], ""),
+            ([row(0, ("승인:", 0)), row(30, ("02-1234-5678", 0))], ""),
         ]
         for lines, expected in cases:
             self.assertEqual(_extract_approval_number(lines), expected, [ln.text for ln in lines])
