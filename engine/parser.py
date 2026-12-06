@@ -522,11 +522,17 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
 # Rarer misreads of 승 (증인번호, 송인번호) and a dropped 승 ("[ 인 번호]") count only with 번호 spelled
 # out, and the dropped form only right after an opening bracket: bare 송인 / 보증인 (a name, a
 # guarantor) and 개인번호 / 법인번호 / 회원번호 never become the label.
-_APPROVAL_RE = re.compile(
-    r"(?:[승숭]\s*인\s*(?P<num>[번빈]\s*[호효]|[Nn]\s*[Oo0])?"
+# Defined once: the same label shapes start a match and end the field of the label before it, so a
+# new label form can never be swallowed by an earlier 승인금액 / 승인일시 on the same line.
+_APPROVAL_LABEL = (
+    r"[승숭]\s*인\s*(?P<num>[번빈]\s*[호효]|[Nn]\s*[Oo0])?"
     r"|[증송]\s*인\s*(?P<num_misread>[번빈]\s*[호효])"
-    r"|(?<=[\[【(])\s*인\s*(?P<num_dropped>[번빈]\s*[호효]))"
-    r"\s*(?:\([^)]{0,6}\))?\s*[\]\)】>]?(?P<field>.*?)(?=[승숭]\s*인|$)"
+    r"|(?<=[\[【(])\s*인\s*(?P<num_dropped>[번빈]\s*[호효])"
+)
+_APPROVAL_RE = re.compile(
+    "(?:" + _APPROVAL_LABEL + ")"
+    + r"\s*(?:\([^)]{0,6}\))?\s*[\]\)】>]?(?P<field>.*?)"
+    + "(?=(?:" + re.sub(r"\(\?P<\w+>", "(?:", _APPROVAL_LABEL) + ")|$)"
 )
 # A calendar date or a time on the same line ends the approval field, so its digits are not taken.
 # A date is recognised by a real year/month/day (2026-12-03), so separators inside the number itself
