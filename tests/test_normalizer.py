@@ -138,10 +138,30 @@ class TestReceiptNormalizer(unittest.TestCase):
         self.normalizer.learn(
             ReceiptData(merchant_name="샘플식당", raw_merchant_name="샘플식딩", business_number=biz)
         )
-        self.assertEqual([m.canonical_name for m in self.store.list_merchants(biz)], ["샘플식당"])
         r = ReceiptData(merchant_name="샘플식딩", merchant_confidence=0.7, business_number=biz)
         self.normalizer.normalize(r)
-        self.assertEqual(r.merchant_name, "샘플식당")
+        self.assertEqual(r.merchant_name, "샘플식당")  # the newer correction outranks the saved typo
+        # Nothing was deleted: confirming 샘플식딩 again makes it the latest decision
+        self.normalizer.learn(ReceiptData(merchant_name="샘플식딩", business_number=biz))
+        r = ReceiptData(merchant_name="샘플식딩", merchant_confidence=0.7, business_number=biz)
+        self.normalizer.normalize(r)
+        self.assertEqual(r.merchant_name, "샘플식딩")
+
+    def test_one_correction_does_not_erase_a_branch_confirmed_more_often(self) -> None:
+        biz = "206-86-50913"
+        for _ in range(2):
+            self.normalizer.learn(ReceiptData(merchant_name="이마트 청주점", business_number=biz))
+        self.normalizer.learn(ReceiptData(merchant_name="이마트 충주점", business_number=biz))
+        # A 충주점 receipt misread as 청주점, corrected once
+        self.normalizer.learn(
+            ReceiptData(merchant_name="이마트 충주점", raw_merchant_name="이마트 청주점", business_number=biz)
+        )
+        self.assertEqual(
+            sorted(m.canonical_name for m in self.store.list_merchants(biz)), ["이마트 청주점", "이마트 충주점"]
+        )
+        r = ReceiptData(merchant_name="이마트 청주점", merchant_confidence=0.7, business_number=biz)
+        self.normalizer.normalize(r)
+        self.assertEqual((r.merchant_name, r.suggested_merchant_name), ("이마트 청주점", ""))
 
     def test_legacy_merchant_table_migration_is_all_or_nothing(self) -> None:
         import os

@@ -1,6 +1,7 @@
+from datetime import datetime, timezone
 import re
 
-from .catalog import CatalogItemEntry, CatalogStore
+from .catalog import AliasEntry, CatalogItemEntry, CatalogStore, MerchantEntry
 from .schemas import LineItem, ReceiptData
 
 _CHOSEONG = (
@@ -111,6 +112,27 @@ def _price_relation(a: int | None, b: int | None) -> tuple[bool, float]:
     if ratio <= 0.15:
         return False, 0.08
     return False, 0.0
+
+
+def _iso_time(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _correction_overrides(alias: AliasEntry | None, store: MerchantEntry, known: list[str]) -> bool:
+    """Whether a reviewer correction (alias raw -> another known store) outranks a store of the same name.
+
+    The latest decision wins, unless the store was confirmed more often than the correction was made:
+    a typo saved once and later corrected gives way, while a branch confirmed again and again keeps
+    its name when one of its receipts turns out to be another branch misread. Nothing is deleted;
+    confirming the store again makes it newer and restores it."""
+    if alias is None or alias.canonical_name == store.canonical_name or alias.canonical_name not in known:
+        return False
+    newer = _iso_time(alias.updated_at) > _iso_time(store.updated_at)
+    return newer and alias.confirm_count >= store.confirm_count
 
 
 class ReceiptNormalizer:
@@ -263,11 +285,13 @@ class ReceiptNormalizer:
         name = receipt.merchant_name
         if not name:
             return
-        known = [m.canonical_name for m in self.store.list_merchants(biz)] if biz else []
-        if any(_clean_for_match(k) == _clean_for_match(name) for k in known):
-            return  # already a known store, exactly as read
-        candidates = list(known)
+        merchants = self.store.list_merchants(biz) if biz else []
+        known = [m.canonical_name for m in merchants]
         m_alias = self.store.find_alias(biz, name)
+        exact = next((m for m in merchants if _clean_for_match(m.canonical_name) == _clean_for_match(name)), None)
+        if exact is not None and not _correction_overrides(m_alias, exact, known):
+            return  # already a known store, exactly as read
+        candidates = [k for k in known if exact is None or k != exact.canonical_name]
         # Merchant and item aliases share one table: with a business number, trust only an alias
         # that points at one of this business's known stores.
         if m_alias is not None and (not biz or m_alias.canonical_name in known):
@@ -310,10 +334,6 @@ class ReceiptNormalizer:
             and self._is_merchant_typo(raw_merchant, merchant_clean)
         ):
             self.store.upsert_alias(biz_key, raw_merchant, merchant_clean)
-            # The reviewer just said the raw name was a misread: drop it if it had been saved as a
-            # store, or it would stay an exact match and block the correction (as for items below)
-            if biz_key:
-                self.store.delete_merchant(biz_key, raw_merchant)
 
         for item in receipt.items:
             name = item.name.strip()

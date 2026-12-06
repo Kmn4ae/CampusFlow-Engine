@@ -42,8 +42,6 @@ class CatalogStore(Protocol):
 
     def upsert_merchant(self, business_number: str, canonical_name: str) -> None: ...
 
-    def delete_merchant(self, business_number: str, canonical_name: str) -> None: ...
-
     def find_by_barcode(self, barcode: str) -> CatalogItemEntry | None: ...
 
     def list_merchant_items(self, business_number: str) -> list[CatalogItemEntry]: ...
@@ -72,7 +70,8 @@ class CatalogStore(Protocol):
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    # Microseconds: which reviewer decision came last is decided by these timestamps
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 _MERCHANTS_DDL = """
@@ -203,17 +202,6 @@ class SQLiteCatalogStore:
                 DO UPDATE SET confirm_count = confirm_count + 1, updated_at = excluded.updated_at
                 """,
                 (biz, name, _utc_now_iso()),
-            )
-
-    def delete_merchant(self, business_number: str, canonical_name: str) -> None:
-        biz = business_number.strip()
-        name = canonical_name.strip()
-        if not biz or not name:
-            return
-        with self._conn:
-            self._conn.execute(
-                "DELETE FROM catalog_merchants WHERE business_number = ? AND canonical_name = ?",
-                (biz, name),
             )
 
     def find_by_barcode(self, barcode: str) -> CatalogItemEntry | None:
