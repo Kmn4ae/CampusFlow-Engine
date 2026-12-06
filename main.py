@@ -173,6 +173,12 @@ class ReceiptReviewApp:
             self.meta_entries[key] = entry
         self.merchant_hint_label = tk.Label(meta_frame, text="", fg="#047857", anchor="w")
         self.merchant_hint_label.grid(row=0, column=2, padx=6, sticky="w")
+        # A known store under this business number, offered but never applied automatically
+        self.merchant_suggest_button = tk.Button(
+            meta_frame, text="", fg="#1D4ED8", command=self._apply_merchant_suggestion
+        )
+        self.merchant_suggest_button.grid(row=0, column=3, padx=2, sticky="w")
+        self.merchant_suggest_button.grid_remove()
         meta_frame.columnconfigure(1, weight=1)
 
         # Live arithmetic summary strip
@@ -463,6 +469,14 @@ class ReceiptReviewApp:
                 fg="#B91C1C",
             )
 
+    def _apply_merchant_suggestion(self) -> None:
+        suggestion = self.current_receipt.suggested_merchant_name if self.current_receipt else ""
+        if suggestion:
+            entry = self.meta_entries["merchant_name"]
+            entry.delete(0, tk.END)
+            entry.insert(0, suggestion)
+            self.merchant_suggest_button.grid_remove()
+
     def _populate(self, receipt: ReceiptData) -> None:
         values = {
             "merchant_name": receipt.merchant_name,
@@ -486,6 +500,11 @@ class ReceiptReviewApp:
             self.merchant_hint_label.config(text=f"교정←{receipt.raw_merchant_name}")
         else:
             self.merchant_hint_label.config(text="")
+        if receipt.suggested_merchant_name:
+            self.merchant_suggest_button.config(text=f"DB 등록명: {receipt.suggested_merchant_name} (적용)")
+            self.merchant_suggest_button.grid()
+        else:
+            self.merchant_suggest_button.grid_remove()
 
         for row in self.item_rows:
             row.frame.destroy()

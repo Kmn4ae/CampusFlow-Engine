@@ -550,22 +550,32 @@ _APPROVAL_MASK_CHARS = "*＊#Xx"
 _PHONE_RE = re.compile(r"0\d{1,2}-\d{3,4}-\d{4}")
 
 
+_UNIT_WORD_RE = re.compile(r"(?:개월|원|개|회)")
+
+
 def _approval_digits(text: str, *, skip_spill: bool = False) -> str:
-    """Approval number at the start of a field, normalised to digits ("" when there is none).
+    """Approval number at the start of a field, normalised to digits ("" when there is none or when
+    it cannot be told apart from a neighbouring value: a missing number is safer than a wrong one).
 
     An approval number is a run of digits (hyphens allowed inside) that ends at whitespace, Hangul
     text or the end. A run continuing into , : 원 개 is an amount / time / quantity; one continuing
     into a mask (*, #, X) is a masked card number; a 0x-xxxx-xxxx run is a phone number. OCR-split
-    groups (1234 5678) are joined only until the number reaches 6 digits, so trailing values on the
-    same line (12/03, 59,200원, 00 개월) are never glued on. skip_spill lets a table cell skip values
-    that spilled in from the neighbouring column (a long 2026/12/03 14:22:01 under 승인일시)."""
+    groups (1234 5678, 1234 - 5678) are joined up to 6 digits. If another bare digit group then
+    follows (300123 45, 100000 30012345), where the number ends is unknown and nothing is returned,
+    unless that group carries a unit (00 개월). skip_spill lets a table cell skip values that spilled
+    in from the neighbouring column (a long 2026/12/03 14:22:01 under 승인일시)."""
     # Same line: a date or time ends the field. Table cell: the approval column never holds one, so a
     # date/time there is spill from the left column and is dropped instead.
     field = _APPROVAL_STOP_RE.sub(" ", text) if skip_spill else _APPROVAL_STOP_RE.split(text)[0]
-    field = field.lstrip(_APPROVAL_SEPARATORS)
+    words = field.lstrip(_APPROVAL_SEPARATORS).split()
     groups: list[str] = []
-    words = field.split()
-    for i, word in enumerate(words):
+    rest = ""
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if groups and not word.strip("-–—~"):
+            i += 1  # a lone separator between OCR-split groups
+            continue
         run_m = re.match(r"\d[\d-]*", word)
         run = run_m.group(0).rstrip("-") if run_m else ""
         rest = word[run_m.end():] if run_m else word
@@ -583,20 +593,29 @@ def _approval_digits(text: str, *, skip_spill: bool = False) -> str:
             if groups:
                 break
             if skip_spill and "승인" not in word:
+                i += 1
                 continue
             return ""
         if groups and rest:
             break  # only bare digit groups continue an OCR-split number
         groups.append(digits)
+        i += 1
         if rest or len("".join(groups)) >= 6:
-            # 540912 ****** 3456 / 540912 - ******: a mask after the number (past any lone
-            # separators) means it is the visible prefix of a card number
-            following = "" if rest else next((w for w in words[i + 1 :] if w.strip("-–—~")), "")
-            if following[:1] and following[0] in _APPROVAL_MASK_CHARS:
-                return ""
             break
     joined = "".join(groups)
-    return joined if 6 <= len(joined) <= 12 else ""
+    if not 6 <= len(joined) <= 12:
+        return ""
+    if not rest:  # the number ended at whitespace: check what follows it
+        following = [w for w in words[i:] if w.strip("-–—~")]
+        nxt = following[0].lstrip("-–—~") if following else ""
+        if nxt[:1] and nxt[0] in _APPROVAL_MASK_CHARS:
+            return ""  # 540912 ****** 3456 / 540912 -******: the visible prefix of a card number
+        if re.fullmatch(r"\d[\d-]*", nxt):
+            after = following[1] if len(following) > 1 else ""
+            # 00 개월 / 14 : 22 / 12 . 03 are separate values; another bare number is not telling
+            if not (_UNIT_WORD_RE.match(after) or after[:1] in tuple(":./")):
+                return ""  # where the approval number ends is unknown
+    return joined
 
 
 def _token_spans(line: OcrLine) -> list[tuple[int, int, float, float]]:
@@ -665,7 +684,7 @@ def _approval_cell_below(
         if prev_in and not inside and not w.group(0).strip("-–—~"):
             cell.append(w.group(0))  # a lone separator inside a card number: keep following it
             continue
-        if inside or (prev_in and w.group(0)[0] in _APPROVAL_MASK_CHARS):
+        if inside or (prev_in and w.group(0).lstrip("-–—~")[:1] in tuple(_APPROVAL_MASK_CHARS)):
             cell.append(w.group(0))
         prev_in = inside
     return " ".join(cell), True
@@ -951,6 +970,8 @@ class ReceiptParser:
             return data
 
         data.merchant_name, merchant_conf = _extract_merchant_name(lines)
+        if data.merchant_name:
+            data.merchant_confidence = merchant_conf
         data.approval_number = _extract_approval_number(lines)
         data.representative = _extract_representative(lines)
         field_confidences: list[float] = []

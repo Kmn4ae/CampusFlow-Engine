@@ -1,12 +1,15 @@
 -- Reference schema applied to Supabase project (Campusflow Engineering)
 -- Mirrors public.catalog_merchants, public.catalog_items, public.receipts, public.receipt_items
 
+-- One business number covers many branches (e.g. 이마트), so a store is keyed by both.
+-- Existing projects: run supabase/migrations/20261206_catalog_merchants_branches.sql once.
 create table if not exists public.catalog_merchants (
-    business_number text primary key,
+    business_number text not null,
     canonical_name text not null,
     confirm_count integer not null default 1 check (confirm_count > 0),
     created_at timestamptz not null default now(),
-    updated_at timestamptz not null default now()
+    updated_at timestamptz not null default now(),
+    primary key (business_number, canonical_name)
 );
 
 create table if not exists public.catalog_items (

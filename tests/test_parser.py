@@ -555,7 +555,15 @@ class TestReceiptFormatGate(unittest.TestCase):
             ("승인", "30012345"): "30012345",
             ("승인금액 59,200 승인번호 30012345",): "30012345",
             ("승인:", "30012345"): "30012345",
+            ("승인번호 1234 - 5678",): "12345678",  # OCR-split around a lone hyphen
+            ("승인번호 30012345 00 개월",): "30012345",  # a trailing value with a unit
+            ("승인번호 30012345 일시불",): "30012345",
+            ("승인번호 30012345 14 : 22",): "30012345",  # a time OCR split apart
+            # Where the number ends is unknown: left empty rather than stored truncated
+            ("승인번호 300123 45",): "",
+            ("승인번호 30012345 100000",): "",
             # Not approval numbers
+            ("승인번호 540912 -****** 3456",): "",  # mask attached to a hyphen
             ("승인번호", "5409-12**-****-3456"): "",  # masked card number
             ("승인번호", "540912 ****** 3456"): "",
             ("승인번호", "승인일시 20261203"): "",  # another labelled row

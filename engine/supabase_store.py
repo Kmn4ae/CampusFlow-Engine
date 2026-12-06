@@ -232,34 +232,42 @@ class SupabaseCatalogStore(_PostgrestBase):
     """Supabase-backed CatalogStore implementation (implements engine.catalog.CatalogStore)."""
 
     def get_merchant(self, business_number: str) -> MerchantEntry | None:
+        """The most-confirmed store name for this business number (one of possibly many branches)."""
+        merchants = self.list_merchants(business_number)
+        return merchants[0] if merchants else None
+
+    def list_merchants(self, business_number: str) -> list[MerchantEntry]:
+        """Every store name confirmed under this business number, most confirmed first."""
         biz = business_number.strip()
         if not biz:
-            return None
+            return []
         rows = self._get(
             "catalog_merchants",
             {
                 "select": "business_number,canonical_name,confirm_count,updated_at",
                 "business_number": f"eq.{biz}",
-                "limit": "1",
+                "order": "confirm_count.desc,updated_at.desc",
             },
         )
-        if not rows:
-            return None
-        r = rows[0]
-        return MerchantEntry(
-            business_number=str(r["business_number"]),
-            canonical_name=str(r["canonical_name"]),
-            confirm_count=int(r.get("confirm_count", 1)),
-            updated_at=str(r.get("updated_at", "")),
-        )
+        return [
+            MerchantEntry(
+                business_number=str(r["business_number"]),
+                canonical_name=str(r["canonical_name"]),
+                confirm_count=int(r.get("confirm_count", 1)),
+                updated_at=str(r.get("updated_at", "")),
+            )
+            for r in rows
+        ]
 
     def upsert_merchant(self, business_number: str, canonical_name: str) -> None:
+        """Confirm a store name: a new branch is added, an existing one gains a confirmation.
+        Other branches under the same business number are left untouched."""
         biz = business_number.strip()
         name = canonical_name.strip()
         if not biz or not name:
             return
         now = _utc_now_iso()
-        existing = self.get_merchant(biz)
+        existing = next((m for m in self.list_merchants(biz) if m.canonical_name == name), None)
         if existing is None:
             self._post(
                 "catalog_merchants",
@@ -272,15 +280,10 @@ class SupabaseCatalogStore(_PostgrestBase):
                 prefer="return=minimal",
             )
         else:
-            new_count = existing.confirm_count + 1 if existing.canonical_name == name else 1
             self._patch(
                 "catalog_merchants",
-                {"business_number": f"eq.{biz}"},
-                {
-                    "canonical_name": name,
-                    "confirm_count": new_count,
-                    "updated_at": now,
-                },
+                {"business_number": f"eq.{biz}", "canonical_name": f"eq.{name}"},
+                {"confirm_count": existing.confirm_count + 1, "updated_at": now},
             )
 
     def find_by_barcode(self, barcode: str) -> CatalogItemEntry | None:

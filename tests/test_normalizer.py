@@ -38,6 +38,7 @@ class TestReceiptNormalizer(unittest.TestCase):
 
         noisy = ReceiptData(
             merchant_name="샘플마드 본점",
+            merchant_confidence=0.72,  # a poorly read line: the typo is corrected
             business_number="220-81-62517",
             items=[
                 LineItem(
@@ -56,19 +57,50 @@ class TestReceiptNormalizer(unittest.TestCase):
         self.assertEqual(noisy.items[0].match_score, 1.0)
         self.assertEqual(noisy.items[0].suggested_name, "")
 
-    def test_merchant_name_is_never_taken_from_the_business_number(self) -> None:
-        # One corporate business number covers many branches (e.g. 이마트)
-        self.store.upsert_merchant("206-86-50913", "이마트 충주점")
+    def test_merchant_name_is_kept_as_read_and_catalog_names_are_suggestions(self) -> None:
+        biz = "206-86-50913"  # one corporate business number covers many branches (e.g. 이마트)
+        self.store.upsert_merchant(biz, "이마트 충주점")
 
-        def normalized(name: str) -> str:
-            r = ReceiptData(merchant_name=name, business_number="206-86-50913")
+        def normalized(name: str, conf: float | None) -> tuple[str, str]:
+            r = ReceiptData(merchant_name=name, merchant_confidence=conf, business_number=biz)
             self.normalizer.normalize(r)
-            return r.merchant_name
+            return r.merchant_name, r.suggested_merchant_name
 
-        self.assertEqual(normalized("이마트에브리데이 서초내곡점"), "이마트에브리데이 서초내곡점")
-        self.assertEqual(normalized("이마트 서초점"), "이마트 서초점")
-        self.assertEqual(normalized(""), "")  # a missing name is not filled in
-        self.assertEqual(normalized("이마트충주잠"), "이마트 충주점")  # an OCR typo is still fixed
+        # Read confidently: always kept. A similar known store is only suggested, even one syllable apart
+        self.assertEqual(normalized("이마트 청주점", 0.97), ("이마트 청주점", "이마트 충주점"))
+        self.assertEqual(normalized("이마트 서초점", 0.95), ("이마트 서초점", "이마트 충주점"))
+        self.assertEqual(normalized("이마트충주잠", 0.93), ("이마트충주잠", "이마트 충주점"))
+        # Very different from every known store: no change and no suggestion
+        self.assertEqual(normalized("이마트에브리데이 서초내곡점", 0.98), ("이마트에브리데이 서초내곡점", ""))
+        self.assertEqual(normalized("이마트에브리데이 서초내곡점", 0.6), ("이마트에브리데이 서초내곡점", ""))
+        # Poorly read and near-identical to a known store: an OCR typo, corrected
+        self.assertEqual(normalized("이마트충주잠", 0.71), ("이마트 충주점", ""))
+        # Poorly read but only loosely similar: suggestion only
+        self.assertEqual(normalized("이마트 서초점", 0.71), ("이마트 서초점", "이마트 충주점"))
+        # Unknown confidence (not read by OCR): never replaced
+        self.assertEqual(normalized("이마트충주잠", None), ("이마트충주잠", "이마트 충주점"))
+        # A missing name is not filled in
+        self.assertEqual(normalized("", 0.5), ("", ""))
+
+    def test_confirming_a_new_branch_adds_it_without_replacing_others(self) -> None:
+        biz = "206-86-50913"
+        self.normalizer.learn(ReceiptData(merchant_name="이마트 충주점", business_number=biz))
+        self.normalizer.learn(ReceiptData(merchant_name="이마트에브리데이 서초내곡점", business_number=biz))
+        names = sorted(m.canonical_name for m in self.store.list_merchants(biz))
+        self.assertEqual(names, ["이마트 충주점", "이마트에브리데이 서초내곡점"])
+        # Each branch read again stays itself
+        for name in names:
+            r = ReceiptData(merchant_name=name, merchant_confidence=0.95, business_number=biz)
+            self.normalizer.normalize(r)
+            self.assertEqual((r.merchant_name, r.suggested_merchant_name), (name, ""))
+
+    def test_item_alias_is_not_used_as_a_store_name(self) -> None:
+        biz = "220-81-62517"
+        self.store.upsert_merchant(biz, "샘플식당")
+        self.store.upsert_alias(biz, "샘플식딩", "샘플식딩볶음밥")  # an item correction, same raw text
+        r = ReceiptData(merchant_name="샘플식딩", merchant_confidence=0.7, business_number=biz)
+        self.normalizer.normalize(r)
+        self.assertNotEqual(r.merchant_name, "샘플식딩볶음밥")
 
     def test_merchant_alias_is_learned_only_for_typos(self) -> None:
         # A name the old logic had swapped in must not become a replayed alias
@@ -224,6 +256,7 @@ class TestReceiptNormalizer(unittest.TestCase):
         # 3. Re-scanning the same noisy OCR output hits Tier 0 alias with 100% precision
         rescan = ReceiptData(
             merchant_name="샘플식딩",
+            merchant_confidence=0.75,
             business_number="220-81-62517",
             items=[LineItem(name="쪽비빔만두", quantity=1, unit_price=12000, amount=12000)],
         )

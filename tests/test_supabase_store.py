@@ -30,7 +30,7 @@ class _FakeResponse:
 class _FakeHttpClient:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
-        self.merchants: dict[str, dict[str, Any]] = {}
+        self.merchants: dict[tuple[str, str], dict[str, Any]] = {}
         self.items: list[dict[str, Any]] = []
         self.aliases: list[dict[str, Any]] = []
         self.receipts: list[dict[str, Any]] = []
@@ -42,8 +42,9 @@ class _FakeHttpClient:
         self.calls.append(("GET", path, params))
         if path == "/catalog_merchants":
             biz = params.get("business_number", "").removeprefix("eq.")
-            row = self.merchants.get(biz)
-            return _FakeResponse([row] if row else [])
+            rows = [r for (b, _), r in self.merchants.items() if b == biz]
+            rows.sort(key=lambda r: (-r["confirm_count"], r["updated_at"]))
+            return _FakeResponse(rows)
         if path == "/catalog_items":
             rows = list(self.items)
             if "barcode" in params:
@@ -102,7 +103,9 @@ class _FakeHttpClient:
             self.objects[path] = (content or b"", dict(headers))
             return _FakeResponse({"Key": path.removeprefix("/object/")})
         if path == "/catalog_merchants":
-            self.merchants[json["business_number"]] = dict(json)
+            key = (json["business_number"], json["canonical_name"])
+            assert key not in self.merchants, "duplicate primary key"
+            self.merchants[key] = dict(json)
             return _FakeResponse([json])
         if path == "/catalog_items":
             row = dict(json)
@@ -135,9 +138,9 @@ class _FakeHttpClient:
         params = params or {}
         self.calls.append(("PATCH", path, {"params": params, "json": json}))
         if path == "/catalog_merchants":
-            biz = params["business_number"].removeprefix("eq.")
-            self.merchants[biz].update(json)
-            return _FakeResponse([self.merchants[biz]])
+            key = (params["business_number"].removeprefix("eq."), params["canonical_name"].removeprefix("eq."))
+            self.merchants[key].update(json)
+            return _FakeResponse([self.merchants[key]])
         if path == "/catalog_items":
             item_id = int(params["id"].removeprefix("eq."))
             for r in self.items:
@@ -192,6 +195,10 @@ class TestSupabaseStore(unittest.TestCase):
         assert m is not None
         self.assertEqual(m.canonical_name, "샘플스토어")
         self.assertEqual(m.confirm_count, 2)
+        # Another branch under the same business number is added, not written over the first
+        store.upsert_merchant("220-81-62517", "샘플스토어 2호점")
+        names = [(e.canonical_name, e.confirm_count) for e in store.list_merchants("220-81-62517")]
+        self.assertEqual(names, [("샘플스토어", 2), ("샘플스토어 2호점", 1)])
 
         store.upsert_item(
             business_number="220-81-62517",

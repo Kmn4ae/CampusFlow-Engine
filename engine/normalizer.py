@@ -125,9 +125,11 @@ class ReceiptNormalizer:
         global_auto_threshold: float = 0.88,
         global_suggest_threshold: float = 0.75,
         merchant_typo_threshold: float = 0.9,
+        merchant_keep_confidence: float = 0.9,
     ) -> None:
         self.store = store
         self.merchant_typo_threshold = merchant_typo_threshold
+        self.merchant_keep_confidence = merchant_keep_confidence
         self.auto_apply_threshold = auto_apply_threshold
         self.suggest_threshold = suggest_threshold
         self.global_auto_threshold = global_auto_threshold
@@ -139,26 +141,8 @@ class ReceiptNormalizer:
         if not receipt.raw_merchant_name:
             receipt.raw_merchant_name = receipt.merchant_name
 
-        # 1. Merchant name: fix OCR typos only, never fill or swap the name from the business number.
-        #    One number can cover many branches (e.g. 이마트), so a learned name is applied only when
-        #    it is a near-identical spelling of what was read; a missing name stays missing.
-        merchant = self.store.get_merchant(biz) if biz and receipt.merchant_name else None
-        exact = merchant is not None and _clean_for_match(merchant.canonical_name) == _clean_for_match(
-            receipt.merchant_name
-        )
-        # A name that already matches the merchant record is correct as read; a stale alias
-        # (e.g. 이마트 청주점 -> 이마트 충주점) must not override it.
-        if receipt.merchant_name and not exact:
-            candidates: list[str] = []
-            m_alias = self.store.find_alias(biz, receipt.merchant_name)
-            if m_alias is not None:
-                candidates.append(m_alias.canonical_name)
-            if merchant is not None:
-                candidates.append(merchant.canonical_name)
-            for cand in candidates:
-                if cand and self._is_merchant_typo(receipt.merchant_name, cand):
-                    receipt.merchant_name = cand
-                    break
+        # 1. Merchant name
+        self._normalize_merchant(receipt, biz)
 
         merchant_items = self.store.list_merchant_items(biz) if biz else []
         global_items = self.store.list_global_items(min_confirm_count=2)
@@ -267,6 +251,39 @@ class ReceiptNormalizer:
             if sim >= self.global_suggest_threshold:
                 item.suggested_name = entry.canonical_name
                 item.match_score = round(sim, 3)
+
+    def _normalize_merchant(self, receipt: ReceiptData, biz: str) -> None:
+        """Keep the store name as read; a catalog name is a suggestion, never a substitute.
+
+        One business number covers many branches (e.g. 이마트), so a confidently read name that is not
+        in the catalog is a new branch, not a misread of a known one. Only a poorly read line
+        (confidence < merchant_keep_confidence) whose spelling is near-identical to a known store
+        (an OCR typo such as 이마트충주잠) is corrected. Otherwise a similar known name is offered in
+        suggested_merchant_name, and a very different one is ignored. A missing name is never filled."""
+        name = receipt.merchant_name
+        if not name:
+            return
+        known = [m.canonical_name for m in self.store.list_merchants(biz)] if biz else []
+        if any(_clean_for_match(k) == _clean_for_match(name) for k in known):
+            return  # already a known store, exactly as read
+        candidates = list(known)
+        m_alias = self.store.find_alias(biz, name)
+        # Merchant and item aliases share one table: with a business number, trust only an alias
+        # that points at one of this business's known stores.
+        if m_alias is not None and (not biz or m_alias.canonical_name in known):
+            candidates.insert(0, m_alias.canonical_name)
+        best, best_sim = "", 0.0
+        for cand in candidates:
+            sim = jamo_similarity(_clean_for_match(name), _clean_for_match(cand))
+            if sim > best_sim:
+                best, best_sim = cand, sim
+        if not best:
+            return
+        conf = receipt.merchant_confidence
+        if best_sim >= self.merchant_typo_threshold and conf is not None and conf < self.merchant_keep_confidence:
+            receipt.merchant_name = best
+        elif best_sim >= self.suggest_threshold:
+            receipt.suggested_merchant_name = best
 
     def _is_merchant_typo(self, read: str, canonical: str) -> bool:
         """True when two store names differ only by an OCR-sized typo (not a different branch)."""
