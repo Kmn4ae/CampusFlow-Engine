@@ -147,6 +147,17 @@ class TestReceiptNormalizer(unittest.TestCase):
         self.normalizer.normalize(r)
         self.assertEqual(r.merchant_name, "샘플식딩")
 
+    def test_an_overriding_correction_keeps_its_own_target(self) -> None:
+        biz = "220-81-62517"
+        self.normalizer.learn(ReceiptData(merchant_name="Cafe12345678900", business_number=biz))
+        self.normalizer.learn(ReceiptData(merchant_name="Cafe1234567890", business_number=biz))
+        self.normalizer.learn(
+            ReceiptData(merchant_name="Cafe123456789X", raw_merchant_name="Cafe1234567890", business_number=biz)
+        )
+        r = ReceiptData(merchant_name="Cafe1234567890", merchant_confidence=0.7, business_number=biz)
+        self.normalizer.normalize(r)
+        self.assertEqual(r.merchant_name, "Cafe123456789X")  # not the closer-spelled Cafe12345678900
+
     def test_one_correction_does_not_erase_a_branch_confirmed_more_often(self) -> None:
         biz = "206-86-50913"
         for _ in range(2):

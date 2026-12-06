@@ -289,13 +289,18 @@ class ReceiptNormalizer:
         known = [m.canonical_name for m in merchants]
         m_alias = self.store.find_alias(biz, name)
         exact = next((m for m in merchants if _clean_for_match(m.canonical_name) == _clean_for_match(name)), None)
-        if exact is not None and not _correction_overrides(m_alias, exact, known):
-            return  # already a known store, exactly as read
-        candidates = [k for k in known if exact is None or k != exact.canonical_name]
-        # Merchant and item aliases share one table: with a business number, trust only an alias
-        # that points at one of this business's known stores.
-        if m_alias is not None and (not biz or m_alias.canonical_name in known):
-            candidates.insert(0, m_alias.canonical_name)
+        if exact is not None:
+            if not _correction_overrides(m_alias, exact, known):
+                return  # already a known store, exactly as read
+            assert m_alias is not None
+            # The reviewer's correction decides the target, not whichever branch spells closest
+            candidates = [m_alias.canonical_name]
+        else:
+            candidates = list(known)
+            # Merchant and item aliases share one table: with a business number, trust only an alias
+            # that points at one of this business's known stores.
+            if m_alias is not None and (not biz or m_alias.canonical_name in known):
+                candidates.insert(0, m_alias.canonical_name)
         best, best_sim = "", 0.0
         for cand in candidates:
             sim = jamo_similarity(_clean_for_match(name), _clean_for_match(cand))
