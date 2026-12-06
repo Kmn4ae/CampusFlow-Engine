@@ -773,3 +773,15 @@ class TestReceiptFormatGate(unittest.TestCase):
         self.assertEqual(r.merchant_name, "샘플의원")
         assert r.validation is not None
         self.assertEqual(r.validation.format_status, "pass")
+
+        # Empty item list with a garbled 0 total must never be marked balanced
+        zero_empty = self._parse(
+            [
+                "샘플의원",
+                "220-81-62517",
+                "합계: 0원",
+                "승인No: 75100652",
+            ]
+        )
+        assert zero_empty.validation is not None
+        self.assertFalse(zero_empty.validation.is_balanced)

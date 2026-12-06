@@ -1557,7 +1557,8 @@ class ReceiptParser:
             expected_total = data.subtotal + (data.tax or 0)
 
         diff = (expected_total - items_sum) if expected_total is not None else 0
-        is_balanced = expected_total is not None and diff == 0
+        # An empty item list with a garbled 0 total is never "balanced"
+        is_balanced = bool(data.items) and expected_total is not None and diff == 0
 
         # 1. Business registration number NTS checksum check
         biz_valid: bool | None = None
