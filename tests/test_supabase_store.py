@@ -550,6 +550,19 @@ class TestSupabaseStore(unittest.TestCase):
         remaining_names = [e.canonical_name for e in c_store.list_merchant_items("220-81-62517")]
         self.assertEqual(remaining_names, ["쫄비빔만두"])
 
+        # Re-scanned without a representative (OCR missed it) and saved again: the confirmed value stays
+        rescan = ReceiptData(
+            merchant_name="샘플식당",
+            business_number="220-81-62517",
+            transaction_date="2026-12-04 12:00",
+            total_amount=12000,
+            items=[LineItem(name="쫄비빔만두", quantity=1, unit_price=12000, amount=12000)],
+            file_hash=fhash,
+        )
+        eng.learn(rescan, source_filename="meal.jpg", update_if_duplicate=True)
+        self.assertEqual(fake.receipts[0]["representative"], "김철수")
+        self.assertEqual(fake.receipts[0]["approval_number"], "30012345")
+
 
 if __name__ == "__main__":
     unittest.main()

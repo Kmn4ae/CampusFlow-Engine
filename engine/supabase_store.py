@@ -603,8 +603,6 @@ class SupabaseReceiptStore(_PostgrestBase):
         patch_payload: dict[str, Any] = {
             "merchant_name": receipt.merchant_name,
             "business_number": receipt.business_number,
-            "representative": receipt.representative.strip(),
-            "approval_number": receipt.approval_number.strip(),
             "transaction_date": receipt.transaction_date,
             "receipt_fingerprint": fp,
             "subtotal": receipt.subtotal,
@@ -615,6 +613,12 @@ class SupabaseReceiptStore(_PostgrestBase):
             "tax_consistent": tax_consistent,
             "updated_at": _utc_now_iso(),
         }
+        # A re-scan often misses these (many receipts print no representative): a blank never
+        # overwrites a value already confirmed on this receipt
+        for key in ("representative", "approval_number"):
+            value = getattr(receipt, key).strip()
+            if value:
+                patch_payload[key] = value
         if source_filename is not None and source_filename.strip():
             patch_payload["source_filename"] = source_filename.strip()
         if image_path is not None and image_path.strip():

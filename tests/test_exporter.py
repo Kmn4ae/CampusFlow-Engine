@@ -64,6 +64,26 @@ class TestExcelExporter(unittest.TestCase):
         self.assertEqual(summary_rows[1][1:6], ["샘플카페", "220-81-62517", "홍길동", "00501694", "2026-12-06 14:30:00"])
         self.assertEqual(item_rows[1][2], "아메리카노")
 
+    def test_text_that_looks_like_a_formula_stays_text(self) -> None:
+        receipt = ReceiptData(
+            merchant_name='=HYPERLINK("http://example.com","상호")',
+            business_number="220-81-62517",
+            representative="=1+2",
+            approval_number="00501694",
+            total_amount=5000,
+            items=[LineItem(name="=SUM(1,2)", quantity=1, unit_price=5000, amount=5000, barcode="0880100000001")],
+        )
+        xlsx = export_excel([receipt])
+        with zipfile.ZipFile(BytesIO(xlsx)) as zf:
+            for sheet in ("xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml"):
+                self.assertNotIn(b"<f>", zf.read(sheet), sheet)
+        summary_rows = _read_sheet_rows(xlsx, "xl/worksheets/sheet1.xml")
+        item_rows = _read_sheet_rows(xlsx, "xl/worksheets/sheet2.xml")
+        self.assertEqual(summary_rows[1][1], '=HYPERLINK("http://example.com","상호")')
+        self.assertEqual(summary_rows[1][3:5], ["=1+2", "00501694"])
+        self.assertEqual(item_rows[1][2:4], ["=SUM(1,2)", "0880100000001"])
+        self.assertIn("5000", summary_rows[1])  # numbers stay numbers
+
 
 if __name__ == "__main__":
     unittest.main()

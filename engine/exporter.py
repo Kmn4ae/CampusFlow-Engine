@@ -20,7 +20,9 @@ def export_excel(
     writes to disk if ``output_path`` is provided.
     """
     buffer = BytesIO()
-    workbook = xlsxwriter.Workbook(buffer, {"in_memory": True})
+    # OCR and operator text (store, representative, item names) is data: "=..." must stay text, never
+    # become a formula that runs when the recipient opens the workbook
+    workbook = xlsxwriter.Workbook(buffer, {"in_memory": True, "strings_to_formulas": False})
 
     header_fmt = workbook.add_format({"bold": True, "bg_color": "#EEF2F7", "border": 1})
     money_fmt = workbook.add_format({"num_format": "#,##0"})
