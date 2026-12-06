@@ -295,12 +295,12 @@ class ReceiptNormalizer:
             assert m_alias is not None
             # The reviewer's correction decides the target, not whichever branch spells closest
             candidates = [m_alias.canonical_name]
+        # Merchant and item aliases share one table: with a business number, trust only an alias
+        # that points at one of this business's known stores.
+        elif m_alias is not None and (not biz or m_alias.canonical_name in known):
+            candidates = [m_alias.canonical_name]  # a reviewer's correction outranks a closer spelling
         else:
             candidates = list(known)
-            # Merchant and item aliases share one table: with a business number, trust only an alias
-            # that points at one of this business's known stores.
-            if m_alias is not None and (not biz or m_alias.canonical_name in known):
-                candidates.insert(0, m_alias.canonical_name)
         best, best_sim = "", 0.0
         for cand in candidates:
             sim = jamo_similarity(_clean_for_match(name), _clean_for_match(cand))

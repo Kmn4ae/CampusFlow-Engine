@@ -50,7 +50,9 @@ class _FakeHttpClient:
             if "canonical_name" in params:
                 name = params["canonical_name"].removeprefix("eq.")
                 rows = [r for r in rows if r["canonical_name"] == name]
-            rows.sort(key=lambda r: (-r["confirm_count"], r["updated_at"]))
+            # Same order as the real query: confirm_count.desc,updated_at.desc
+            rows.sort(key=lambda r: r["updated_at"], reverse=True)
+            rows.sort(key=lambda r: r["confirm_count"], reverse=True)
             return _FakeResponse(rows)
         if path == "/catalog_items":
             rows = list(self.items)

@@ -556,6 +556,12 @@ class TestReceiptFormatGate(unittest.TestCase):
             ("승인금액 59,200 승인번호 30012345",): "30012345",
             ("승인:", "30012345"): "30012345",
             ("승인번호 1234 - 5678",): "12345678",  # OCR-split around a lone hyphen
+            # Real card receipts: 승 misread as 증 / dropped, and a bracketed suffix after the number
+            ("증인번호41272214(0) 승인금액14,000",): "41272214",
+            ("증인번호 30037044",): "30037044",
+            ("[ 인 번호] 58462121일시불",): "58462121",
+            ("송인번호 30037044",): "30037044",
+            ("승인번호 41272214(0)",): "41272214",
             ("승인번호 30012345 00 개월",): "30012345",  # a trailing value with a unit
             ("승인번호 30012345 일시불",): "30012345",
             ("승인번호 30012345 14 : 22",): "30012345",  # a time OCR split apart
@@ -563,6 +569,14 @@ class TestReceiptFormatGate(unittest.TestCase):
             ("승인번호 300123 45",): "",
             ("승인번호 30012345 100000",): "",
             # Not approval numbers
+            ("[개인번호] 12345678",): "",
+            ("[법인번호] 1234567890",): "",
+            ("[회원번호] 12345678",): "",
+            ("[할인번호] 12345678",): "",
+            ("대표자: 송인 1234567",): "",  # a name, not a misread label: 번호 is required for 증/송
+            ("보증인 12345678",): "",
+            ("증인 12345678",): "",
+            ("승인번호 540912(******)",): "",  # masked card number in brackets
             ("승인번호 540912 -****** 3456",): "",  # mask attached to a hyphen
             ("승인번호", "5409-12**-****-3456"): "",  # masked card number
             ("승인번호", "540912 ****** 3456"): "",

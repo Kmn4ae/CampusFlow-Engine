@@ -114,12 +114,12 @@ class TestReceiptNormalizer(unittest.TestCase):
         self.assertIsNone(self.store.find_alias("206-86-50913", "이마트에브리데이 서초내곡점"))
         self.normalizer.learn(
             ReceiptData(
-                merchant_name="리얼펍(송도점)",
-                raw_merchant_name="리얼핍(송도점)",
-                business_number="328-39-00887",
+                merchant_name="샘플식당(강남점)",
+                raw_merchant_name="샘플식딩(강남점)",
+                business_number="220-81-62517",
             )
         )
-        self.assertIsNotNone(self.store.find_alias("328-39-00887", "리얼핍(송도점)"))
+        self.assertIsNotNone(self.store.find_alias("220-81-62517", "샘플식딩(강남점)"))
 
     def test_stale_merchant_alias_does_not_override_an_exact_match(self) -> None:
         biz = "206-86-50913"
@@ -146,6 +146,16 @@ class TestReceiptNormalizer(unittest.TestCase):
         r = ReceiptData(merchant_name="샘플식딩", merchant_confidence=0.7, business_number=biz)
         self.normalizer.normalize(r)
         self.assertEqual(r.merchant_name, "샘플식딩")
+
+    def test_a_correction_outranks_a_closer_spelled_branch(self) -> None:
+        biz = "220-81-62517"
+        self.normalizer.learn(ReceiptData(merchant_name="Cafe12345678900", business_number=biz))
+        self.normalizer.learn(
+            ReceiptData(merchant_name="Cafe123456789X", raw_merchant_name="Cafe1234567890", business_number=biz)
+        )
+        r = ReceiptData(merchant_name="Cafe1234567890", merchant_confidence=0.7, business_number=biz)
+        self.normalizer.normalize(r)
+        self.assertEqual(r.merchant_name, "Cafe123456789X")
 
     def test_an_overriding_correction_keeps_its_own_target(self) -> None:
         biz = "220-81-62517"

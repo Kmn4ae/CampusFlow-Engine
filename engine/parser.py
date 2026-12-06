@@ -519,8 +519,14 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
 
 # 승인번호 / 승인No / 승인 alone, with common OCR misreads (숭인, 빈호, 번효) and a short bracketed note
 # such as 승인번호(카드). Bare "승인" stays safe: 승인금액 / 승인일시 continue with Hangul, not digits.
+# Rarer misreads of 승 (증인번호, 송인번호) and a dropped 승 ("[ 인 번호]") count only with 번호 spelled
+# out, and the dropped form only right after an opening bracket: bare 송인 / 보증인 (a name, a
+# guarantor) and 개인번호 / 법인번호 / 회원번호 never become the label.
 _APPROVAL_RE = re.compile(
-    r"[승숭]\s*인\s*([번빈]\s*[호효]|[Nn]\s*[Oo0])?\s*(?:\([^)]{0,6}\))?\s*[\]\)】>]?(.*?)(?=[승숭]\s*인|$)"
+    r"(?:[승숭]\s*인\s*(?P<num>[번빈]\s*[호효]|[Nn]\s*[Oo0])?"
+    r"|[증송]\s*인\s*(?P<num_misread>[번빈]\s*[호효])"
+    r"|(?<=[\[【(])\s*인\s*(?P<num_dropped>[번빈]\s*[호효]))"
+    r"\s*(?:\([^)]{0,6}\))?\s*[\]\)】>]?(?P<field>.*?)(?=[승숭]\s*인|$)"
 )
 # A calendar date or a time on the same line ends the approval field, so its digits are not taken.
 # A date is recognised by a real year/month/day (2026-12-03), so separators inside the number itself
@@ -580,14 +586,14 @@ def _approval_digits(text: str, *, skip_spill: bool = False) -> str:
         run = run_m.group(0).rstrip("-") if run_m else ""
         rest = word[run_m.end():] if run_m else word
         digits = re.sub(r"\D", "", run)
-        if rest[:1] and rest[0] in _APPROVAL_MASK_CHARS:
-            return ""
+        if rest.lstrip("([")[:1] and rest.lstrip("([")[0] in _APPROVAL_MASK_CHARS:
+            return ""  # 540912****** / 540912(******): a masked card number
         if run and _PHONE_RE.fullmatch(run):
             return ""
         number_like = bool(run) and (
             not rest
             or re.match(r"[가-힣]", rest) is not None and rest[0] not in "원개"
-            or rest[0] in "/." and len(digits) >= 6
+            or rest[0] in "/.()]" and len(digits) >= 6  # 41272214(0): a bracketed suffix ends it
         )
         if not number_like:
             if groups:
@@ -707,17 +713,20 @@ def _extract_approval_number(lines: list[OcrLine]) -> str:
     for idx, line in enumerate(lines):
         # Every label on the line: "승인금액 59,200 승인번호 30012345" must reach the second one
         for m in _APPROVAL_RE.finditer(line.text):
-            field = m.group(2)
+            field = m.group("field")
             digits = _approval_digits(field)
             # No number after the label: it is on the next line. A bare "승인" qualifies only when
             # nothing but separators follows it, so 승인일시 / 승인금액 never borrow the next line.
             if (
                 not re.search(r"\d", field)
-                and (m.group(1) or not field.strip(_APPROVAL_SEPARATORS))
+                and (
+                    m.group("num") or m.group("num_misread") or m.group("num_dropped")
+                    or not field.strip(_APPROVAL_SEPARATORS)
+                )
                 and idx + 1 < len(lines)
                 and _is_next_row(line, lines[idx + 1])
             ):
-                cell, is_table = _approval_cell_below(line, m.start(), m.start(2), lines[idx + 1])
+                cell, is_table = _approval_cell_below(line, m.start(), m.start("field"), lines[idx + 1])
                 digits = _approval_digits(cell, skip_spill=is_table)
             if 6 <= len(digits) <= 12:
                 return digits
