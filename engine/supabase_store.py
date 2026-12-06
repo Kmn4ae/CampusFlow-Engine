@@ -28,7 +28,8 @@ _AMPM_RE = re.compile(r"(오전|오후|\bAM\b|\bPM\b)", re.IGNORECASE)
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    # Microseconds: which reviewer decision came last is decided by these timestamps
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 FILE_CHANGED_MESSAGE = "영수증 파일이 인식 이후 변경되었습니다. 파일을 다시 열어 인식한 뒤 저장해 주세요."
@@ -232,56 +233,67 @@ class SupabaseCatalogStore(_PostgrestBase):
     """Supabase-backed CatalogStore implementation (implements engine.catalog.CatalogStore)."""
 
     def get_merchant(self, business_number: str) -> MerchantEntry | None:
+        """The most-confirmed store name for this business number (one of possibly many branches)."""
+        merchants = self.list_merchants(business_number)
+        return merchants[0] if merchants else None
+
+    def list_merchants(self, business_number: str) -> list[MerchantEntry]:
+        """Every store name confirmed under this business number, most confirmed first."""
+        # shortcut: one response page (Supabase default 1,000 rows); page with Range if a business ever has more branches
         biz = business_number.strip()
         if not biz:
-            return None
+            return []
         rows = self._get(
             "catalog_merchants",
             {
                 "select": "business_number,canonical_name,confirm_count,updated_at",
                 "business_number": f"eq.{biz}",
-                "limit": "1",
+                "order": "confirm_count.desc,updated_at.desc",
             },
         )
-        if not rows:
-            return None
-        r = rows[0]
-        return MerchantEntry(
-            business_number=str(r["business_number"]),
-            canonical_name=str(r["canonical_name"]),
-            confirm_count=int(r.get("confirm_count", 1)),
-            updated_at=str(r.get("updated_at", "")),
-        )
+        return [
+            MerchantEntry(
+                business_number=str(r["business_number"]),
+                canonical_name=str(r["canonical_name"]),
+                confirm_count=int(r.get("confirm_count", 1)),
+                updated_at=str(r.get("updated_at", "")),
+            )
+            for r in rows
+        ]
 
     def upsert_merchant(self, business_number: str, canonical_name: str) -> None:
+        """Confirm a store name: a new branch is added, an existing one gains a confirmation.
+        Other branches under the same business number are left untouched."""
         biz = business_number.strip()
         name = canonical_name.strip()
         if not biz or not name:
             return
         now = _utc_now_iso()
-        existing = self.get_merchant(biz)
-        if existing is None:
-            self._post(
-                "catalog_merchants",
-                {
-                    "business_number": biz,
-                    "canonical_name": name,
-                    "confirm_count": 1,
-                    "updated_at": now,
-                },
-                prefer="return=minimal",
-            )
-        else:
-            new_count = existing.confirm_count + 1 if existing.canonical_name == name else 1
-            self._patch(
-                "catalog_merchants",
-                {"business_number": f"eq.{biz}"},
-                {
-                    "canonical_name": name,
-                    "confirm_count": new_count,
-                    "updated_at": now,
-                },
-            )
+        pair = {"business_number": f"eq.{biz}", "canonical_name": f"eq.{name}"}
+        # Look up the exact pair: a listing is one response page and can miss the row
+        rows = self._get("catalog_merchants", {"select": "confirm_count", **pair, "limit": "1"})
+        if not rows:
+            try:
+                self._post(
+                    "catalog_merchants",
+                    {"business_number": biz, "canonical_name": name, "confirm_count": 1, "updated_at": now},
+                    prefer="return=minimal",
+                )
+                return
+            except Exception as exc:
+                # Another client created the same branch between the read and the insert (409 on the
+                # primary key): count this as one more confirmation of that row instead of failing.
+                if getattr(getattr(exc, "response", None), "status_code", None) != 409:
+                    raise
+                rows = self._get("catalog_merchants", {"select": "confirm_count", **pair, "limit": "1"})
+                if not rows:
+                    raise
+        # shortcut: read-then-write increment can lose a count under concurrent confirmations; use an RPC if counts must be exact
+        self._patch(
+            "catalog_merchants",
+            pair,
+            {"confirm_count": int(rows[0].get("confirm_count", 1)) + 1, "updated_at": now},
+        )
 
     def find_by_barcode(self, barcode: str) -> CatalogItemEntry | None:
         code = barcode.strip()

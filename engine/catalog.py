@@ -38,6 +38,8 @@ class CatalogStore(Protocol):
 
     def get_merchant(self, business_number: str) -> MerchantEntry | None: ...
 
+    def list_merchants(self, business_number: str) -> list[MerchantEntry]: ...
+
     def upsert_merchant(self, business_number: str, canonical_name: str) -> None: ...
 
     def find_by_barcode(self, barcode: str) -> CatalogItemEntry | None: ...
@@ -68,7 +70,19 @@ class CatalogStore(Protocol):
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    # Microseconds: which reviewer decision came last is decided by these timestamps
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+_MERCHANTS_DDL = """
+    CREATE TABLE {if_not_exists}catalog_merchants (
+        business_number TEXT NOT NULL,
+        canonical_name TEXT NOT NULL,
+        confirm_count INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (business_number, canonical_name)
+    )
+"""
 
 
 class SQLiteCatalogStore:
@@ -86,16 +100,23 @@ class SQLiteCatalogStore:
 
     def _init_schema(self) -> None:
         with self._conn:
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS catalog_merchants (
-                    business_number TEXT PRIMARY KEY,
-                    canonical_name TEXT NOT NULL,
-                    confirm_count INTEGER NOT NULL DEFAULT 1,
-                    updated_at TEXT NOT NULL
+            # One business number covers many branches (e.g. 이마트), so a store is keyed by both
+            self._conn.execute(_MERCHANTS_DDL.format(if_not_exists="IF NOT EXISTS "))
+            pk_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(catalog_merchants)") if r["pk"]]
+            if pk_cols == ["business_number"]:
+                # A database created before branches were supported: one name per business number.
+                # sqlite3 autocommits DDL, so open the transaction explicitly: the rename, the new table
+                # and the copy then commit together or roll back together.
+                self._conn.execute("BEGIN")
+                self._conn.execute("ALTER TABLE catalog_merchants RENAME TO catalog_merchants_v1")
+                self._conn.execute(_MERCHANTS_DDL.format(if_not_exists=""))
+                self._conn.execute(
+                    """
+                    INSERT INTO catalog_merchants (business_number, canonical_name, confirm_count, updated_at)
+                    SELECT business_number, canonical_name, confirm_count, updated_at FROM catalog_merchants_v1
+                    """
                 )
-                """
-            )
+                self._conn.execute("DROP TABLE catalog_merchants_v1")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS catalog_items (
@@ -137,52 +158,51 @@ class SQLiteCatalogStore:
         self._conn.close()
 
     def get_merchant(self, business_number: str) -> MerchantEntry | None:
+        """The most-confirmed store name for this business number (one of possibly many branches)."""
+        merchants = self.list_merchants(business_number)
+        return merchants[0] if merchants else None
+
+    def list_merchants(self, business_number: str) -> list[MerchantEntry]:
+        """Every store name confirmed under this business number, most confirmed first."""
         biz = business_number.strip()
         if not biz:
-            return None
-        row = self._conn.execute(
+            return []
+        rows = self._conn.execute(
             """
             SELECT business_number, canonical_name, confirm_count, updated_at
             FROM catalog_merchants
             WHERE business_number = ?
+            ORDER BY confirm_count DESC, updated_at DESC
             """,
             (biz,),
-        ).fetchone()
-        if row is None:
-            return None
-        return MerchantEntry(
-            business_number=row["business_number"],
-            canonical_name=row["canonical_name"],
-            confirm_count=int(row["confirm_count"]),
-            updated_at=row["updated_at"],
-        )
+        ).fetchall()
+        return [
+            MerchantEntry(
+                business_number=r["business_number"],
+                canonical_name=r["canonical_name"],
+                confirm_count=int(r["confirm_count"]),
+                updated_at=r["updated_at"],
+            )
+            for r in rows
+        ]
 
     def upsert_merchant(self, business_number: str, canonical_name: str) -> None:
+        """Confirm a store name: a new branch is added, an existing one gains a confirmation.
+        Other branches under the same business number are left untouched."""
         biz = business_number.strip()
         name = canonical_name.strip()
         if not biz or not name:
             return
-        now = _utc_now_iso()
         with self._conn:
-            existing = self.get_merchant(biz)
-            if existing is None:
-                self._conn.execute(
-                    """
-                    INSERT INTO catalog_merchants (business_number, canonical_name, confirm_count, updated_at)
-                    VALUES (?, ?, 1, ?)
-                    """,
-                    (biz, name, now),
-                )
-            else:
-                new_count = existing.confirm_count + 1 if existing.canonical_name == name else 1
-                self._conn.execute(
-                    """
-                    UPDATE catalog_merchants
-                    SET canonical_name = ?, confirm_count = ?, updated_at = ?
-                    WHERE business_number = ?
-                    """,
-                    (name, new_count, now, biz),
-                )
+            self._conn.execute(
+                """
+                INSERT INTO catalog_merchants (business_number, canonical_name, confirm_count, updated_at)
+                VALUES (?, ?, 1, ?)
+                ON CONFLICT (business_number, canonical_name)
+                DO UPDATE SET confirm_count = confirm_count + 1, updated_at = excluded.updated_at
+                """,
+                (biz, name, _utc_now_iso()),
+            )
 
     def find_by_barcode(self, barcode: str) -> CatalogItemEntry | None:
         code = barcode.strip()

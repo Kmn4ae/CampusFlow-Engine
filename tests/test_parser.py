@@ -396,7 +396,7 @@ if __name__ == "__main__":
 
 
 class TestReceiptFormatGate(unittest.TestCase):
-    """Accept only slips with approval number, store name, representative and business number."""
+    """Accept only slips with approval number, store name and business number."""
 
     def _parse(self, texts: list[str]):
         tokens = [_tok(t, 20, 10 + i * 30, 300, 34 + i * 30) for i, t in enumerate(texts)]
@@ -423,11 +423,11 @@ class TestReceiptFormatGate(unittest.TestCase):
         self.assertEqual(r.validation.format_message, "올바르지 않은 영수증 형식입니다.")
         self.assertIn("승인번호 없음", r.validation.format_reasons)
 
-    def test_missing_representative_is_rejected(self) -> None:
+    def test_missing_representative_still_passes(self) -> None:
         texts = [t.replace(" 대표: 홍길동", "") for t in self.BASE] + ["승인번호 30012345"]
         r = self._parse(texts)
-        self.assertEqual(r.validation.format_status, "reject")
-        self.assertEqual(r.validation.format_reasons, ["대표자명 없음"])
+        self.assertEqual(r.representative, "")
+        self.assertEqual(r.validation.format_status, "pass")
 
     def test_simple_receipt_is_rejected(self) -> None:
         r = self._parse(["간이영수증"] + self.BASE + ["승인번호 30012345"])
@@ -473,7 +473,6 @@ class TestReceiptFormatGate(unittest.TestCase):
             texts = [t.replace("대표: 홍길동", label) for t in self.BASE] + ["승인번호 30012345"]
             r = self._parse(texts)
             self.assertEqual(r.representative, "", label)
-            self.assertEqual(r.validation.format_status, "reject", label)
 
     def test_bracketed_representative_label(self) -> None:
         texts = [t.replace("대표: 홍길동", "[대표자] 홍길동") for t in self.BASE] + ["승인번호 30012345"]
@@ -534,3 +533,140 @@ class TestReceiptFormatGate(unittest.TestCase):
         for line, expected in cases.items():
             self.assertEqual(self._parse(self.BASE + [line]).approval_number, expected, line)
         self.assertEqual(self._parse(self.BASE + ["승인번호", "2026-12-03"]).approval_number, "")
+
+    def test_approval_label_variants(self) -> None:
+        from types import SimpleNamespace
+
+        from engine.parser import _extract_approval_number
+
+        cases = {
+            ("승인번호=30012345",): "30012345",
+            ("승인번호 #30012345",): "30012345",
+            ("승인번호 :: 30012345",): "30012345",
+            ("승인:30012345",): "30012345",
+            ("승인 : 30012345",): "30012345",
+            ("승인No: 30012345",): "30012345",
+            ("승인NO. 30012345",): "30012345",
+            ("카드승인번호 30012345",): "30012345",
+            ("숭인번호 30012345",): "30012345",  # OCR misreads
+            ("승인번효 30012345",): "30012345",
+            ("승인번호(카드) 30012345",): "30012345",
+            ("승인번호", "30012345 일시불"): "30012345",
+            ("승인", "30012345"): "30012345",
+            ("승인금액 59,200 승인번호 30012345",): "30012345",
+            ("승인:", "30012345"): "30012345",
+            ("승인번호 1234 - 5678",): "12345678",  # OCR-split around a lone hyphen
+            # Real card receipts: 승 misread as 증 / dropped, and a bracketed suffix after the number
+            ("증인번호41272214(0) 승인금액14,000",): "41272214",
+            ("증인번호 30037044",): "30037044",
+            ("[ 인 번호] 58462121일시불",): "58462121",
+            ("송인번호 30037044",): "30037044",
+            ("승인번호 41272214(0)",): "41272214",
+            # A misread label after another 승인 label on the same line is not swallowed by it
+            ("승인금액 59,200 증인번호 30037044",): "30037044",
+            ("승인금액 14,000 [ 인 번호] 58462121",): "58462121",
+            ("승인일시 2026-12-03 송인번호 30037044",): "30037044",
+            ("승인번호 30012345 00 개월",): "30012345",  # a trailing value with a unit
+            ("승인번호 30012345 일시불",): "30012345",
+            ("승인번호 30012345 14 : 22",): "30012345",  # a time OCR split apart
+            # Where the number ends is unknown: left empty rather than stored truncated
+            ("승인번호 300123 45",): "",
+            ("승인번호 30012345 100000",): "",
+            # Not approval numbers
+            ("[개인번호] 12345678",): "",
+            ("승인금액 59,200 [개인번호] 12345678",): "",
+            ("승인금액 59,200 보증인 12345678",): "",
+            ("[법인번호] 1234567890",): "",
+            ("[회원번호] 12345678",): "",
+            ("[할인번호] 12345678",): "",
+            ("대표자: 송인 1234567",): "",  # a name, not a misread label: 번호 is required for 증/송
+            ("보증인 12345678",): "",
+            ("증인 12345678",): "",
+            ("승인번호 540912(******)",): "",  # masked card number in brackets
+            ("승인번호 540912 -****** 3456",): "",  # mask attached to a hyphen
+            ("승인번호", "5409-12**-****-3456"): "",  # masked card number
+            ("승인번호", "540912 ****** 3456"): "",
+            ("승인번호", "승인일시 20261203"): "",  # another labelled row
+            ("승인번호 5409 1234 **** 3456",): "",
+            ("승인번호", "BILL:000005 2026-12-05"): "",
+            ("승인금액 59,200",): "",
+            ("승인일시 20261203",): "",
+            ("승인일시", "20261203"): "",
+            ("승인번호", "59,200"): "",
+        }
+        for lines, expected in cases.items():
+            got = _extract_approval_number([SimpleNamespace(text=t) for t in lines])
+            self.assertEqual(got, expected, lines)
+
+    def test_approval_number_comes_only_from_its_column(self) -> None:
+        from engine.parser import _extract_approval_number
+        from engine.schemas import OcrLine
+
+        def row(y: float, *cells: tuple[str, float]) -> OcrLine:
+            # cells: (text, x1); each character ~20px wide
+            return OcrLine(tokens=[_tok(t, x, y, x + 20 * len(t), y + 24) for t, x in cells])
+
+        cases = [
+            # 카드종류 | 할부 | 승인번호 over 신한카드 | 일시불 | 30012345
+            ([row(0, ("카드종류", 0), ("할부", 140), ("승인번호", 260)),
+              row(30, ("신한카드", 0), ("일시불", 140), ("30012345", 250))], "30012345"),
+            # 승인금액 | 승인번호 over 100000 | 30012345: the amount column is not the approval number
+            ([row(0, ("승인금액", 0), ("승인번호", 200)),
+              row(30, ("100000", 0), ("30012345", 190))], "30012345"),
+            # Label row with a value only under another column
+            ([row(0, ("할부", 0), ("승인번호", 200)),
+              row(30, ("100000", 0), ("일시불", 200))], ""),
+            ([row(0, ("승인번호", 0), ("일시불", 200)),
+              row(30, ("30012345", 0))], "30012345"),
+            # Merged OCR token: position inside the token still decides the column
+            ([row(0, ("카드종류 할부 승인번호", 0)),
+              row(30, ("신한카드 일시불 30012345", 0))], "30012345"),
+            # No coordinates under the label: nothing is guessed
+            ([row(0, ("승인금액", 0), ("승인번호", 200)),
+              row(30, ("100000", 0))], ""),
+            # Another field elsewhere on the value row does not discard the aligned number
+            ([row(0, ("카드종류", 0), ("할부", 140), ("승인번호", 260)),
+              row(30, ("신한카드", 0), ("일시불", 140), ("30012345", 250), ("승인금액", 450), ("100000", 560))],
+             "30012345"),
+            # Grouped numbers inside the column are joined
+            ([row(0, ("승인번호", 0), ("할부", 260)),
+              row(30, ("1234", 0), ("5678", 100), ("일시불", 260))], "12345678"),
+            ([row(0, ("승인번호", 0), ("할부", 260)),
+              row(30, ("1234-56-78", 0), ("일시불", 260))], "12345678"),
+            # A prefix glued to the label ("카드승인번호") is part of the label, not another column
+            ([row(0, ("카드승인번호", 0)), row(30, ("1234", 0), ("5678", 100))], "12345678"),
+            # A number wider than its label is still read whole
+            ([row(0, ("승인번호", 0), ("일시불", 200)),
+              row(30, ("300123456789", 0))], "300123456789"),
+            # Masked card number and date stay excluded inside the column
+            ([row(0, ("승인번호", 0), ("할부", 300)),
+              row(30, ("540912", 0), ("******", 130), ("일시불", 300))], ""),
+            ([row(0, ("할부", 0), ("승인번호", 200)),
+              row(30, ("일시불", 0), ("2026-12-03", 200))], ""),
+            # A long date/time under 승인일시 spills into the approval column (left-aligned thermal print)
+            ([row(0, ("승인일시", 0), ("승인번호", 252)),
+              row(30, ("2026/12/03", 0), ("14:22:01", 132), ("30012345", 252))], "30012345"),
+            ([row(0, ("승인일시", 0), ("승인번호", 252)),
+              row(30, ("2026/12/03 14:22:01", 0), ("30012345", 252))], "30012345"),
+            # Trailing values on the same line are never glued onto the number
+            ([row(0, ("승인번호", 0), ("30012345", 200), ("12/03", 400), ("14:22", 520))], "30012345"),
+            ([row(0, ("승인번호", 0), ("30012345", 200), ("59,200원", 400))], "30012345"),
+            ([row(0, ("승인번호", 0), ("30012345", 200), ("00", 400), ("개월", 460))], "30012345"),
+            # Other mask characters and phone numbers
+            ([row(0, ("승인", 0), ("5409-12##-####-3456", 100))], ""),
+            ([row(0, ("승인번호", 0), ("5409-12XX-XXXX-3456", 200))], ""),
+            ([row(0, ("승인:", 0)), row(30, ("02-1234-5678", 0))], ""),
+            # A lone hyphen between the visible digits and the mask still marks a card number
+            ([row(0, ("승인번호", 0), ("할부", 200)),
+              row(30, ("540912", 0), ("-", 150), ("******", 170), ("3456", 320))], ""),
+            # Only the row right below the header counts, not one far down the receipt
+            ([row(0, ("승인번호", 0), ("할부", 200)), row(900, ("30012345", 0))], ""),
+            ([row(0, ("승인번호", 0)), row(900, ("30012345", 0))], ""),
+        ]
+        for lines, expected in cases:
+            self.assertEqual(_extract_approval_number(lines), expected, [ln.text for ln in lines])
+
+        # A value row on the next page is not under this header
+        header = row(0, ("승인번호", 0))
+        other_page = OcrLine(tokens=[_tok("30012345", 0, 30, 160, 54)], page=2)
+        self.assertEqual(_extract_approval_number([header, other_page]), "")

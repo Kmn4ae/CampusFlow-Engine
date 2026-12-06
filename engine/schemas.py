@@ -127,6 +127,10 @@ class ReceiptData:
     # Appended last so existing positional constructor calls keep their meaning
     representative: str = ""
     approval_number: str = ""
+    # OCR confidence of the line the store name was read from (None when not read by OCR)
+    merchant_confidence: float | None = None
+    # A catalog store name offered to the reviewer; the name itself is left as read
+    suggested_merchant_name: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

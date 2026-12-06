@@ -16,12 +16,16 @@ from engine.supabase_store import (
 
 
 class _FakeResponse:
-    def __init__(self, payload: Any) -> None:
+    def __init__(self, payload: Any, status_code: int = 200) -> None:
         self._payload = payload
+        self.status_code = status_code
         self.content = b"{}" if payload is not None else b""
 
     def raise_for_status(self) -> None:
-        return None
+        if self.status_code >= 400:
+            err = RuntimeError(f"HTTP {self.status_code}")
+            err.response = self  # type: ignore[attr-defined]
+            raise err
 
     def json(self) -> Any:
         return self._payload
@@ -30,7 +34,7 @@ class _FakeResponse:
 class _FakeHttpClient:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
-        self.merchants: dict[str, dict[str, Any]] = {}
+        self.merchants: dict[tuple[str, str], dict[str, Any]] = {}
         self.items: list[dict[str, Any]] = []
         self.aliases: list[dict[str, Any]] = []
         self.receipts: list[dict[str, Any]] = []
@@ -42,8 +46,14 @@ class _FakeHttpClient:
         self.calls.append(("GET", path, params))
         if path == "/catalog_merchants":
             biz = params.get("business_number", "").removeprefix("eq.")
-            row = self.merchants.get(biz)
-            return _FakeResponse([row] if row else [])
+            rows = [r for (b, _), r in self.merchants.items() if b == biz]
+            if "canonical_name" in params:
+                name = params["canonical_name"].removeprefix("eq.")
+                rows = [r for r in rows if r["canonical_name"] == name]
+            # Same order as the real query: confirm_count.desc,updated_at.desc
+            rows.sort(key=lambda r: r["updated_at"], reverse=True)
+            rows.sort(key=lambda r: r["confirm_count"], reverse=True)
+            return _FakeResponse(rows)
         if path == "/catalog_items":
             rows = list(self.items)
             if "barcode" in params:
@@ -102,7 +112,10 @@ class _FakeHttpClient:
             self.objects[path] = (content or b"", dict(headers))
             return _FakeResponse({"Key": path.removeprefix("/object/")})
         if path == "/catalog_merchants":
-            self.merchants[json["business_number"]] = dict(json)
+            key = (json["business_number"], json["canonical_name"])
+            if key in self.merchants:
+                return _FakeResponse({"code": "23505"}, status_code=409)  # duplicate primary key
+            self.merchants[key] = dict(json)
             return _FakeResponse([json])
         if path == "/catalog_items":
             row = dict(json)
@@ -135,9 +148,9 @@ class _FakeHttpClient:
         params = params or {}
         self.calls.append(("PATCH", path, {"params": params, "json": json}))
         if path == "/catalog_merchants":
-            biz = params["business_number"].removeprefix("eq.")
-            self.merchants[biz].update(json)
-            return _FakeResponse([self.merchants[biz]])
+            key = (params["business_number"].removeprefix("eq."), params["canonical_name"].removeprefix("eq."))
+            self.merchants[key].update(json)
+            return _FakeResponse([self.merchants[key]])
         if path == "/catalog_items":
             item_id = int(params["id"].removeprefix("eq."))
             for r in self.items:
@@ -180,6 +193,29 @@ class _FakeHttpClient:
 
 
 class TestSupabaseStore(unittest.TestCase):
+    def test_branch_created_concurrently_is_confirmed_not_failed(self) -> None:
+        fake = _FakeHttpClient()
+        store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        real_get = fake.get
+        first = {"done": False}
+
+        def racing_get(path: str, params: dict[str, str] | None = None) -> _FakeResponse:
+            # Another client inserts the same branch right after this client's existence check
+            resp = real_get(path, params)
+            if path == "/catalog_merchants" and not first["done"]:
+                first["done"] = True
+                fake.merchants[("220-81-62517", "샘플스토어")] = {
+                    "business_number": "220-81-62517",
+                    "canonical_name": "샘플스토어",
+                    "confirm_count": 1,
+                    "updated_at": "2026-12-06T00:00:00+00:00",
+                }
+            return resp
+
+        fake.get = racing_get  # type: ignore[method-assign]
+        store.upsert_merchant("220-81-62517", "샘플스토어")
+        self.assertEqual(fake.merchants[("220-81-62517", "샘플스토어")]["confirm_count"], 2)
+
     def test_catalog_store_crud_and_confirm_count(self) -> None:
         fake = _FakeHttpClient()
         store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
@@ -192,6 +228,10 @@ class TestSupabaseStore(unittest.TestCase):
         assert m is not None
         self.assertEqual(m.canonical_name, "샘플스토어")
         self.assertEqual(m.confirm_count, 2)
+        # Another branch under the same business number is added, not written over the first
+        store.upsert_merchant("220-81-62517", "샘플스토어 2호점")
+        names = [(e.canonical_name, e.confirm_count) for e in store.list_merchants("220-81-62517")]
+        self.assertEqual(names, [("샘플스토어", 2), ("샘플스토어 2호점", 1)])
 
         store.upsert_item(
             business_number="220-81-62517",
