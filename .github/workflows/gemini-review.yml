@@ -97,7 +97,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           COMMENT_ID=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" \
-            --jq '.[] | select((.body // "") | contains("<!-- gemini-review-comment -->")) | .id' \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains("<!-- gemini-review-comment -->"))) | .id' \
             | tail -n 1)
           if [ -n "$COMMENT_ID" ]; then
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}" \
