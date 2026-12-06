@@ -470,7 +470,14 @@ class ReceiptReviewApp:
             )
 
     def _apply_merchant_suggestion(self) -> None:
-        suggestion = self.current_receipt.suggested_merchant_name if self.current_receipt else ""
+        receipt = self.current_receipt
+        suggestion = receipt.suggested_merchant_name if receipt else ""
+        # The suggestion came from the scanned business number's stores; after the number is edited it
+        # may belong to another business, so it is withdrawn instead of applied
+        if suggestion and self.meta_entries["business_number"].get().strip() != receipt.business_number.strip():
+            self.merchant_suggest_button.grid_remove()
+            self.status_label.config(text="사업자번호가 바뀌어 DB 등록명 추천을 취소했습니다.", fg="#B45309")
+            return
         if suggestion:
             entry = self.meta_entries["merchant_name"]
             entry.delete(0, tk.END)
