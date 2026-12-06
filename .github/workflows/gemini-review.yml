@@ -1,0 +1,65 @@
+name: Gemini review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: gemini-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Gemini reads the checkout; keep the GitHub token out of .git/config
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Review the diff with Gemini
+        id: review
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "::warning::GEMINI_API_KEY secret is not set (or this is a fork PR); skipping the review"
+            exit 0
+          fi
+          npm install -g @google/gemini-cli@0.49.0
+          git diff "$BASE...$HEAD" > "$RUNNER_TEMP/diff.patch"
+          # shortcut: a diff over 300 KB is cut off; split very large PRs to review them whole
+          head -c 300000 "$RUNNER_TEMP/diff.patch" \
+            | gemini --approval-mode plan -p "$(cat .github/gemini-review-prompt.md)" \
+            > "$RUNNER_TEMP/review.md"
+          {
+            echo "## Gemini 리뷰 (커밋 ${HEAD:0:7})"
+            echo
+            if [ "$(wc -c < "$RUNNER_TEMP/diff.patch")" -gt 300000 ]; then
+              echo "> 변경이 300 KB를 넘어 앞부분만 검토했습니다."
+              echo
+            fi
+            cat "$RUNNER_TEMP/review.md"
+          } > "$RUNNER_TEMP/comment.md"
+          echo "ran=true" >> "$GITHUB_OUTPUT"
+
+      # Posting runs in its own step so the GitHub token is never in Gemini's environment
+      - name: Post the review on the pull request
+        if: steps.review.outputs.ran == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md" --edit-last --create-if-none
