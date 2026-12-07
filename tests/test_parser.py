@@ -698,6 +698,7 @@ class TestReceiptFormatGate(unittest.TestCase):
         self.assertEqual(len(r.items), 1)
         self.assertEqual((r.items[0].name, r.items[0].amount), ("01아메리카노", 10990))
         self.assertEqual((r.subtotal, r.tax, r.total_amount), (9991, 999, 10990))
+        self.assertEqual(r.discount_amount, 1010)
         assert r.validation is not None
         self.assertTrue(r.validation.is_balanced)
         self.assertTrue(r.validation.tax_consistent)
@@ -819,6 +820,31 @@ class TestReceiptFormatGate(unittest.TestCase):
         r = self._parse(H + ["상품명 수량 금액", "커피 1 11,000", "공급가액 10,000 부가세 10% 1,000", "합계 11,000"] + tail)
         self.assertEqual((r.subtotal, r.tax), (10000, 1000))
 
+    def test_discount_amount_extraction_variants_and_guards(self) -> None:
+        H = ["샘플카페", "220-81-62517"]
+        tail = ["승인번호 30012345"]
+
+        # 1. Bracketed summary discount after total (e.g. partnership discount)
+        r1 = self._parse(H + ["상품명 수량 할인 금액", "음료 1 0 12,000", "합계 12,000", "01.제휴할인: 1,200", "[할인금액]1,200원"] + tail)
+        self.assertEqual(r1.discount_amount, 1200)
+
+        # 2. Explicit zero summary discount ("총할 인액: 0")
+        r2 = self._parse(H + ["상품명 수량 금액", "과자 1 5,000", "합계 5,000", "총할 인액: 0"] + tail)
+        self.assertEqual(r2.discount_amount, 0)
+
+        # 3. Fallback sum of negative discount items when no summary discount line exists
+        r3 = self._parse(H + ["니트 135,000", "할인30% 30% -40,500 94,500", "바지 105,000", "할인40% 40% -42,000 63,000", "합계 157,500"] + tail)
+        self.assertEqual(r3.discount_amount, 82500)
+
+        # 4. Next-line discount amount ("할인금액" / "1,000")
+        r4 = self._parse(H + ["사과 2,000", "할인금액", "1,000", "합계 2,000"] + tail)
+        self.assertEqual(r4.discount_amount, 1000)
+
+        # 5. No discount / policy text only -> None (never grab numbers from policy lines or totals before label)
+        r5 = self._parse(H + ["상품명 수량 할인 금액", "커피 1 0 4,500", "합계 4,500 할인금액", "할인가/쿠폰재적용불가 7일이내"] + tail)
+        self.assertEqual(r5.total_amount, 4500)
+        self.assertIsNone(r5.discount_amount)
+
     def test_later_page_header_and_tid_like_merchant_word(self) -> None:
         from engine.schemas import OcrLine
 
@@ -839,3 +865,77 @@ class TestReceiptFormatGate(unittest.TestCase):
         self.assertEqual(r.merchant_name, "카페 TIDY")
         r = self._parse(["샘플의원 TID 2506093", "220-81-62517", "아메리카노 4,500", "합계 4,500"])
         self.assertEqual(r.merchant_name, "샘플의원")
+
+    def test_discount_amount_counterexamples(self) -> None:
+        H = ["샘플마트", "220-81-62517", "상품명 수량 금액"]
+        tail = ["승인번호 30012345"]
+
+        def disc(lines: list[str]):
+            r = self._parse(H + lines + tail)
+            return r.total_amount, r.discount_amount
+
+        # 할인합계 / 할인총액 contain 합계 / 총액 but are discounts, never the total
+        self.assertEqual(disc(["사과 1 10,000", "할인합계 1,000", "합계 9,000"]), (9000, 1000))
+        self.assertEqual(disc(["사과 1 10,000", "할인총액 1,000", "합계 9,000"]), (9000, 1000))
+        # Same-priority summaries pick the larger one whatever the line order
+        self.assertEqual(disc(["사과 1 10,000", "할인금액 500", "총할인금액 1,500", "합계 8,500"])[1], 1500)
+        self.assertEqual(disc(["사과 1 10,000", "총할인금액 1,500", "할인금액 500", "합계 8,500"])[1], 1500)
+        # Named entries under 할인내역 are details; the negative discount item gives the total
+        self.assertEqual(
+            disc(["상품 1 12,000", "할인 -2,000", "합계 10,000", "할인내역", "제휴할인 1,200", "쿠폰할인 800"])[1], 2000
+        )
+        # ...but a summary label under 할인내역 still counts
+        self.assertEqual(disc(["상품 1 12,000", "합계 10,800", "할인내역", "제휴할인 1,200", "[할인금액]1,200원"])[1], 1200)
+        # A return is not a discount; thermal misreads of 할인 (말인/할긴) still are
+        self.assertIsNone(disc(["사과 1 10,000", "반품 배 1 -3,000", "합계 7,000"])[1])
+        self.assertEqual(disc(["사과 1 10,000", "판족/밥말인 -420", "합계 9,580"])[1], 420)
+
+        # A header split over two lines ("할인 금액" under "상품명 단가 수량") still sets the discount column
+        r = self._parse(["샘플마트", "220-81-62517", "상품명 단가 수량", "할인 금액", "커피 5,000 1 500 4,500", "합계 4,500"] + tail)
+        self.assertEqual([(it.name, it.amount) for it in r.items], [("커피", 4500)])
+
+        # Same-line total + discount label extracts both without losing the total
+        self.assertEqual(disc(["사과 1 5,000", "합계 4,500 할인금액 500"]), (4500, 500))
+
+        # Interleaved negative discount line between items must not truncate later items
+        r_mid = self._parse(H + ["사과 1 5,000", "할인액 -500", "배 1 3,000", "합계 7,500"] + tail)
+        self.assertEqual([(it.name, it.amount) for it in r_mid.items], [("사과", 5000), ("배", 3000), ("할인액", -500)])
+        self.assertEqual((r_mid.total_amount, r_mid.discount_amount), (7500, 500))
+        assert r_mid.validation is not None
+        self.assertTrue(r_mid.validation.is_balanced)
+
+        # Negative discount summary after an already-net item must not double-deduct
+        r_net = self._parse(
+            ["샘플카페", "220-81-62517", "상품명 단가 수량 할인 금액", "커피 5,000 1 500 4,500", "할인금액 -500", "합계 4,500"] + tail
+        )
+        self.assertEqual([(it.name, it.amount) for it in r_net.items], [("커피", 4500)])
+        self.assertEqual((r_net.total_amount, r_net.discount_amount), (4500, 500))
+        assert r_net.validation is not None
+        self.assertTrue(r_net.validation.is_balanced)
+
+        # Attached/small negative discount lines still populate discount_amount without dropping items
+        r_small = self._parse(H + ["커피 1 4,500", "[할인금액]-500원", "합계 4,500"] + tail)
+        self.assertEqual((r_small.total_amount, r_small.discount_amount), (4500, 500))
+        r_tiny = self._parse(H + ["커피 1 4,500", "할인액 -50", "합계 4,500"] + tail)
+        self.assertEqual((r_tiny.total_amount, r_tiny.discount_amount), (4500, 50))
+
+    def test_interleaved_negative_discounts_total_and_priority(self) -> None:
+        H = ["샘플마트", "220-81-62517", "상품명 수량 금액"]
+        tail = ["승인번호 30012345"]
+
+        # Several negative discount lines between items add up (500 + 300), not just the largest one
+        r = self._parse(H + ["사과 1 5,000", "할인액 -500", "배 1 3,000", "할인액 -300", "합계 7,200"] + tail)
+        self.assertEqual((r.total_amount, r.discount_amount), (7200, 800))
+        assert r.validation is not None
+        self.assertTrue(r.validation.is_balanced)
+
+        # The paid total equals items minus the deferred discount, whatever the line order
+        for totals in (["상품합계 8,000", "결제금액 7,500"], ["결제금액 7,500", "상품합계 8,000"]):
+            r = self._parse(H + ["사과 1 5,000", "할인액 -500", "배 1 3,000"] + totals + tail)
+            self.assertEqual((r.total_amount, r.discount_amount), (7500, 500), totals)
+            assert r.validation is not None
+            self.assertTrue(r.validation.is_balanced, totals)
+
+        # An explicit 총할인금액 0 is not overridden by a lower-priority 제휴할인 500
+        r = self._parse(H + ["사과 1 5,000", "합계 5,000", "총할인금액 0", "제휴할인 500"] + tail)
+        self.assertEqual(r.discount_amount, 0)

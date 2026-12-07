@@ -620,6 +620,9 @@ class SupabaseReceiptStore(_PostgrestBase):
             value = getattr(receipt, key).strip()
             if value:
                 patch_payload[key] = value
+        # A rescan that misses the discount (None) keeps the stored one; 0 is a real value and updates
+        if receipt.discount_amount is not None:
+            patch_payload["discount_amount"] = receipt.discount_amount
         if source_filename is not None and source_filename.strip():
             patch_payload["source_filename"] = source_filename.strip()
         if image_path is not None and image_path.strip():
@@ -685,6 +688,7 @@ class SupabaseReceiptStore(_PostgrestBase):
             "transaction_date": receipt.transaction_date,
             "subtotal": receipt.subtotal,
             "tax": receipt.tax,
+            "discount_amount": receipt.discount_amount,
             "total_amount": receipt.total_amount,
             "items_sum": items_sum,
             "is_balanced": bool(val.is_balanced) if val else False,

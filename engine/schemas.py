@@ -131,6 +131,7 @@ class ReceiptData:
     merchant_confidence: float | None = None
     # A catalog store name offered to the reviewer; the name itself is left as read
     suggested_merchant_name: str = ""
+    discount_amount: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

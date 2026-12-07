@@ -92,6 +92,9 @@ _GENERIC_SUBTOTAL_KEYS = ("소계", "subtotal")
 _SUBTOTAL_KEYS = _TAXABLE_SUBTOTAL_KEYS + _GENERIC_SUBTOTAL_KEYS + _EXEMPT_SUBTOTAL_KEYS
 _TAX_KEYS = ("부가가치세", "부가세", "세액", "vat", "tax")
 _FUZZY_TAX_RE = re.compile(r"부.{0,2}가.{0,2}세")
+_DISCOUNT_TOTAL_KEYS = ("총할인금액", "총할인액", "총할인", "할인금액", "할인합계", "할인총액", "할인액")
+_DISCOUNT_SECONDARY_KEYS = ("제휴할인", "행사할인", "즉시할인", "쿠폰할인")
+_FUZZY_DISCOUNT_RE = re.compile(r"(?:총\s*)?할\s*[인긴]\s*(?:[금글]\s*)?액")
 # Thermal OCR variants of summary labels (판매금액/판매글액, 받을금액/받물금액, 할인금액/할긴금액, 주문금액)
 _FUZZY_FOOTER_RE = re.compile(r"(?:판매|주문|받[을물은]|할[인긴]|결제|청구|영수|합계).{0,2}[금글]액")
 # A spaced 시/군/구 word followed by a road/dong word ("강남구 테헤란로"), never item names like 고구마라면 / 콜라제로 1
@@ -854,11 +857,34 @@ def _extract_amount_after_label(text: str, labels: tuple[str, ...]) -> int | Non
     normalized = _normalize_number_spacing(text)
     for label in labels:
         spaced = _spaced_label_regex(label)
-        m = re.search(rf"{spaced}\s*(?:\([^)]*\))?\s*(?:\d{{1,2}}(?:\.\d)?\s*%\s*)?[:：]?\s*[￦₩\\]?\s*(-?\d{{1,3}}(?:,\d{{3}})+|-?\d+)(?![\d,]*\s*%)", normalized, re.IGNORECASE)
+        m = re.search(rf"{spaced}\s*(?:\([^)]*\))?\s*[\]\)】>]?\s*(?:\d{{1,2}}(?:\.\d)?\s*%\s*)?[:：]?\s*[￦₩\\]?\s*(-?\d{{1,3}}(?:,\d{{3}})+|-?\d+)(?![\d,]*\s*%)", normalized, re.IGNORECASE)
         if m:
             val = _parse_int_token(m.group(1))
             if val is not None:
                 return val
+    return None
+
+
+def _extract_discount_summary(text: str, comp: str) -> tuple[int, int] | None:
+    """Extract (priority, abs_amount) from a receipt discount summary line, else None."""
+    if "할인내역" in comp:
+        return None
+    if any(k in comp for k in _DISCOUNT_TOTAL_KEYS) or _FUZZY_DISCOUNT_RE.search(text):
+        amt = _extract_amount_after_label(text, _DISCOUNT_TOTAL_KEYS)
+        if amt is None:
+            normalized = _normalize_number_spacing(text)
+            m = re.search(
+                r"(?:총\s*)?할\s*[인긴]\s*(?:[금글]\s*)?액\s*[\]\)】>]?\s*[:：]?\s*[￦₩\\]?\s*(-?\d{1,3}(?:,\d{3})+|-?\d+)(?![\d,]*\s*%)",
+                normalized,
+            )
+            if m:
+                amt = _parse_int_token(m.group(1))
+        if amt is not None and abs(amt) < 100_000_000:
+            return 2, abs(amt)
+    if any(k in comp for k in _DISCOUNT_SECONDARY_KEYS):
+        amt = _extract_amount_after_label(text, _DISCOUNT_SECONDARY_KEYS)
+        if amt is not None and abs(amt) < 100_000_000:
+            return 1, abs(amt)
     return None
 
 
@@ -1062,6 +1088,10 @@ class ReceiptParser:
         taxable_subtotal: int | None = None
         primary_totals: list[tuple[int, float]] = []
         secondary_totals: list[tuple[int, float]] = []
+        discount_candidates: list[tuple[int, int, float]] = []
+        # Negative discount lines before the footer: per-item deductions or a summary under net items
+        deferred_discount_candidates: list[tuple[int, int, float]] = []
+        in_discount_detail = False
         footer_amounts: list[int] = []
         pending_discounts: list[LineItem] = []
         pending_name_line: OcrLine | None = None
@@ -1107,13 +1137,17 @@ class ReceiptParser:
 
             # 2. Table header detection (e.g., 상품명 단가 수량 금액 / 상품명 수량 할인 금액)
             is_hdr, detected_unit_first, detected_discount = _is_table_header(text)
+            has_column_word = any(k in comp for k in ("상품", "품명", "품목", "메뉴", "단가", "수량"))
+            # "할인 금액" alone is a header only as the 2nd line of a split header, else a discount summary
+            if is_hdr and not has_column_word and (data.items or not seen_table_header):
+                is_hdr = False
             if is_hdr:
                 # A summary label alone ("할인금액") is not the item table: never clear items for it
                 # Only on page 1: a later page's header must not wipe items already read on earlier pages
                 if (
                     not seen_table_header
                     and line.page == 1
-                    and any(k in comp for k in ("상품", "품명", "품목", "메뉴", "단가", "수량"))
+                    and has_column_word
                 ):
                     # Drop any header/address lines misparsed before the real item table began
                     data.items.clear()
@@ -1151,6 +1185,12 @@ class ReceiptParser:
             has_generic_sub = any(k in comp_no_exempt for k in _GENERIC_SUBTOTAL_KEYS)
             has_sub = has_exempt_sub or has_taxable_sub or has_generic_sub
             has_tax = any(k in comp for k in _TAX_KEYS) or bool(_FUZZY_TAX_RE.search(comp))
+            # 할인합계 / 할인총액 contain 합계 / 총액: strip discount labels before checking total keys
+            # so "할인합계 1,000" is not a total, while "합계 4,500 할인금액" still extracts total 4,500
+            comp_no_discount = comp
+            for dk in _DISCOUNT_TOTAL_KEYS:
+                comp_no_discount = comp_no_discount.replace(dk, "")
+            is_discount_label = comp_no_discount != comp
 
             # Single line carrying both subtotal and tax (e.g. "공급가액 12,728 부가세 1,272")
             # or both taxable and tax-exempt subtotals ("과세금액 12,728 면세금액(*) 0")
@@ -1228,9 +1268,17 @@ class ReceiptParser:
                 i += 1
                 continue
 
-            if not is_title_like and any(k in comp for k in _SECONDARY_TOTAL_KEYS):
+            if not is_title_like and any(k in comp_no_discount for k in _SECONDARY_TOTAL_KEYS):
                 pending_name_line = None
-                amt, conf, i = _grab_summary_amount(i, text)
+                if is_discount_label:
+                    disc_hit = _extract_discount_summary(text, comp)
+                    if disc_hit is not None and not (in_discount_detail and disc_hit[0] == 1):
+                        discount_candidates.append((disc_hit[0], disc_hit[1], line.avg_confidence))
+                    total_text = re.sub("|".join(_spaced_label_regex(k) for k in _DISCOUNT_TOTAL_KEYS), " ", text)
+                    amt = _extract_amount_after_label(total_text, _SECONDARY_TOTAL_KEYS)
+                    conf = line.avg_confidence
+                else:
+                    amt, conf, i = _grab_summary_amount(i, text)
                 if amt is not None and abs(amt) >= 100:
                     secondary_totals.append((amt, conf))
                     footer_amounts.append(amt)
@@ -1240,9 +1288,17 @@ class ReceiptParser:
                 i += 1
                 continue
 
-            if not is_title_like and any(k in comp for k in _PRIMARY_TOTAL_KEYS):
+            if not is_title_like and any(k in comp_no_discount for k in _PRIMARY_TOTAL_KEYS):
                 pending_name_line = None
-                amt, conf, i = _grab_summary_amount(i, text)
+                if is_discount_label:
+                    disc_hit = _extract_discount_summary(text, comp)
+                    if disc_hit is not None and not (in_discount_detail and disc_hit[0] == 1):
+                        discount_candidates.append((disc_hit[0], disc_hit[1], line.avg_confidence))
+                    total_text = re.sub("|".join(_spaced_label_regex(k) for k in _DISCOUNT_TOTAL_KEYS), " ", text)
+                    amt = _extract_amount_after_label(total_text, _PRIMARY_TOTAL_KEYS)
+                    conf = line.avg_confidence
+                else:
+                    amt, conf, i = _grab_summary_amount(i, text)
                 if amt is not None:
                     primary_totals.append((amt, conf))
                     footer_amounts.append(amt)
@@ -1252,16 +1308,80 @@ class ReceiptParser:
                 i += 1
                 continue
 
-            if not is_title_like and _is_footer_line(text) and (data.items or primary_totals):
+            # A negative discount line ("할인액 -500", "할인금액 -500") before the footer may be either
+            # an interleaved deduction or a summary for already-net items: record the discount candidate,
+            # defer the negative item via pending_discounts (applied only if total arithmetic needs it),
+            # and keep in_footer=False so subsequent items are never dropped.
+            is_inline_neg_discount = (
+                not in_footer
+                and (is_discount_label or bool(_FUZZY_DISCOUNT_RE.search(text)))
+                and not comp.startswith("총")
+                and (_extract_last_amount(text) or 0) < 0
+            )
+            if not is_title_like and is_inline_neg_discount and (data.items or primary_totals):
+                pending_name_line = None
+                disc_hit = _extract_discount_summary(text, comp)
+                if disc_hit is not None and not (in_discount_detail and disc_hit[0] == 1):
+                    deferred_discount_candidates.append((disc_hit[0], disc_hit[1], line.avg_confidence))
+                neg_amt = _extract_last_amount(text)
+                if neg_amt is not None and neg_amt < 0:
+                    parts_d = _split_line_parts(line)
+                    pending_discounts.append(
+                        LineItem(
+                            name=_clean_item_name(" ".join(parts_d[:-1])) or "할인",
+                            quantity=1,
+                            unit_price=neg_amt,
+                            amount=neg_amt,
+                            confidence=line.avg_confidence,
+                            raw_line=text,
+                            bbox=line.bbox,
+                        )
+                    )
+                i += 1
+                continue
+            if (
+                not is_title_like
+                and (_is_footer_line(text) or is_discount_label)
+                and (data.items or primary_totals)
+            ):
                 in_footer = True
                 pending_name_line = None
-                amt = _extract_last_amount(text)
-                if amt is not None:
-                    footer_amounts.append(amt)
+                disc_hit = _extract_discount_summary(text, comp)
+                if "할인내역" in comp:
+                    in_discount_detail = True
+                if disc_hit is not None:
+                    if not (in_discount_detail and disc_hit[0] == 1):
+                        discount_candidates.append((disc_hit[0], disc_hit[1], line.avg_confidence))
+                    amt = _extract_last_amount(text)
+                    if amt is not None:
+                        footer_amounts.append(amt)
+                elif (
+                    (any(k in comp for k in _DISCOUNT_TOTAL_KEYS) or _FUZZY_DISCOUNT_RE.search(text))
+                    and not re.search(r"\d", text)
+                    and i + 1 < len(lines)
+                ):
+                    nxt_val = _parse_int_token(lines[i + 1].text.strip())
+                    if nxt_val is not None and abs(nxt_val) < 100_000_000:
+                        avg_c = (line.avg_confidence + lines[i + 1].avg_confidence) / 2.0
+                        discount_candidates.append((2, abs(nxt_val), avg_c))
+                        footer_amounts.append(nxt_val)
+                        i += 2
+                        continue
+                else:
+                    amt = _extract_last_amount(text)
+                    if amt is not None:
+                        footer_amounts.append(amt)
                 i += 1
                 continue
 
             if in_footer:
+                if not is_title_like:
+                    disc_hit = _extract_discount_summary(text, comp)
+                    if "할인내역" in comp:
+                        in_discount_detail = True
+                    # Named entries under 할인내역 (제휴할인 1,200 / 쿠폰할인 800) are details, not the summary
+                    if disc_hit is not None and not (in_discount_detail and disc_hit[0] == 1):
+                        discount_candidates.append((disc_hit[0], disc_hit[1], line.avg_confidence))
                 # Footer discount line before VAT summary (e.g. '판촉/팝 할인 -420'); applied later only if it helps balance
                 parts_f = _split_line_parts(line)
                 if (
@@ -1471,12 +1591,19 @@ class ReceiptParser:
             else None
         )
 
+        net_items_sum = items_sum + sum(d.amount for d in pending_discounts)
+
         def _pick_best_total(candidates: list[tuple[int, float]]) -> tuple[int, float] | None:
             if not candidates:
                 return None
             # Ignore garbled 0 totals when positive candidates exist
             positive = [(a, c) for a, c in candidates if a != 0]
             pool = positive if positive else candidates
+            # Items minus the deferred discount lines is the amount paid (상품합계 8,000 / 결제금액 7,500)
+            if pending_discounts and net_items_sum > 0:
+                matched = [(a, c) for a, c in pool if a == net_items_sum]
+                if matched:
+                    return max(matched, key=lambda x: x[1])
             if items_sum > 0:
                 matched = [(a, c) for a, c in pool if a == items_sum]
                 if matched:
@@ -1496,11 +1623,37 @@ class ReceiptParser:
             data.total_amount = tax_sum
 
         # 5b. Apply footer discounts only when they move the item sum closer to the total
+        pending_applied = False
         if pending_discounts and data.total_amount is not None:
             disc_sum = sum(d.amount for d in pending_discounts)
             cur_sum = sum(it.amount for it in data.items)
             if abs(cur_sum + disc_sum - data.total_amount) < abs(cur_sum - data.total_amount):
                 data.items.extend(pending_discounts)
+                pending_applied = True
+
+        # 5b2. Select receipt-level discount_amount (summary line first, else sum of negative discount items;
+        # returns are not discounts, 할긴/말인 are thermal misreads of 할인 e.g. "판족/밥말인 -420")
+        best_disc: tuple[int, int, float] | None = None
+        if discount_candidates:
+            # Highest priority first: an explicit 총할인금액 0 is not overridden by a lower 제휴할인 500
+            top = max(c[0] for c in discount_candidates)
+            tier = [c for c in discount_candidates if c[0] == top]
+            pool = [c for c in tier if c[1] > 0] or tier
+            best_disc = max(pool, key=lambda c: (c[1], c[2]))
+        elif deferred_discount_candidates and not pending_applied:
+            # Negative lines under already-net items summarise a discount already taken ("[할인금액]-500원")
+            best_disc = max(deferred_discount_candidates, key=lambda c: (c[0], c[1], c[2]))
+        if best_disc is not None:
+            data.discount_amount = best_disc[1]
+            field_confidences.append(best_disc[2])
+        elif data.total_amount is None or data.total_amount >= 0:
+            neg_sum = sum(
+                -it.amount
+                for it in data.items
+                if it.amount < 0 and any(k in _compact(it.name) for k in ("할인", "할긴", "말인", "dc", "에누리", "쿠폰"))
+            )
+            if neg_sum > 0:
+                data.discount_amount = neg_sum
 
         # 5c. Repair thermal digit confusions (0<->8/9, 1<->7 ...) when the total is independently confirmed
         repair_notes: list[str] = []

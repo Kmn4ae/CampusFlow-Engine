@@ -67,6 +67,7 @@ create table if not exists public.receipts (
     transaction_date text not null default '',
     subtotal bigint,
     tax bigint,
+    discount_amount bigint,
     total_amount bigint,
     items_sum bigint not null default 0,
     is_balanced boolean not null default false,

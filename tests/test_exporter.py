@@ -42,6 +42,7 @@ class TestExcelExporter(unittest.TestCase):
             transaction_date="2026-12-06 14:30:00",
             subtotal=4545,
             tax=455,
+            discount_amount=1000,
             total_amount=5000,
             items=[LineItem(name="아메리카노", quantity=1, unit_price=5000, amount=5000, confidence=0.98)],
             validation=ReceiptValidation(
@@ -58,10 +59,11 @@ class TestExcelExporter(unittest.TestCase):
 
         self.assertEqual(
             summary_rows[0],
-            ["번호", "가맹점명", "사업자번호", "대표자", "승인번호", "거래일시", "공급가액", "부가세", "총합계", "품목합계", "검산일치", "차액"],
+            ["번호", "가맹점명", "사업자번호", "대표자", "승인번호", "거래일시", "공급가액", "부가세", "할인금액", "총합계", "품목합계", "검산일치", "차액"],
         )
         # Leading zero on approval_number ("00501694") must survive as text, not become 501694
         self.assertEqual(summary_rows[1][1:6], ["샘플카페", "220-81-62517", "홍길동", "00501694", "2026-12-06 14:30:00"])
+        self.assertEqual(summary_rows[1][6:10], ["4545", "455", "1000", "5000"])
         self.assertEqual(item_rows[1][2], "아메리카노")
 
     def test_text_that_looks_like_a_formula_stays_text(self) -> None:
