@@ -59,9 +59,6 @@ _HEADER_SKIP_KEYWORDS = (
     "매장용",
     "보관용",
     "신용카드",
-    "신용매출",
-    "현금매출",
-    "카드매출",
     "현금영수증",
     "소득공제",
     "지출증빙",
@@ -97,9 +94,8 @@ _TAX_KEYS = ("부가가치세", "부가세", "세액", "vat", "tax")
 _FUZZY_TAX_RE = re.compile(r"부.{0,2}가.{0,2}세")
 # Thermal OCR variants of summary labels (판매금액/판매글액, 받을금액/받물금액, 할인금액/할긴금액, 주문금액)
 _FUZZY_FOOTER_RE = re.compile(r"(?:판매|주문|받[을물은]|할[인긴]|결제|청구|영수|합계).{0,2}[금글]액")
-_ADDRESS_LINE_RE = re.compile(
-    r"[가-힣]{2,}(?:대로|로|길)\s*\d|[가-힣]{1,3}[시군구]\s*[가-힣]{2,}(?:로|길|동|읍|면)"
-)
+# A spaced 시/군/구 word followed by a road/dong word ("강남구 테헤란로"), never item names like 고구마라면 / 콜라제로 1
+_ADDRESS_LINE_RE = re.compile(r"(?:^|\s)[가-힣]{1,3}[시군구]\s+[가-힣]{2,}(?:로|길|동|읍|면)")
 
 _PRIMARY_TOTAL_KEYS = (
     "결제대상금액",
@@ -345,7 +341,7 @@ def _is_address_line(text: str) -> bool:
     if text.lstrip().startswith("*"):
         return False
     return (
-        any(h in text for h in ("광역시", "특별시", "자치시", "경기도"))
+        any(h in text for h in ("광역시", "특별시", "자치시"))
         or bool(_ADDRESS_LINE_RE.search(text))
     )
 
@@ -527,7 +523,8 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
             continue
         if _BIZ_NO_RE.search(text) or _extract_date(text) or re.search(r"\b\d{1,2}:\d{2}:\d{2}\b", text):
             continue
-        if any(k in comp for k in _HEADER_SKIP_KEYWORDS):
+        # Card-sale slip headers name no store, but stay out of is_title_like so "카드매출 합계" still totals
+        if any(k in comp for k in _HEADER_SKIP_KEYWORDS + ("신용매출", "현금매출", "카드매출")):
             continue
         if any(k in comp for k in _POLICY_SKIP_KEYWORDS):
             continue
@@ -857,7 +854,7 @@ def _extract_amount_after_label(text: str, labels: tuple[str, ...]) -> int | Non
     normalized = _normalize_number_spacing(text)
     for label in labels:
         spaced = _spaced_label_regex(label)
-        m = re.search(rf"{spaced}\s*(?:\([^)]*\))?\s*[:：]?\s*[￦₩\\]?\s*(-?\d{{1,3}}(?:,\d{{3}})+|-?\d+)", normalized, re.IGNORECASE)
+        m = re.search(rf"{spaced}\s*(?:\([^)]*\))?\s*(?:\d{{1,2}}(?:\.\d)?\s*%\s*)?[:：]?\s*[￦₩\\]?\s*(-?\d{{1,3}}(?:,\d{{3}})+|-?\d+)(?![\d,]*\s*%)", normalized, re.IGNORECASE)
         if m:
             val = _parse_int_token(m.group(1))
             if val is not None:
@@ -1111,7 +1108,8 @@ class ReceiptParser:
             # 2. Table header detection (e.g., 상품명 단가 수량 금액 / 상품명 수량 할인 금액)
             is_hdr, detected_unit_first, detected_discount = _is_table_header(text)
             if is_hdr:
-                if not seen_table_header:
+                # A summary label alone ("할인금액") is not the item table: never clear items for it
+                if not seen_table_header and any(k in comp for k in ("상품", "품명", "품목", "메뉴", "단가", "수량")):
                     # Drop any header/address lines misparsed before the real item table began
                     data.items.clear()
                     seen_table_header = True
@@ -1155,7 +1153,9 @@ class ReceiptParser:
                 pending_name_line = None
                 matched_any = False
                 if has_taxable_sub:
-                    t_sub = _extract_amount_after_label(text, _TAXABLE_SUBTOTAL_KEYS)
+                    # Drop exempt labels first so 물품가액 is not found inside 면세물품가액
+                    taxable_text = re.sub("|".join(_spaced_label_regex(k) for k in _EXEMPT_SUBTOTAL_KEYS), " ", text)
+                    t_sub = _extract_amount_after_label(taxable_text, _TAXABLE_SUBTOTAL_KEYS)
                     if t_sub is not None:
                         taxable_subtotal = t_sub
                         footer_amounts.append(t_sub)

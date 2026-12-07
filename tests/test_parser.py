@@ -785,3 +785,36 @@ class TestReceiptFormatGate(unittest.TestCase):
         )
         assert zero_empty.validation is not None
         self.assertFalse(zero_empty.validation.is_balanced)
+
+    def test_round2_counterexamples_keep_items_and_subtotals(self) -> None:
+        H = ["샘플마트", "220-81-62517"]
+        tail = ["승인번호 30012345"]
+        # Item names that only look like addresses must stay items
+        for item, amount in (
+            ("롯데 빼빼로 1,800 1 1,800", 1800),
+            ("코카콜라제로 1 2,000", 2000),
+            ("고구마라면 1 1,500", 1500),
+            ("경기도 쌀 10kg 1 32,000", 32000),
+        ):
+            r = self._parse(H + [item, f"합계 {amount:,}"] + tail)
+            self.assertEqual([it.amount for it in r.items], [amount], item)
+            assert r.validation is not None
+            self.assertTrue(r.validation.is_balanced, item)
+
+        # A card-sale label carrying the total is a total, not an item
+        r = self._parse(H + ["아메리카노 5,000", "카드매출 합계 5,000"] + tail)
+        self.assertEqual(([it.name for it in r.items], r.total_amount), (["아메리카노"], 5000))
+
+        # A lone summary label ("할인금액") is not the item table header and must not wipe items
+        r = self._parse(H + ["사과 1,000", "할인금액", "0", "합계 1,000"] + tail)
+        self.assertEqual([it.name for it in r.items], ["사과"])
+
+        # 물품가액 inside 면세물품가액 is not the taxable subtotal
+        r = self._parse(
+            H + ["상품명 수량 금액", "과자 1 7,000", "면세물품가액 0 공급가액 6,364", "부가세 636", "합계 7,000"] + tail
+        )
+        self.assertEqual((r.subtotal, r.tax), (6364, 636))
+
+        # A VAT rate after the label is not the VAT amount
+        r = self._parse(H + ["상품명 수량 금액", "커피 1 11,000", "공급가액 10,000 부가세 10% 1,000", "합계 11,000"] + tail)
+        self.assertEqual((r.subtotal, r.tax), (10000, 1000))
