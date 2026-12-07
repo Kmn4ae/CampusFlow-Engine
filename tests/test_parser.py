@@ -818,3 +818,24 @@ class TestReceiptFormatGate(unittest.TestCase):
         # A VAT rate after the label is not the VAT amount
         r = self._parse(H + ["상품명 수량 금액", "커피 1 11,000", "공급가액 10,000 부가세 10% 1,000", "합계 11,000"] + tail)
         self.assertEqual((r.subtotal, r.tax), (10000, 1000))
+
+    def test_later_page_header_and_tid_like_merchant_word(self) -> None:
+        from engine.schemas import OcrLine
+
+        def lines_on(page: int, texts: list[str]) -> list[OcrLine]:
+            return [OcrLine(tokens=[_tok(t, 20, 10 + i * 30, 300, 34 + i * 30)], page=page) for i, t in enumerate(texts)]
+
+        # A page-2 table header keeps the item already read on page 1
+        lines = lines_on(1, ["샘플마트", "220-81-62517", "사과 1,000"]) + lines_on(
+            2, ["상품명 수량 금액", "배 1 2,000", "합계 3,000", "승인번호 30012345"]
+        )
+        r = ReceiptParser().parse(lines)
+        self.assertEqual([(it.name, it.amount) for it in r.items], [("사과", 1000), ("배", 2000)])
+        assert r.validation is not None
+        self.assertTrue(r.validation.is_balanced)
+
+        # "TID" only counts as a terminal-ID label when a separator follows it
+        r = self._parse(["카페 TIDY", "220-81-62517", "아메리카노 4,500", "합계 4,500"])
+        self.assertEqual(r.merchant_name, "카페 TIDY")
+        r = self._parse(["샘플의원 TID 2506093", "220-81-62517", "아메리카노 4,500", "합계 4,500"])
+        self.assertEqual(r.merchant_name, "샘플의원")

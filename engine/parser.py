@@ -396,7 +396,7 @@ def _spaced_label_regex(label: str) -> str:
 
 def _strip_trailing_phone(text: str) -> str:
     """Remove a trailing phone number or TID glued to a store name (e.g. 'OO점 0313321182')."""
-    cleaned = re.sub(r"\s+TID\s*[:：]?\s*\S+\s*$", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+TID(?:\s*[:：]\s*|\s+)\S+\s*$", "", text, flags=re.IGNORECASE)
     return re.sub(r"\s+(?:0\d{8,10}|0\d{1,2}[-)]\d{3,4}-\d{4})\s*$", "", cleaned).strip()
 
 
@@ -1109,7 +1109,12 @@ class ReceiptParser:
             is_hdr, detected_unit_first, detected_discount = _is_table_header(text)
             if is_hdr:
                 # A summary label alone ("할인금액") is not the item table: never clear items for it
-                if not seen_table_header and any(k in comp for k in ("상품", "품명", "품목", "메뉴", "단가", "수량")):
+                # Only on page 1: a later page's header must not wipe items already read on earlier pages
+                if (
+                    not seen_table_header
+                    and line.page == 1
+                    and any(k in comp for k in ("상품", "품명", "품목", "메뉴", "단가", "수량"))
+                ):
                     # Drop any header/address lines misparsed before the real item table began
                     data.items.clear()
                     seen_table_header = True
