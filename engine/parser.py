@@ -1306,17 +1306,39 @@ class ReceiptParser:
                 i += 1
                 continue
 
-            # An inline negative discount line ("할인액 -500") inside the item table is an item deduction,
-            # not the start of the footer: keep parsing subsequent items instead of setting in_footer.
+            # A negative discount line ("할인액 -500", "할인금액 -500") before the footer may be either
+            # an interleaved deduction or a summary for already-net items: record the discount candidate,
+            # defer the negative item via pending_discounts (applied only if total arithmetic needs it),
+            # and keep in_footer=False so subsequent items are never dropped.
             is_inline_neg_discount = (
                 not in_footer
                 and (is_discount_label or bool(_FUZZY_DISCOUNT_RE.search(text)))
                 and not comp.startswith("총")
                 and (_extract_last_amount(text) or 0) < 0
             )
+            if not is_title_like and is_inline_neg_discount and (data.items or primary_totals):
+                pending_name_line = None
+                disc_hit = _extract_discount_summary(text, comp)
+                if disc_hit is not None and not (in_discount_detail and disc_hit[0] == 1):
+                    discount_candidates.append((disc_hit[0], disc_hit[1], line.avg_confidence))
+                neg_amt = _extract_last_amount(text)
+                if neg_amt is not None and neg_amt < 0:
+                    parts_d = _split_line_parts(line)
+                    pending_discounts.append(
+                        LineItem(
+                            name=_clean_item_name(" ".join(parts_d[:-1])) or "할인",
+                            quantity=1,
+                            unit_price=neg_amt,
+                            amount=neg_amt,
+                            confidence=line.avg_confidence,
+                            raw_line=text,
+                            bbox=line.bbox,
+                        )
+                    )
+                i += 1
+                continue
             if (
                 not is_title_like
-                and not is_inline_neg_discount
                 and (_is_footer_line(text) or is_discount_label)
                 and (data.items or primary_totals)
             ):

@@ -899,7 +899,22 @@ class TestReceiptFormatGate(unittest.TestCase):
 
         # Interleaved negative discount line between items must not truncate later items
         r_mid = self._parse(H + ["사과 1 5,000", "할인액 -500", "배 1 3,000", "합계 7,500"] + tail)
-        self.assertEqual([(it.name, it.amount) for it in r_mid.items], [("사과", 5000), ("할인액", -500), ("배", 3000)])
+        self.assertEqual([(it.name, it.amount) for it in r_mid.items], [("사과", 5000), ("배", 3000), ("할인액", -500)])
         self.assertEqual((r_mid.total_amount, r_mid.discount_amount), (7500, 500))
         assert r_mid.validation is not None
         self.assertTrue(r_mid.validation.is_balanced)
+
+        # Negative discount summary after an already-net item must not double-deduct
+        r_net = self._parse(
+            ["샘플카페", "220-81-62517", "상품명 단가 수량 할인 금액", "커피 5,000 1 500 4,500", "할인금액 -500", "합계 4,500"] + tail
+        )
+        self.assertEqual([(it.name, it.amount) for it in r_net.items], [("커피", 4500)])
+        self.assertEqual((r_net.total_amount, r_net.discount_amount), (4500, 500))
+        assert r_net.validation is not None
+        self.assertTrue(r_net.validation.is_balanced)
+
+        # Attached/small negative discount lines still populate discount_amount without dropping items
+        r_small = self._parse(H + ["커피 1 4,500", "[할인금액]-500원", "합계 4,500"] + tail)
+        self.assertEqual((r_small.total_amount, r_small.discount_amount), (4500, 500))
+        r_tiny = self._parse(H + ["커피 1 4,500", "할인액 -50", "합계 4,500"] + tail)
+        self.assertEqual((r_tiny.total_amount, r_tiny.discount_amount), (4500, 50))
