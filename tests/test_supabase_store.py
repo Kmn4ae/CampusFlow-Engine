@@ -293,6 +293,15 @@ class TestSupabaseStore(unittest.TestCase):
         self.assertEqual(fake.receipts[0]["discount_amount"], 500)
         self.assertEqual(fake.receipts[0]["receipt_fingerprint"], "2208162517|202612040230|5000")
 
+        # A rescan that missed the discount (None) keeps the stored one; 0 is a real value and updates
+        fake.receipts[0]["discount_amount"] = 1200
+        store.update_receipt(rid, ReceiptData(merchant_name="샘플카페", business_number="220-81-62517", total_amount=5000))
+        self.assertEqual(fake.receipts[0]["discount_amount"], 1200)
+        store.update_receipt(
+            rid, ReceiptData(merchant_name="샘플카페", business_number="220-81-62517", total_amount=5000, discount_amount=0)
+        )
+        self.assertEqual(fake.receipts[0]["discount_amount"], 0)
+
         # Re-saving a rescan with no items and a garbled 0 total must not mark it balanced
         store.update_receipt(rid, ReceiptData(merchant_name="샘플카페", business_number="220-81-62517", total_amount=0))
         self.assertIs(fake.receipts[0]["is_balanced"], False)

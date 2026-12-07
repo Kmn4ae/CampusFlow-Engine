@@ -864,3 +864,31 @@ class TestReceiptFormatGate(unittest.TestCase):
         self.assertEqual(r.merchant_name, "카페 TIDY")
         r = self._parse(["샘플의원 TID 2506093", "220-81-62517", "아메리카노 4,500", "합계 4,500"])
         self.assertEqual(r.merchant_name, "샘플의원")
+
+    def test_discount_amount_counterexamples(self) -> None:
+        H = ["샘플마트", "220-81-62517", "상품명 수량 금액"]
+        tail = ["승인번호 30012345"]
+
+        def disc(lines: list[str]):
+            r = self._parse(H + lines + tail)
+            return r.total_amount, r.discount_amount
+
+        # 할인합계 / 할인총액 contain 합계 / 총액 but are discounts, never the total
+        self.assertEqual(disc(["사과 1 10,000", "할인합계 1,000", "합계 9,000"]), (9000, 1000))
+        self.assertEqual(disc(["사과 1 10,000", "할인총액 1,000", "합계 9,000"]), (9000, 1000))
+        # Same-priority summaries pick the larger one whatever the line order
+        self.assertEqual(disc(["사과 1 10,000", "할인금액 500", "총할인금액 1,500", "합계 8,500"])[1], 1500)
+        self.assertEqual(disc(["사과 1 10,000", "총할인금액 1,500", "할인금액 500", "합계 8,500"])[1], 1500)
+        # Named entries under 할인내역 are details; the negative discount item gives the total
+        self.assertEqual(
+            disc(["상품 1 12,000", "할인 -2,000", "합계 10,000", "할인내역", "제휴할인 1,200", "쿠폰할인 800"])[1], 2000
+        )
+        # ...but a summary label under 할인내역 still counts
+        self.assertEqual(disc(["상품 1 12,000", "합계 10,800", "할인내역", "제휴할인 1,200", "[할인금액]1,200원"])[1], 1200)
+        # A return is not a discount; thermal misreads of 할인 (말인/할긴) still are
+        self.assertIsNone(disc(["사과 1 10,000", "반품 배 1 -3,000", "합계 7,000"])[1])
+        self.assertEqual(disc(["사과 1 10,000", "판족/밥말인 -420", "합계 9,580"])[1], 420)
+
+        # A header split over two lines ("할인 금액" under "상품명 단가 수량") still sets the discount column
+        r = self._parse(["샘플마트", "220-81-62517", "상품명 단가 수량", "할인 금액", "커피 5,000 1 500 4,500", "합계 4,500"] + tail)
+        self.assertEqual([(it.name, it.amount) for it in r.items], [("커피", 4500)])
