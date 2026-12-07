@@ -1183,8 +1183,12 @@ class ReceiptParser:
             has_generic_sub = any(k in comp_no_exempt for k in _GENERIC_SUBTOTAL_KEYS)
             has_sub = has_exempt_sub or has_taxable_sub or has_generic_sub
             has_tax = any(k in comp for k in _TAX_KEYS) or bool(_FUZZY_TAX_RE.search(comp))
-            # 할인합계 / 할인총액 contain 합계 / 총액: a discount label is never a total
-            is_discount_label = any(k in comp for k in _DISCOUNT_TOTAL_KEYS)
+            # 할인합계 / 할인총액 contain 합계 / 총액: strip discount labels before checking total keys
+            # so "할인합계 1,000" is not a total, while "합계 4,500 할인금액" still extracts total 4,500
+            comp_no_discount = comp
+            for dk in _DISCOUNT_TOTAL_KEYS:
+                comp_no_discount = comp_no_discount.replace(dk, "")
+            is_discount_label = comp_no_discount != comp
 
             # Single line carrying both subtotal and tax (e.g. "공급가액 12,728 부가세 1,272")
             # or both taxable and tax-exempt subtotals ("과세금액 12,728 면세금액(*) 0")
@@ -1262,9 +1266,17 @@ class ReceiptParser:
                 i += 1
                 continue
 
-            if not is_title_like and not is_discount_label and any(k in comp for k in _SECONDARY_TOTAL_KEYS):
+            if not is_title_like and any(k in comp_no_discount for k in _SECONDARY_TOTAL_KEYS):
                 pending_name_line = None
-                amt, conf, i = _grab_summary_amount(i, text)
+                if is_discount_label:
+                    disc_hit = _extract_discount_summary(text, comp)
+                    if disc_hit is not None and not (in_discount_detail and disc_hit[0] == 1):
+                        discount_candidates.append((disc_hit[0], disc_hit[1], line.avg_confidence))
+                    total_text = re.sub("|".join(_spaced_label_regex(k) for k in _DISCOUNT_TOTAL_KEYS), " ", text)
+                    amt = _extract_amount_after_label(total_text, _SECONDARY_TOTAL_KEYS)
+                    conf = line.avg_confidence
+                else:
+                    amt, conf, i = _grab_summary_amount(i, text)
                 if amt is not None and abs(amt) >= 100:
                     secondary_totals.append((amt, conf))
                     footer_amounts.append(amt)
@@ -1274,9 +1286,17 @@ class ReceiptParser:
                 i += 1
                 continue
 
-            if not is_title_like and not is_discount_label and any(k in comp for k in _PRIMARY_TOTAL_KEYS):
+            if not is_title_like and any(k in comp_no_discount for k in _PRIMARY_TOTAL_KEYS):
                 pending_name_line = None
-                amt, conf, i = _grab_summary_amount(i, text)
+                if is_discount_label:
+                    disc_hit = _extract_discount_summary(text, comp)
+                    if disc_hit is not None and not (in_discount_detail and disc_hit[0] == 1):
+                        discount_candidates.append((disc_hit[0], disc_hit[1], line.avg_confidence))
+                    total_text = re.sub("|".join(_spaced_label_regex(k) for k in _DISCOUNT_TOTAL_KEYS), " ", text)
+                    amt = _extract_amount_after_label(total_text, _PRIMARY_TOTAL_KEYS)
+                    conf = line.avg_confidence
+                else:
+                    amt, conf, i = _grab_summary_amount(i, text)
                 if amt is not None:
                     primary_totals.append((amt, conf))
                     footer_amounts.append(amt)
@@ -1286,7 +1306,20 @@ class ReceiptParser:
                 i += 1
                 continue
 
-            if not is_title_like and (_is_footer_line(text) or is_discount_label) and (data.items or primary_totals):
+            # An inline negative discount line ("할인액 -500") inside the item table is an item deduction,
+            # not the start of the footer: keep parsing subsequent items instead of setting in_footer.
+            is_inline_neg_discount = (
+                not in_footer
+                and (is_discount_label or bool(_FUZZY_DISCOUNT_RE.search(text)))
+                and not comp.startswith("총")
+                and (_extract_last_amount(text) or 0) < 0
+            )
+            if (
+                not is_title_like
+                and not is_inline_neg_discount
+                and (_is_footer_line(text) or is_discount_label)
+                and (data.items or primary_totals)
+            ):
                 in_footer = True
                 pending_name_line = None
                 disc_hit = _extract_discount_summary(text, comp)

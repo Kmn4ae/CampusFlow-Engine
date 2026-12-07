@@ -842,6 +842,7 @@ class TestReceiptFormatGate(unittest.TestCase):
 
         # 5. No discount / policy text only -> None (never grab numbers from policy lines or totals before label)
         r5 = self._parse(H + ["상품명 수량 할인 금액", "커피 1 0 4,500", "합계 4,500 할인금액", "할인가/쿠폰재적용불가 7일이내"] + tail)
+        self.assertEqual(r5.total_amount, 4500)
         self.assertIsNone(r5.discount_amount)
 
     def test_later_page_header_and_tid_like_merchant_word(self) -> None:
@@ -892,3 +893,13 @@ class TestReceiptFormatGate(unittest.TestCase):
         # A header split over two lines ("할인 금액" under "상품명 단가 수량") still sets the discount column
         r = self._parse(["샘플마트", "220-81-62517", "상품명 단가 수량", "할인 금액", "커피 5,000 1 500 4,500", "합계 4,500"] + tail)
         self.assertEqual([(it.name, it.amount) for it in r.items], [("커피", 4500)])
+
+        # Same-line total + discount label extracts both without losing the total
+        self.assertEqual(disc(["사과 1 5,000", "합계 4,500 할인금액 500"]), (4500, 500))
+
+        # Interleaved negative discount line between items must not truncate later items
+        r_mid = self._parse(H + ["사과 1 5,000", "할인액 -500", "배 1 3,000", "합계 7,500"] + tail)
+        self.assertEqual([(it.name, it.amount) for it in r_mid.items], [("사과", 5000), ("할인액", -500), ("배", 3000)])
+        self.assertEqual((r_mid.total_amount, r_mid.discount_amount), (7500, 500))
+        assert r_mid.validation is not None
+        self.assertTrue(r_mid.validation.is_balanced)
