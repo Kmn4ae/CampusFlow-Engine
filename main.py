@@ -18,6 +18,7 @@ from engine import (
     get_supabase_credentials,
     is_valid_korean_biz_number,
     load_images,
+    refresh_balance,
 )
 
 
@@ -645,6 +646,7 @@ class ReceiptReviewApp:
             business_number_valid=is_valid_korean_biz_number(biz) if biz else None,
             format_reasons=[],
         )
+        refresh_balance(edited)
         classify_receipt_format(edited, image_quality_poor=val.image_quality_poor)
         if edited.validation.format_status != "reject":
             return edited, False

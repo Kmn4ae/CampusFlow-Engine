@@ -13,7 +13,7 @@ from .parser import (
     classify_receipt_format,
     is_valid_korean_biz_number,
 )
-from .schemas import LineItem, OcrLine, OcrToken, ReceiptData, ReceiptValidation
+from .schemas import LineItem, OcrLine, OcrToken, ReceiptData, ReceiptValidation, refresh_balance
 from .supabase_store import (
     DuplicateMatch,
     SaveReceiptResult,
@@ -391,6 +391,7 @@ __all__ = [
     "ReceiptOcrEngine",
     "ReceiptParser",
     "ReceiptValidation",
+    "refresh_balance",
     "classify_receipt_format",
     "SQLiteCatalogStore",
     "SaveReceiptResult",

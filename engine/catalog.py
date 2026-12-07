@@ -307,7 +307,7 @@ class SQLiteCatalogStore:
             self._conn.execute(
                 """
                 DELETE FROM catalog_items
-                WHERE business_number = ? AND canonical_name = ?
+                WHERE business_number = ? AND canonical_name = ? AND confirm_count = 1
                 """,
                 (biz, name),
             )

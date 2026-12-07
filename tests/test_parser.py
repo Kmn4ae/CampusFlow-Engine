@@ -2,7 +2,7 @@ import unittest
 
 from engine.ocr_paddle import group_tokens_into_lines
 from engine.parser import ReceiptParser, _repair_confused_digits, is_valid_korean_biz_number
-from engine.schemas import BoundingBox, LineItem, OcrToken
+from engine.schemas import BoundingBox, LineItem, OcrToken, compute_balance, refresh_balance
 
 
 def _tok(text: str, x1: float, y1: float, x2: float, y2: float, conf: float = 0.96) -> OcrToken:
@@ -918,6 +918,40 @@ class TestReceiptFormatGate(unittest.TestCase):
         self.assertEqual((r_small.total_amount, r_small.discount_amount), (4500, 500))
         r_tiny = self._parse(H + ["커피 1 4,500", "할인액 -50", "합계 4,500"] + tail)
         self.assertEqual((r_tiny.total_amount, r_tiny.discount_amount), (4500, 50))
+
+    def test_inline_discount_net_price_for_coupon_and_ocr_misread(self) -> None:
+        H = ["샘플패션", "220-81-62517"]
+        tail = ["승인번호 30012345"]
+        # Same shape as "할인30% -40,500 94,500": the discount name list is the one used for the discount amount
+        for label in ("할인30%", "쿠폰", "할긴30%"):
+            r = self._parse(H + ["니트 135,000", f"{label} -40,500 94,500", "합계 94,500"] + tail)
+            self.assertEqual([it.amount for it in r.items], [135000, -40500], label)
+            self.assertEqual(r.discount_amount, 40500, label)
+            assert r.validation is not None
+            self.assertTrue(r.validation.is_balanced, label)
+
+    def test_balance_check_is_one_rule(self) -> None:
+        H = ["샘플카페", "220-81-62517", "2026-12-03 14:22:10"]
+        tail = ["승인번호 30012345"]
+        # Only a subtotal printed: it stands in for the total, in the parser and on a DB re-save alike
+        r = self._parse(H + ["아메리카노 10,000", "소계 10,000"] + tail)
+        assert r.validation is not None
+        self.assertEqual((r.total_amount, r.validation.expected_total, r.validation.is_balanced), (None, 10000, True))
+        self.assertEqual(compute_balance(r), (10000, 10000, 0, True, None))
+
+        # An edit after OCR: the stored sums are refreshed, not kept from the OCR run
+        r = self._parse(H + ["아메리카노 4,500", "합계 5,000"] + tail)
+        assert r.validation is not None
+        self.assertFalse(r.validation.is_balanced)
+        r.items = [LineItem(name="아메리카노", quantity=1, unit_price=5000, amount=5000)]
+        refresh_balance(r)
+        self.assertEqual((r.validation.items_sum, r.validation.diff_amount, r.validation.is_balanced), (5000, 0, True))
+        self.assertFalse(any(w.startswith("Items sum (") for w in r.validation.warnings))
+        # ...and a new mismatch is reported again
+        r.items[0].amount = 4000
+        refresh_balance(r)
+        self.assertEqual((r.validation.diff_amount, r.validation.is_balanced), (1000, False))
+        self.assertEqual(sum(w.startswith("Items sum (") for w in r.validation.warnings), 1)
 
     def test_interleaved_negative_discounts_total_and_priority(self) -> None:
         H = ["샘플마트", "220-81-62517", "상품명 수량 금액"]

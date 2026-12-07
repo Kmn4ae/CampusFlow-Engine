@@ -37,19 +37,29 @@ def main() -> None:
     skipped = 0
 
     for path in files:
-        receipt = engine.process(path)
+        try:
+            receipt = engine.process(path)
+        except Exception as exc:  # one broken file must not stop the batch
+            skipped += 1
+            print(f"[ERROR] {path.name} -> {exc}")
+            continue
         val = receipt.validation
-        if val and val.is_balanced:
-            res = engine.learn(
-                receipt,
-                source_filename=path.name,
-                source_file=path,
-                upload_image=not args.no_upload,
-                allow_duplicate=args.allow_duplicate,
-            )
+        if val and val.is_balanced and val.format_status != "reject":
+            try:
+                res = engine.learn(
+                    receipt,
+                    source_filename=path.name,
+                    source_file=path,
+                    upload_image=not args.no_upload,
+                    allow_duplicate=args.allow_duplicate,
+                )
+            except Exception as exc:
+                skipped += 1
+                print(f"[ERROR] {path.name} -> {exc}")
+                continue
             if res is None:
                 inserted += 1
-                print(f"[OK] {path.name} -> {receipt.merchant_name} ({receipt.total_amount:,}원, local)")
+                print(f"[OK] {path.name} -> {receipt.merchant_name} ({receipt.total_amount or 0:,}원, local)")
             elif res.is_duplicate and res.image_backfilled:
                 duplicates += 1
                 backfilled += 1
@@ -68,11 +78,11 @@ def main() -> None:
                 img_str = f", image={res.image_path}" if res.image_path else ""
                 print(
                     f"[OK] {path.name} -> {receipt.merchant_name} "
-                    f"({receipt.total_amount:,}원, db_id={res.receipt_id}{img_str})"
+                    f"({receipt.total_amount or 0:,}원, db_id={res.receipt_id}{img_str})"
                 )
         else:
             skipped += 1
-            print(f"[SKIP/CHECK] {path.name} -> unbalanced or incomplete ({val.warnings if val else ''})")
+            print(f"[SKIP/CHECK] {path.name} -> unbalanced, rejected or incomplete ({val.warnings if val else ''})")
 
     print(
         f"\nSummary: inserted={inserted}, duplicates={duplicates} "

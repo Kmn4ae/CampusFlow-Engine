@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
@@ -40,6 +41,7 @@ class _FakeHttpClient:
         self.receipts: list[dict[str, Any]] = []
         self.receipt_items: list[dict[str, Any]] = []
         self.objects: dict[str, tuple[bytes, dict[str, str]]] = {}
+        self.fail_items_post = False
 
     def get(self, path: str, params: dict[str, str] | None = None) -> _FakeResponse:
         params = params or {}
@@ -133,7 +135,9 @@ class _FakeHttpClient:
             self.receipts.append(row)
             return _FakeResponse([row])
         if path == "/receipt_items":
-            rows = json if isinstance(json, list) else [json]
+            if self.fail_items_post:
+                return _FakeResponse({"code": "XX000"}, status_code=500)
+            rows = [dict(r, id=len(self.receipt_items) + i + 1) for i, r in enumerate(json if isinstance(json, list) else [json])]
             self.receipt_items.extend(rows)
             return _FakeResponse(rows)
         return _FakeResponse([])
@@ -182,13 +186,25 @@ class _FakeHttpClient:
         if path == "/catalog_items":
             biz = params.get("business_number", "").removeprefix("eq.")
             name = params.get("canonical_name", "").removeprefix("eq.")
+            only_count = int(params["confirm_count"].removeprefix("eq.")) if "confirm_count" in params else None
             self.items = [
                 r for r in self.items
-                if not (r["business_number"] == biz and r["canonical_name"] == name)
+                if not (
+                    r["business_number"] == biz
+                    and r["canonical_name"] == name
+                    and (only_count is None or r["confirm_count"] == only_count)
+                )
             ]
+        elif path == "/receipts":
+            rid = int(params["id"].removeprefix("eq."))
+            self.receipts = [r for r in self.receipts if r["id"] != rid]
         elif path == "/receipt_items":
             rid = int(params["receipt_id"].removeprefix("eq."))
-            self.receipt_items = [r for r in self.receipt_items if r["receipt_id"] != rid]
+            cut = int(params["id"].removeprefix("lt.")) if "id" in params else None
+            self.receipt_items = [
+                r for r in self.receipt_items
+                if not (r["receipt_id"] == rid and (cut is None or r["id"] < cut))
+            ]
         return _FakeResponse(None)
 
 
@@ -579,6 +595,71 @@ class TestSupabaseStore(unittest.TestCase):
         eng.learn(rescan, source_filename="meal.jpg", update_if_duplicate=True)
         self.assertEqual(fake.receipts[0]["representative"], "김철수")
         self.assertEqual(fake.receipts[0]["approval_number"], "30012345")
+
+    def _store_with_receipt(self):
+        fake = _FakeHttpClient()
+        store = SupabaseReceiptStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        base = ReceiptData(
+            merchant_name="샘플카페", business_number="220-81-62517", transaction_date="2026-12-04 02:30:00",
+            total_amount=5000, items=[LineItem(name="아메리카노", quantity=1, unit_price=5000, amount=5000)],
+        )
+        return fake, store, base
+
+    def test_save_receipt_rolls_back_header_when_items_fail(self) -> None:
+        fake, store, base = self._store_with_receipt()
+        fake.fail_items_post = True
+        with self.assertRaises(RuntimeError):
+            store.save_receipt(base, source_filename="a.jpg")
+        # No item-less header is left behind to be mistaken for a duplicate later
+        self.assertEqual(fake.receipts, [])
+
+    def test_update_receipt_keeps_old_items_until_new_ones_are_in(self) -> None:
+        fake, store, base = self._store_with_receipt()
+        rid = store.save_receipt(base, source_filename="a.jpg")
+        other = store.save_receipt(
+            ReceiptData(merchant_name="다른곳", business_number="220-81-62517", transaction_date="2026-12-05 10:00:00",
+                        total_amount=900, items=[LineItem(name="껌", quantity=1, unit_price=900, amount=900)]),
+            source_filename="b.jpg",
+        )
+        edited = replace(base, items=[LineItem(name="라떼", quantity=1, unit_price=5000, amount=5000)])
+
+        fake.fail_items_post = True
+        with self.assertRaises(RuntimeError):
+            store.update_receipt(rid, edited)
+        self.assertEqual([r["name"] for r in fake.receipt_items if r["receipt_id"] == rid], ["아메리카노"])
+
+        fake.fail_items_post = False
+        store.update_receipt(rid, edited)
+        self.assertEqual([r["name"] for r in fake.receipt_items if r["receipt_id"] == rid], ["라떼"])
+        self.assertEqual([r["name"] for r in fake.receipt_items if r["receipt_id"] == other], ["껌"])
+
+        # Saving with no items removes the old ones
+        store.update_receipt(rid, replace(base, items=[]))
+        self.assertEqual([r for r in fake.receipt_items if r["receipt_id"] == rid], [])
+
+    def test_update_receipt_balance_uses_subtotal_when_no_total_line(self) -> None:
+        fake, store, base = self._store_with_receipt()
+        rid = store.save_receipt(base, source_filename="a.jpg")
+        sub_only = replace(base, total_amount=None, subtotal=5000)
+        store.update_receipt(rid, sub_only)
+        self.assertTrue(fake.receipts[0]["is_balanced"])
+
+    def test_item_typo_cleanup_only_removes_single_confirmed_entries(self) -> None:
+        from engine.catalog import SQLiteCatalogStore
+
+        fake = _FakeHttpClient()
+        stores = [
+            SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake),
+            SQLiteCatalogStore(":memory:"),
+        ]
+        for st in stores:
+            for _ in range(3):
+                st.upsert_item(business_number="220-81-62517", barcode="", canonical_name="아메리카노", unit_price=4500)
+            st.upsert_item(business_number="220-81-62517", barcode="", canonical_name="아메리카", unit_price=4500)
+            st.delete_item_by_name("220-81-62517", "아메리카노")  # confirmed 3 times: stays
+            st.delete_item_by_name("220-81-62517", "아메리카")  # typo seen once: removed
+            names = [e.canonical_name for e in st.list_merchant_items("220-81-62517")]
+            self.assertEqual(names, ["아메리카노"], type(st).__name__)
 
 
 if __name__ == "__main__":
