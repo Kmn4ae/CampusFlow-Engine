@@ -8,7 +8,7 @@ import re
 from typing import Any
 
 from .catalog import AliasEntry, CatalogItemEntry, MerchantEntry
-from .schemas import ReceiptData, compute_balance
+from .schemas import ReceiptData, compute_balance, refreshed_warnings
 
 DEFAULT_STORAGE_BUCKET = "receipt-images"
 
@@ -604,6 +604,10 @@ class SupabaseReceiptStore(_PostgrestBase):
             "tax_consistent": tax_consistent,
             "updated_at": _utc_now_iso(),
         }
+        if receipt.validation:
+            # Stored warnings must follow the new arithmetic, or an old "Items sum (" mismatch outlives the fix
+            patch_payload["warnings"] = refreshed_warnings(receipt, receipt.validation.warnings)
+            patch_payload["business_number_valid"] = receipt.validation.business_number_valid
         # A re-scan often misses these (many receipts print no representative): a blank never
         # overwrites a value already confirmed on this receipt
         for key in ("representative", "approval_number"):
@@ -619,6 +623,7 @@ class SupabaseReceiptStore(_PostgrestBase):
             patch_payload["image_path"] = image_path.strip()
 
         self._patch("receipts", {"id": f"eq.{receipt_id}"}, patch_payload)
+        # shortcut: two REST calls (insert then delete old); move to one Postgres RPC if strict multi-writer atomicity is needed
         # New items go in first and the old ones are removed after: a failed insert keeps the old items
         # (identity ids only grow, so everything below the first new id is old)
         old_cut = None
@@ -642,7 +647,7 @@ class SupabaseReceiptStore(_PostgrestBase):
         image_path: str | None = None,
     ) -> int:
         val = receipt.validation
-        items_sum = val.items_sum if val else sum(it.amount for it in receipt.items)
+        items_sum, _, _, is_balanced, tax_consistent = compute_balance(receipt)
         resolved_hash = (file_hash if file_hash is not None else receipt.file_hash).strip()
         resolved_fp = (
             receipt_fingerprint
@@ -674,11 +679,11 @@ class SupabaseReceiptStore(_PostgrestBase):
             "discount_amount": receipt.discount_amount,
             "total_amount": receipt.total_amount,
             "items_sum": items_sum,
-            "is_balanced": bool(val.is_balanced) if val else False,
+            "is_balanced": is_balanced,
             "business_number_valid": val.business_number_valid if val else None,
-            "tax_consistent": val.tax_consistent if val else None,
+            "tax_consistent": tax_consistent,
             "blur_score": val.blur_score if val else None,
-            "warnings": list(val.warnings) if val else [],
+            "warnings": refreshed_warnings(receipt, val.warnings if val else []),
             "updated_at": _utc_now_iso(),
         }
         inserted = self._post("receipts", payload)

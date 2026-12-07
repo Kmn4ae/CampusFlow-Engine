@@ -34,13 +34,14 @@ def main() -> None:
     inserted = 0
     duplicates = 0
     backfilled = 0
-    skipped = 0
+    skipped = 0  # intended skips: unbalanced / rejected receipts
+    failed = 0  # exceptions from process() or learn()
 
     for path in files:
         try:
             receipt = engine.process(path)
         except Exception as exc:  # one broken file must not stop the batch
-            skipped += 1
+            failed += 1
             print(f"[ERROR] {path.name} -> {exc}")
             continue
         val = receipt.validation
@@ -54,7 +55,7 @@ def main() -> None:
                     allow_duplicate=args.allow_duplicate,
                 )
             except Exception as exc:
-                skipped += 1
+                failed += 1
                 print(f"[ERROR] {path.name} -> {exc}")
                 continue
             if res is None:
@@ -86,8 +87,10 @@ def main() -> None:
 
     print(
         f"\nSummary: inserted={inserted}, duplicates={duplicates} "
-        f"(images_backfilled={backfilled}), skipped={skipped}"
+        f"(images_backfilled={backfilled}), skipped={skipped}, failed={failed}"
     )
+    if failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

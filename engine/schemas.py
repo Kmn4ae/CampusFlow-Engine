@@ -169,10 +169,15 @@ def balance_warnings(data: ReceiptData) -> list[str]:
     return out
 
 
+def refreshed_warnings(data: ReceiptData, warnings: list[str]) -> list[str]:
+    """`warnings` with the arithmetic ones replaced by what the current data says."""
+    return [w for w in warnings if not w.startswith(_BALANCE_WARNING_PREFIXES)] + balance_warnings(data)
+
+
 def refresh_balance(data: ReceiptData) -> None:
     """Re-run the arithmetic on edited data: the stored OCR-time sums would otherwise go stale."""
     val = data.validation
     if val is None:
         return
     val.items_sum, val.expected_total, val.diff_amount, val.is_balanced, val.tax_consistent = compute_balance(data)
-    val.warnings = [w for w in val.warnings if not w.startswith(_BALANCE_WARNING_PREFIXES)] + balance_warnings(data)
+    val.warnings = refreshed_warnings(data, val.warnings)

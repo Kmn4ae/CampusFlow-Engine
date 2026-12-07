@@ -42,6 +42,7 @@ class _FakeHttpClient:
         self.receipt_items: list[dict[str, Any]] = []
         self.objects: dict[str, tuple[bytes, dict[str, str]]] = {}
         self.fail_items_post = False
+        self.next_item_id = 1  # identity column: never reuses an id, even after deletes
 
     def get(self, path: str, params: dict[str, str] | None = None) -> _FakeResponse:
         params = params or {}
@@ -137,7 +138,10 @@ class _FakeHttpClient:
         if path == "/receipt_items":
             if self.fail_items_post:
                 return _FakeResponse({"code": "XX000"}, status_code=500)
-            rows = [dict(r, id=len(self.receipt_items) + i + 1) for i, r in enumerate(json if isinstance(json, list) else [json])]
+            rows = []
+            for r in json if isinstance(json, list) else [json]:
+                rows.append(dict(r, id=self.next_item_id))
+                self.next_item_id += 1
             self.receipt_items.extend(rows)
             return _FakeResponse(rows)
         return _FakeResponse([])
@@ -643,6 +647,52 @@ class TestSupabaseStore(unittest.TestCase):
         sub_only = replace(base, total_amount=None, subtotal=5000)
         store.update_receipt(rid, sub_only)
         self.assertTrue(fake.receipts[0]["is_balanced"])
+
+    def test_update_receipt_twice_replaces_items_each_time(self) -> None:
+        fake, store, base = self._store_with_receipt()
+        rid = store.save_receipt(base, source_filename="a.jpg")
+        other = store.save_receipt(
+            replace(base, merchant_name="다른곳", items=[LineItem(name="껌", quantity=1, unit_price=5000, amount=5000)]),
+            source_filename="b.jpg",
+        )
+        for name in ("라떼", "모카"):
+            store.update_receipt(rid, replace(base, items=[LineItem(name=name, quantity=1, unit_price=5000, amount=5000)]))
+            self.assertEqual([r["name"] for r in fake.receipt_items if r["receipt_id"] == rid], [name])
+            self.assertEqual([r["name"] for r in fake.receipt_items if r["receipt_id"] == other], ["껌"])
+
+    def test_update_receipt_drops_stale_balance_warning(self) -> None:
+        fake, store, base = self._store_with_receipt()
+        unbalanced = replace(
+            base,
+            items=[LineItem(name="아메리카노", quantity=1, unit_price=4000, amount=4000)],
+            validation=ReceiptValidation(
+                items_sum=4000, expected_total=5000, diff_amount=1000, is_balanced=False, has_low_confidence=False,
+                warnings=["Low blur", "Items sum (4,000) differs from total (5,000) by 1,000."],
+            ),
+        )
+        rid = store.save_receipt(unbalanced, source_filename="a.jpg")
+        self.assertFalse(fake.receipts[0]["is_balanced"])
+
+        fixed = replace(unbalanced, items=base.items)  # validation is still the stale OCR-time one
+        store.update_receipt(rid, fixed)
+        row = fake.receipts[0]
+        self.assertTrue(row["is_balanced"])
+        self.assertEqual(row["warnings"], ["Low blur"])
+
+    def test_save_receipt_without_validation_computes_balance(self) -> None:
+        fake, store, base = self._store_with_receipt()
+        store.save_receipt(base, source_filename="a.jpg")
+        self.assertTrue(fake.receipts[0]["is_balanced"])
+        self.assertEqual(fake.receipts[0]["items_sum"], 5000)
+
+    def test_save_receipt_drops_stale_balance_warning(self) -> None:
+        fake, store, base = self._store_with_receipt()
+        stale = ReceiptValidation(
+            items_sum=4000, expected_total=5000, diff_amount=1000, is_balanced=False, has_low_confidence=False,
+            warnings=["Items sum (4,000) differs from total (5,000) by 1,000.", "Low blur"],
+        )
+        store.save_receipt(replace(base, validation=stale), source_filename="a.jpg")
+        self.assertEqual(fake.receipts[0]["warnings"], ["Low blur"])
 
     def test_item_typo_cleanup_only_removes_single_confirmed_entries(self) -> None:
         from engine.catalog import SQLiteCatalogStore
