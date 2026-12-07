@@ -581,7 +581,8 @@ class SupabaseReceiptStore(_PostgrestBase):
     ) -> int:
         """Update an existing receipt header and replace its line items with human-edited values."""
         items_sum = sum(it.amount for it in receipt.items)
-        is_balanced = receipt.total_amount is not None and items_sum == receipt.total_amount
+        # Same rule as the parser: an empty item list with a 0 total is never balanced
+        is_balanced = bool(receipt.items) and receipt.total_amount is not None and items_sum == receipt.total_amount
         tax_consistent = (
             abs((receipt.subtotal + receipt.tax) - receipt.total_amount) <= 10
             if (

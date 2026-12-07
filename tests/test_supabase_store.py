@@ -291,6 +291,10 @@ class TestSupabaseStore(unittest.TestCase):
         self.assertEqual(fake.receipts[0]["approval_number"], "00501694")
         self.assertEqual(fake.receipts[0]["receipt_fingerprint"], "2208162517|202612040230|5000")
 
+        # Re-saving a rescan with no items and a garbled 0 total must not mark it balanced
+        store.update_receipt(rid, ReceiptData(merchant_name="샘플카페", business_number="220-81-62517", total_amount=0))
+        self.assertIs(fake.receipts[0]["is_balanced"], False)
+
     def test_file_hash_and_semantic_fingerprint(self) -> None:
         raw = b"synthetic-receipt-image-bytes"
         h_bytes = compute_file_hash(raw)
