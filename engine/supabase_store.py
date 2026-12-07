@@ -8,7 +8,7 @@ import re
 from typing import Any
 
 from .catalog import AliasEntry, CatalogItemEntry, MerchantEntry
-from .schemas import ReceiptData
+from .schemas import ReceiptData, compute_balance, refreshed_warnings
 
 DEFAULT_STORAGE_BUCKET = "receipt-images"
 
@@ -417,7 +417,8 @@ class SupabaseCatalogStore(_PostgrestBase):
             return
         self._delete(
             "catalog_items",
-            {"business_number": f"eq.{biz}", "canonical_name": f"eq.{name}"},
+            # Only an entry confirmed once is a likely typo; a well-confirmed name stays
+            {"business_number": f"eq.{biz}", "canonical_name": f"eq.{name}", "confirm_count": "eq.1"},
         )
 
     def find_alias(self, business_number: str, raw_text: str) -> AliasEntry | None:
@@ -580,18 +581,7 @@ class SupabaseReceiptStore(_PostgrestBase):
         image_path: str | None = None,
     ) -> int:
         """Update an existing receipt header and replace its line items with human-edited values."""
-        items_sum = sum(it.amount for it in receipt.items)
-        # Same rule as the parser: an empty item list with a 0 total is never balanced
-        is_balanced = bool(receipt.items) and receipt.total_amount is not None and items_sum == receipt.total_amount
-        tax_consistent = (
-            abs((receipt.subtotal + receipt.tax) - receipt.total_amount) <= 10
-            if (
-                receipt.subtotal is not None
-                and receipt.tax is not None
-                and receipt.total_amount is not None
-            )
-            else None
-        )
+        items_sum, _, _, is_balanced, tax_consistent = compute_balance(receipt)
         fp = (
             receipt.receipt_fingerprint
             or compute_receipt_fingerprint(
@@ -614,6 +604,13 @@ class SupabaseReceiptStore(_PostgrestBase):
             "tax_consistent": tax_consistent,
             "updated_at": _utc_now_iso(),
         }
+        # Stored warnings must follow the new arithmetic, or an old "Items sum (" mismatch outlives the fix
+        if receipt.validation:
+            patch_payload["warnings"] = refreshed_warnings(receipt, receipt.validation.warnings)
+            patch_payload["business_number_valid"] = receipt.validation.business_number_valid
+        else:
+            stored = self._get("receipts", {"select": "warnings", "id": f"eq.{receipt_id}", "limit": "1"})
+            patch_payload["warnings"] = refreshed_warnings(receipt, (stored[0].get("warnings") if stored else None) or [])
         # A re-scan often misses these (many receipts print no representative): a blank never
         # overwrites a value already confirmed on this receipt
         for key in ("representative", "approval_number"):
@@ -629,23 +626,17 @@ class SupabaseReceiptStore(_PostgrestBase):
             patch_payload["image_path"] = image_path.strip()
 
         self._patch("receipts", {"id": f"eq.{receipt_id}"}, patch_payload)
-        self._delete("receipt_items", {"receipt_id": f"eq.{receipt_id}"})
+        # shortcut: two REST calls (insert then delete old); move to one Postgres RPC if strict multi-writer atomicity is needed
+        # New items go in first and the old ones are removed after: a failed insert keeps the old items
+        # (identity ids only grow, so everything below the first new id is old)
+        old_cut = None
         if receipt.items:
-            item_rows = [
-                {
-                    "receipt_id": receipt_id,
-                    "line_order": idx,
-                    "name": item.name,
-                    "barcode": item.barcode,
-                    "quantity": item.quantity,
-                    "unit_price": item.unit_price,
-                    "amount": item.amount,
-                    "confidence": round(item.confidence, 4),
-                    "raw_line": item.raw_line,
-                }
-                for idx, item in enumerate(receipt.items, start=1)
-            ]
-            self._post("receipt_items", item_rows, prefer="return=minimal")
+            new_rows = self._post("receipt_items", self._item_rows(receipt_id, receipt))
+            old_cut = min(int(r["id"]) for r in new_rows)
+        params = {"receipt_id": f"eq.{receipt_id}"}
+        if old_cut is not None:
+            params["id"] = f"lt.{old_cut}"
+        self._delete("receipt_items", params)
         return receipt_id
 
     def save_receipt(
@@ -659,7 +650,7 @@ class SupabaseReceiptStore(_PostgrestBase):
         image_path: str | None = None,
     ) -> int:
         val = receipt.validation
-        items_sum = val.items_sum if val else sum(it.amount for it in receipt.items)
+        items_sum, _, _, is_balanced, tax_consistent = compute_balance(receipt)
         resolved_hash = (file_hash if file_hash is not None else receipt.file_hash).strip()
         resolved_fp = (
             receipt_fingerprint
@@ -691,34 +682,45 @@ class SupabaseReceiptStore(_PostgrestBase):
             "discount_amount": receipt.discount_amount,
             "total_amount": receipt.total_amount,
             "items_sum": items_sum,
-            "is_balanced": bool(val.is_balanced) if val else False,
+            "is_balanced": is_balanced,
             "business_number_valid": val.business_number_valid if val else None,
-            "tax_consistent": val.tax_consistent if val else None,
+            "tax_consistent": tax_consistent,
             "blur_score": val.blur_score if val else None,
-            "warnings": list(val.warnings) if val else [],
+            "warnings": refreshed_warnings(receipt, val.warnings if val else []),
             "updated_at": _utc_now_iso(),
         }
         inserted = self._post("receipts", payload)
         receipt_id = int(inserted[0]["id"])
 
         if receipt.items:
-            item_rows = [
-                {
-                    "receipt_id": receipt_id,
-                    "line_order": idx,
-                    "name": item.name,
-                    "barcode": item.barcode,
-                    "quantity": item.quantity,
-                    "unit_price": item.unit_price,
-                    "amount": item.amount,
-                    "confidence": round(item.confidence, 4),
-                    "raw_line": item.raw_line,
-                }
-                for idx, item in enumerate(receipt.items, start=1)
-            ]
-            self._post("receipt_items", item_rows, prefer="return=minimal")
+            try:
+                self._post("receipt_items", self._item_rows(receipt_id, receipt), prefer="return=minimal")
+            except Exception:
+                # No header without items: a half-saved receipt would later be seen as a duplicate
+                try:
+                    self._delete("receipts", {"id": f"eq.{receipt_id}"})
+                except Exception:
+                    pass
+                raise
 
         return receipt_id
+
+    @staticmethod
+    def _item_rows(receipt_id: int, receipt: ReceiptData) -> list[dict[str, Any]]:
+        return [
+            {
+                "receipt_id": receipt_id,
+                "line_order": idx,
+                "name": item.name,
+                "barcode": item.barcode,
+                "quantity": item.quantity,
+                "unit_price": item.unit_price,
+                "amount": item.amount,
+                "confidence": round(item.confidence, 4),
+                "raw_line": item.raw_line,
+            }
+            for idx, item in enumerate(receipt.items, start=1)
+        ]
 
     @staticmethod
     def _row_to_dup(row: dict[str, Any], match_type: str) -> DuplicateMatch:

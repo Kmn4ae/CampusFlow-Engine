@@ -1,7 +1,15 @@
 from datetime import date
 import re
 
-from .schemas import BoundingBox, LineItem, OcrLine, ReceiptData, ReceiptValidation
+from .schemas import (
+    BoundingBox,
+    LineItem,
+    OcrLine,
+    ReceiptData,
+    ReceiptValidation,
+    balance_warnings,
+    compute_balance,
+)
 
 _BIZ_NO_RE = re.compile(r"(\d{3})\s*[-–—−]\s*(\d{2})\s*[-–—−]\s*(\d{5})")
 _BIZ_NO_COMPACT_RE = re.compile(r"(?<!\d)(\d{3})(\d{2})(\d{5})(?!\d)")
@@ -94,6 +102,8 @@ _TAX_KEYS = ("부가가치세", "부가세", "세액", "vat", "tax")
 _FUZZY_TAX_RE = re.compile(r"부.{0,2}가.{0,2}세")
 _DISCOUNT_TOTAL_KEYS = ("총할인금액", "총할인액", "총할인", "할인금액", "할인합계", "할인총액", "할인액")
 _DISCOUNT_SECONDARY_KEYS = ("제휴할인", "행사할인", "즉시할인", "쿠폰할인")
+# Words that mark an item line as a discount (할긴/말인 are thermal-OCR misreads of 할인)
+_DISCOUNT_NAME_WORDS = ("할인", "할긴", "말인", "dc", "에누리", "쿠폰")
 _FUZZY_DISCOUNT_RE = re.compile(r"(?:총\s*)?할\s*[인긴]\s*(?:[금글]\s*)?액")
 # Thermal OCR variants of summary labels (판매금액/판매글액, 받을금액/받물금액, 할인금액/할긴금액, 주문금액)
 _FUZZY_FOOTER_RE = re.compile(r"(?:판매|주문|받[을물은]|할[인긴]|결제|청구|영수|합계).{0,2}[금글]액")
@@ -1540,7 +1550,7 @@ class ReceiptParser:
                         and item.unit_price < 0 < item.amount
                         and data.items
                         and data.items[-1].amount + item.unit_price == item.amount
-                        and any(k in _compact(item.name) for k in ("할인", "dc", "에누리"))
+                        and any(k in _compact(item.name) for k in _DISCOUNT_NAME_WORDS)
                     ):
                         item.amount = item.unit_price
                         item.quantity = 1
@@ -1650,7 +1660,7 @@ class ReceiptParser:
             neg_sum = sum(
                 -it.amount
                 for it in data.items
-                if it.amount < 0 and any(k in _compact(it.name) for k in ("할인", "할긴", "말인", "dc", "에누리", "쿠폰"))
+                if it.amount < 0 and any(k in _compact(it.name) for k in _DISCOUNT_NAME_WORDS)
             )
             if neg_sum > 0:
                 data.discount_amount = neg_sum
@@ -1707,16 +1717,8 @@ class ReceiptParser:
         lines: list[OcrLine],
         field_confidences: list[float] | None = None,
     ) -> ReceiptValidation:
-        items_sum = sum(item.amount for item in data.items)
+        items_sum, expected_total, diff, is_balanced, tax_consistent = compute_balance(data)
         warnings: list[str] = []
-
-        expected_total = data.total_amount
-        if expected_total is None and data.subtotal is not None:
-            expected_total = data.subtotal + (data.tax or 0)
-
-        diff = (expected_total - items_sum) if expected_total is not None else 0
-        # An empty item list with a garbled 0 total is never "balanced"
-        is_balanced = bool(data.items) and expected_total is not None and diff == 0
 
         # 1. Business registration number NTS checksum check
         biz_valid: bool | None = None
@@ -1727,17 +1729,7 @@ class ReceiptParser:
                     f"Business number ({data.business_number}) failed NTS checksum verification."
                 )
 
-        # 2. Tax arithmetic consistency check (subtotal + tax == expected_total)
-        tax_consistent: bool | None = None
-        if expected_total is not None and data.subtotal is not None and data.tax is not None:
-            tax_diff = abs((data.subtotal + data.tax) - expected_total)
-            tax_consistent = tax_diff <= 10
-            if not tax_consistent:
-                warnings.append(
-                    f"Subtotal ({data.subtotal:,}) + tax ({data.tax:,}) differs from total ({expected_total:,})."
-                )
-
-        # 3. Evaluate OCR confidence on extracted accounting fields & items first;
+        # 2. Evaluate OCR confidence on extracted accounting fields & items first;
         # only include decorative/unparsed raw lines when arithmetic is unbalanced.
         checked_confs = list(field_confidences or []) + [item.confidence for item in data.items]
         if not is_balanced or not checked_confs:
@@ -1747,24 +1739,7 @@ class ReceiptParser:
         if has_low_conf:
             warnings.append("Low OCR confidence detected on one or more extracted fields.")
 
-        if expected_total is None:
-            warnings.append("Total amount could not be detected.")
-            return ReceiptValidation(
-                items_sum=items_sum,
-                expected_total=None,
-                diff_amount=0,
-                is_balanced=False,
-                has_low_confidence=has_low_conf,
-                business_number_valid=biz_valid,
-                tax_consistent=tax_consistent,
-                warnings=warnings,
-            )
-
-        if not is_balanced and data.items:
-            warnings.append(
-                f"Items sum ({items_sum:,}) differs from total ({expected_total:,}) by {diff:,}."
-            )
-
+        warnings.extend(balance_warnings(data))
         return ReceiptValidation(
             items_sum=items_sum,
             expected_total=expected_total,

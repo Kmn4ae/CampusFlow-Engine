@@ -135,3 +135,49 @@ class ReceiptData:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def compute_balance(data: ReceiptData) -> tuple[int, int | None, int, bool, bool | None]:
+    """The one arithmetic check (parser, GUI re-check, DB re-save): items_sum, expected_total, diff,
+    is_balanced, tax_consistent. Without a total line, subtotal + tax stands in for it."""
+    items_sum = sum(it.amount for it in data.items)
+    expected = data.total_amount
+    if expected is None and data.subtotal is not None:
+        expected = data.subtotal + (data.tax or 0)
+    diff = expected - items_sum if expected is not None else 0
+    # An empty item list with a garbled 0 total is never "balanced"
+    is_balanced = bool(data.items) and expected is not None and diff == 0
+    tax_consistent = None
+    if expected is not None and data.subtotal is not None and data.tax is not None:
+        tax_consistent = abs(data.subtotal + data.tax - expected) <= 10
+    return items_sum, expected, diff, is_balanced, tax_consistent
+
+
+# Warning texts that depend only on the arithmetic, so a re-check can replace exactly these
+_BALANCE_WARNING_PREFIXES = ("Subtotal (", "Items sum (", "Total amount could not")
+
+
+def balance_warnings(data: ReceiptData) -> list[str]:
+    items_sum, expected, diff, is_balanced, tax_consistent = compute_balance(data)
+    out: list[str] = []
+    if tax_consistent is False:
+        out.append(f"Subtotal ({data.subtotal:,}) + tax ({data.tax:,}) differs from total ({expected:,}).")
+    if expected is None:
+        out.append("Total amount could not be detected.")
+    elif not is_balanced and data.items:
+        out.append(f"Items sum ({items_sum:,}) differs from total ({expected:,}) by {diff:,}.")
+    return out
+
+
+def refreshed_warnings(data: ReceiptData, warnings: list[str]) -> list[str]:
+    """`warnings` with the arithmetic ones replaced by what the current data says."""
+    return [w for w in warnings if not w.startswith(_BALANCE_WARNING_PREFIXES)] + balance_warnings(data)
+
+
+def refresh_balance(data: ReceiptData) -> None:
+    """Re-run the arithmetic on edited data: the stored OCR-time sums would otherwise go stale."""
+    val = data.validation
+    if val is None:
+        return
+    val.items_sum, val.expected_total, val.diff_amount, val.is_balanced, val.tax_consistent = compute_balance(data)
+    val.warnings = refreshed_warnings(data, val.warnings)

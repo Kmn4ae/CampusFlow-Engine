@@ -66,6 +66,16 @@ class TestExcelExporter(unittest.TestCase):
         self.assertEqual(summary_rows[1][6:10], ["4545", "455", "1000", "5000"])
         self.assertEqual(item_rows[1][2], "아메리카노")
 
+    def test_balance_columns_are_recomputed_not_read_from_stale_validation(self) -> None:
+        items = [LineItem(name="아메리카노", quantity=1, unit_price=5000, amount=5000)]
+        stale = ReceiptValidation(
+            items_sum=4000, expected_total=5000, diff_amount=1000, is_balanced=False, has_low_confidence=False
+        )
+        for validation in (None, stale):
+            receipt = ReceiptData(merchant_name="샘플카페", total_amount=5000, items=items, validation=validation)
+            row = _read_sheet_rows(export_excel([receipt]), "xl/worksheets/sheet1.xml")[1]
+            self.assertEqual(row[-3:], ["5000", "OK", "0"], validation)  # the reader skips blank cells
+
     def test_text_that_looks_like_a_formula_stays_text(self) -> None:
         receipt = ReceiptData(
             merchant_name='=HYPERLINK("http://example.com","상호")',

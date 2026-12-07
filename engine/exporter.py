@@ -3,7 +3,7 @@ from pathlib import Path
 
 import xlsxwriter
 
-from .schemas import ReceiptData
+from .schemas import ReceiptData, compute_balance
 
 
 def export_excel(
@@ -62,7 +62,8 @@ def export_excel(
 
     item_row = 1
     for idx, receipt in enumerate(receipts, start=1):
-        val = receipt.validation
+        # Recomputed: an edited receipt's cached validation may be stale or missing
+        items_sum, _, diff, is_balanced, _ = compute_balance(receipt)
         summary_ws.write(idx, 0, idx)
         summary_ws.write(idx, 1, receipt.merchant_name)
         summary_ws.write(idx, 2, receipt.business_number)
@@ -73,9 +74,9 @@ def export_excel(
         summary_ws.write(idx, 7, receipt.tax if receipt.tax is not None else "", money_fmt)
         summary_ws.write(idx, 8, receipt.discount_amount if receipt.discount_amount is not None else "", money_fmt)
         summary_ws.write(idx, 9, receipt.total_amount if receipt.total_amount is not None else "", money_fmt)
-        summary_ws.write(idx, 10, val.items_sum if val else "", money_fmt)
-        summary_ws.write(idx, 11, "OK" if (val and val.is_balanced) else "CHECK")
-        summary_ws.write(idx, 12, val.diff_amount if val else "", money_fmt)
+        summary_ws.write(idx, 10, items_sum, money_fmt)
+        summary_ws.write(idx, 11, "OK" if is_balanced else "CHECK")
+        summary_ws.write(idx, 12, diff, money_fmt)
 
         for item in receipt.items:
             items_ws.write(item_row, 0, idx)
