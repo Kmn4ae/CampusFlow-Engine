@@ -377,10 +377,12 @@ class ReceiptReviewApp:
         row_frame = tk.Frame(self.items_inner, pady=1)
         row_frame.pack(fill="x", padx=2)
 
-        e_name = tk.Entry(row_frame, width=26, bg=bg)
-        e_qty = tk.Entry(row_frame, width=5, bg=bg)
-        e_unit = tk.Entry(row_frame, width=9, bg=bg)
-        e_amt = tk.Entry(row_frame, width=10, bg=bg)
+        # The light row colours are fixed, so fix the text too: macOS dark mode would draw it white
+        colors = {"bg": bg, "fg": "#111827", "insertbackground": "#111827"}
+        e_name = tk.Entry(row_frame, width=26, **colors)
+        e_qty = tk.Entry(row_frame, width=5, **colors)
+        e_unit = tk.Entry(row_frame, width=9, **colors)
+        e_amt = tk.Entry(row_frame, width=10, **colors)
 
         e_name.insert(0, name)
         e_qty.insert(0, str(quantity))
