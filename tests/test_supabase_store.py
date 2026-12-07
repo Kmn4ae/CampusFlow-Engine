@@ -83,6 +83,9 @@ class _FakeHttpClient:
             return _FakeResponse(rows)
         if path == "/receipts":
             rows = list(self.receipts)
+            if "id" in params:
+                rid = int(params["id"].removeprefix("eq."))
+                rows = [r for r in rows if r["id"] == rid]
             if "user_id" in params:
                 uf = params["user_id"]
                 if uf == "is.null":
@@ -684,6 +687,15 @@ class TestSupabaseStore(unittest.TestCase):
         store.save_receipt(base, source_filename="a.jpg")
         self.assertTrue(fake.receipts[0]["is_balanced"])
         self.assertEqual(fake.receipts[0]["items_sum"], 5000)
+
+    def test_update_receipt_without_validation_refreshes_arithmetic_warnings_only(self) -> None:
+        fake, store, base = self._store_with_receipt()
+        rid = store.save_receipt(replace(base, items=[LineItem(name="아메리카노", quantity=1, unit_price=4000, amount=4000)]), source_filename="a.jpg")
+        fake.receipts[0]["warnings"].append("Low blur")
+        self.assertTrue(any(w.startswith("Items sum (") for w in fake.receipts[0]["warnings"]))
+        store.update_receipt(rid, base)  # corrected to 5,000; no validation attached
+        self.assertEqual(fake.receipts[0]["warnings"], ["Low blur"])
+        self.assertTrue(fake.receipts[0]["is_balanced"])
 
     def test_save_receipt_drops_stale_balance_warning(self) -> None:
         fake, store, base = self._store_with_receipt()

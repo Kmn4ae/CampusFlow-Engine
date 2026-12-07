@@ -604,10 +604,13 @@ class SupabaseReceiptStore(_PostgrestBase):
             "tax_consistent": tax_consistent,
             "updated_at": _utc_now_iso(),
         }
+        # Stored warnings must follow the new arithmetic, or an old "Items sum (" mismatch outlives the fix
         if receipt.validation:
-            # Stored warnings must follow the new arithmetic, or an old "Items sum (" mismatch outlives the fix
             patch_payload["warnings"] = refreshed_warnings(receipt, receipt.validation.warnings)
             patch_payload["business_number_valid"] = receipt.validation.business_number_valid
+        else:
+            stored = self._get("receipts", {"select": "warnings", "id": f"eq.{receipt_id}", "limit": "1"})
+            patch_payload["warnings"] = refreshed_warnings(receipt, (stored[0].get("warnings") if stored else None) or [])
         # A re-scan often misses these (many receipts print no representative): a blank never
         # overwrites a value already confirmed on this receipt
         for key in ("representative", "approval_number"):
