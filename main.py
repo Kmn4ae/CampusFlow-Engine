@@ -160,6 +160,7 @@ class ReceiptReviewApp:
             ("transaction_date", "거래일시"),
             ("subtotal", "공급가액"),
             ("tax", "부가세"),
+            ("discount_amount", "할인금액"),
             ("total_amount", "총합계"),
         ]
         for row_idx, (key, label) in enumerate(fields):
@@ -495,6 +496,7 @@ class ReceiptReviewApp:
             "transaction_date": receipt.transaction_date,
             "subtotal": "" if receipt.subtotal is None else str(receipt.subtotal),
             "tax": "" if receipt.tax is None else str(receipt.tax),
+            "discount_amount": "" if receipt.discount_amount is None else str(receipt.discount_amount),
             "total_amount": "" if receipt.total_amount is None else str(receipt.total_amount),
         }
         for key, entry in self.meta_entries.items():
@@ -597,6 +599,7 @@ class ReceiptReviewApp:
             transaction_date=self.meta_entries["transaction_date"].get().strip(),
             subtotal=_parse_int_safe(self.meta_entries["subtotal"].get()),
             tax=_parse_int_safe(self.meta_entries["tax"].get()),
+            discount_amount=_parse_int_safe(self.meta_entries["discount_amount"].get()),
             total_amount=_parse_int_safe(self.meta_entries["total_amount"].get()),
             items=items,
             validation=self.current_receipt.validation if self.current_receipt else None,

@@ -37,6 +37,7 @@ def export_excel(
         "거래일시",
         "공급가액",
         "부가세",
+        "할인금액",
         "총합계",
         "품목합계",
         "검산일치",
@@ -70,10 +71,11 @@ def export_excel(
         summary_ws.write(idx, 5, receipt.transaction_date)
         summary_ws.write(idx, 6, receipt.subtotal if receipt.subtotal is not None else "", money_fmt)
         summary_ws.write(idx, 7, receipt.tax if receipt.tax is not None else "", money_fmt)
-        summary_ws.write(idx, 8, receipt.total_amount if receipt.total_amount is not None else "", money_fmt)
-        summary_ws.write(idx, 9, val.items_sum if val else "", money_fmt)
-        summary_ws.write(idx, 10, "OK" if (val and val.is_balanced) else "CHECK")
-        summary_ws.write(idx, 11, val.diff_amount if val else "", money_fmt)
+        summary_ws.write(idx, 8, receipt.discount_amount if receipt.discount_amount is not None else "", money_fmt)
+        summary_ws.write(idx, 9, receipt.total_amount if receipt.total_amount is not None else "", money_fmt)
+        summary_ws.write(idx, 10, val.items_sum if val else "", money_fmt)
+        summary_ws.write(idx, 11, "OK" if (val and val.is_balanced) else "CHECK")
+        summary_ws.write(idx, 12, val.diff_amount if val else "", money_fmt)
 
         for item in receipt.items:
             items_ws.write(item_row, 0, idx)

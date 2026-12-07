@@ -266,6 +266,7 @@ class TestSupabaseStore(unittest.TestCase):
             transaction_date="2026-12-04 02:30:00",
             subtotal=4545,
             tax=455,
+            discount_amount=500,
             total_amount=5000,
             items=[
                 LineItem(name="아메리카노", quantity=1, unit_price=5000, amount=5000, confidence=0.98)
@@ -289,6 +290,7 @@ class TestSupabaseStore(unittest.TestCase):
         self.assertEqual(fake.receipt_items[0]["receipt_id"], 1)
         self.assertEqual(fake.receipts[0]["representative"], "홍길동")
         self.assertEqual(fake.receipts[0]["approval_number"], "00501694")
+        self.assertEqual(fake.receipts[0]["discount_amount"], 500)
         self.assertEqual(fake.receipts[0]["receipt_fingerprint"], "2208162517|202612040230|5000")
 
         # Re-saving a rescan with no items and a garbled 0 total must not mark it balanced
@@ -517,6 +519,7 @@ class TestSupabaseStore(unittest.TestCase):
             representative="김철수",
             approval_number="30012345",
             transaction_date="2026-12-04 12:00",
+            discount_amount=1000,
             total_amount=12000,
             items=[
                 LineItem(
@@ -543,6 +546,7 @@ class TestSupabaseStore(unittest.TestCase):
         self.assertEqual(fake.receipts[0]["merchant_name"], "샘플식당")
         self.assertEqual(fake.receipts[0]["representative"], "김철수")
         self.assertEqual(fake.receipts[0]["approval_number"], "30012345")
+        self.assertEqual(fake.receipts[0]["discount_amount"], 1000)
         self.assertEqual(len(fake.receipt_items), 1)
         self.assertEqual(fake.receipt_items[0]["name"], "쫄비빔만두")
 

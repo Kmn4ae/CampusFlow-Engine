@@ -698,6 +698,7 @@ class TestReceiptFormatGate(unittest.TestCase):
         self.assertEqual(len(r.items), 1)
         self.assertEqual((r.items[0].name, r.items[0].amount), ("01아메리카노", 10990))
         self.assertEqual((r.subtotal, r.tax, r.total_amount), (9991, 999, 10990))
+        self.assertEqual(r.discount_amount, 1010)
         assert r.validation is not None
         self.assertTrue(r.validation.is_balanced)
         self.assertTrue(r.validation.tax_consistent)
@@ -818,6 +819,30 @@ class TestReceiptFormatGate(unittest.TestCase):
         # A VAT rate after the label is not the VAT amount
         r = self._parse(H + ["상품명 수량 금액", "커피 1 11,000", "공급가액 10,000 부가세 10% 1,000", "합계 11,000"] + tail)
         self.assertEqual((r.subtotal, r.tax), (10000, 1000))
+
+    def test_discount_amount_extraction_variants_and_guards(self) -> None:
+        H = ["샘플카페", "220-81-62517"]
+        tail = ["승인번호 30012345"]
+
+        # 1. Bracketed summary discount after total (e.g. partnership discount)
+        r1 = self._parse(H + ["상품명 수량 할인 금액", "음료 1 0 12,000", "합계 12,000", "01.제휴할인: 1,200", "[할인금액]1,200원"] + tail)
+        self.assertEqual(r1.discount_amount, 1200)
+
+        # 2. Explicit zero summary discount ("총할 인액: 0")
+        r2 = self._parse(H + ["상품명 수량 금액", "과자 1 5,000", "합계 5,000", "총할 인액: 0"] + tail)
+        self.assertEqual(r2.discount_amount, 0)
+
+        # 3. Fallback sum of negative discount items when no summary discount line exists
+        r3 = self._parse(H + ["니트 135,000", "할인30% 30% -40,500 94,500", "바지 105,000", "할인40% 40% -42,000 63,000", "합계 157,500"] + tail)
+        self.assertEqual(r3.discount_amount, 82500)
+
+        # 4. Next-line discount amount ("할인금액" / "1,000")
+        r4 = self._parse(H + ["사과 2,000", "할인금액", "1,000", "합계 2,000"] + tail)
+        self.assertEqual(r4.discount_amount, 1000)
+
+        # 5. No discount / policy text only -> None (never grab numbers from policy lines or totals before label)
+        r5 = self._parse(H + ["상품명 수량 할인 금액", "커피 1 0 4,500", "합계 4,500 할인금액", "할인가/쿠폰재적용불가 7일이내"] + tail)
+        self.assertIsNone(r5.discount_amount)
 
     def test_later_page_header_and_tid_like_merchant_word(self) -> None:
         from engine.schemas import OcrLine
