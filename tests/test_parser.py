@@ -918,3 +918,24 @@ class TestReceiptFormatGate(unittest.TestCase):
         self.assertEqual((r_small.total_amount, r_small.discount_amount), (4500, 500))
         r_tiny = self._parse(H + ["커피 1 4,500", "할인액 -50", "합계 4,500"] + tail)
         self.assertEqual((r_tiny.total_amount, r_tiny.discount_amount), (4500, 50))
+
+    def test_interleaved_negative_discounts_total_and_priority(self) -> None:
+        H = ["샘플마트", "220-81-62517", "상품명 수량 금액"]
+        tail = ["승인번호 30012345"]
+
+        # Several negative discount lines between items add up (500 + 300), not just the largest one
+        r = self._parse(H + ["사과 1 5,000", "할인액 -500", "배 1 3,000", "할인액 -300", "합계 7,200"] + tail)
+        self.assertEqual((r.total_amount, r.discount_amount), (7200, 800))
+        assert r.validation is not None
+        self.assertTrue(r.validation.is_balanced)
+
+        # The paid total equals items minus the deferred discount, whatever the line order
+        for totals in (["상품합계 8,000", "결제금액 7,500"], ["결제금액 7,500", "상품합계 8,000"]):
+            r = self._parse(H + ["사과 1 5,000", "할인액 -500", "배 1 3,000"] + totals + tail)
+            self.assertEqual((r.total_amount, r.discount_amount), (7500, 500), totals)
+            assert r.validation is not None
+            self.assertTrue(r.validation.is_balanced, totals)
+
+        # An explicit 총할인금액 0 is not overridden by a lower-priority 제휴할인 500
+        r = self._parse(H + ["사과 1 5,000", "합계 5,000", "총할인금액 0", "제휴할인 500"] + tail)
+        self.assertEqual(r.discount_amount, 0)

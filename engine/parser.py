@@ -1089,6 +1089,8 @@ class ReceiptParser:
         primary_totals: list[tuple[int, float]] = []
         secondary_totals: list[tuple[int, float]] = []
         discount_candidates: list[tuple[int, int, float]] = []
+        # Negative discount lines before the footer: per-item deductions or a summary under net items
+        deferred_discount_candidates: list[tuple[int, int, float]] = []
         in_discount_detail = False
         footer_amounts: list[int] = []
         pending_discounts: list[LineItem] = []
@@ -1320,7 +1322,7 @@ class ReceiptParser:
                 pending_name_line = None
                 disc_hit = _extract_discount_summary(text, comp)
                 if disc_hit is not None and not (in_discount_detail and disc_hit[0] == 1):
-                    discount_candidates.append((disc_hit[0], disc_hit[1], line.avg_confidence))
+                    deferred_discount_candidates.append((disc_hit[0], disc_hit[1], line.avg_confidence))
                 neg_amt = _extract_last_amount(text)
                 if neg_amt is not None and neg_amt < 0:
                     parts_d = _split_line_parts(line)
@@ -1589,12 +1591,19 @@ class ReceiptParser:
             else None
         )
 
+        net_items_sum = items_sum + sum(d.amount for d in pending_discounts)
+
         def _pick_best_total(candidates: list[tuple[int, float]]) -> tuple[int, float] | None:
             if not candidates:
                 return None
             # Ignore garbled 0 totals when positive candidates exist
             positive = [(a, c) for a, c in candidates if a != 0]
             pool = positive if positive else candidates
+            # Items minus the deferred discount lines is the amount paid (상품합계 8,000 / 결제금액 7,500)
+            if pending_discounts and net_items_sum > 0:
+                matched = [(a, c) for a, c in pool if a == net_items_sum]
+                if matched:
+                    return max(matched, key=lambda x: x[1])
             if items_sum > 0:
                 matched = [(a, c) for a, c in pool if a == items_sum]
                 if matched:
@@ -1614,18 +1623,27 @@ class ReceiptParser:
             data.total_amount = tax_sum
 
         # 5b. Apply footer discounts only when they move the item sum closer to the total
+        pending_applied = False
         if pending_discounts and data.total_amount is not None:
             disc_sum = sum(d.amount for d in pending_discounts)
             cur_sum = sum(it.amount for it in data.items)
             if abs(cur_sum + disc_sum - data.total_amount) < abs(cur_sum - data.total_amount):
                 data.items.extend(pending_discounts)
+                pending_applied = True
 
         # 5b2. Select receipt-level discount_amount (summary line first, else sum of negative discount items;
         # returns are not discounts, 할긴/말인 are thermal misreads of 할인 e.g. "판족/밥말인 -420")
+        best_disc: tuple[int, int, float] | None = None
         if discount_candidates:
-            non_zero = [c for c in discount_candidates if c[1] > 0]
-            pool = non_zero if non_zero else discount_candidates
-            best_disc = max(pool, key=lambda c: (c[0], c[1], c[2]))
+            # Highest priority first: an explicit 총할인금액 0 is not overridden by a lower 제휴할인 500
+            top = max(c[0] for c in discount_candidates)
+            tier = [c for c in discount_candidates if c[0] == top]
+            pool = [c for c in tier if c[1] > 0] or tier
+            best_disc = max(pool, key=lambda c: (c[1], c[2]))
+        elif deferred_discount_candidates and not pending_applied:
+            # Negative lines under already-net items summarise a discount already taken ("[할인금액]-500원")
+            best_disc = max(deferred_discount_candidates, key=lambda c: (c[0], c[1], c[2]))
+        if best_disc is not None:
             data.discount_amount = best_disc[1]
             field_confidences.append(best_disc[2])
         elif data.total_amount is None or data.total_amount >= 0:
