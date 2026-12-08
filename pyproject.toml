@@ -27,3 +27,7 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["engine*"]
+
+[tool.pyright]
+venvPath = "."
+venv = ".venv"
