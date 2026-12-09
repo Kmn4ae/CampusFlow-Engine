@@ -84,25 +84,47 @@ class ReceiptOcrEngine:
         self.catalog_store: CatalogStore | None = catalog_store
         self.receipt_store: SupabaseReceiptStore | None = receipt_store
         self.storage_store: SupabaseStorageStore | None = storage_store
+        self._owned_stores: list[Any] = []
         if self.catalog_store is None and self.config.enable_normalizer:
             creds = get_supabase_credentials()
             if creds is not None:
                 self.catalog_store = SupabaseCatalogStore(creds[0], creds[1])
+                self._owned_stores.append(self.catalog_store)
                 if self.receipt_store is None:
                     self.receipt_store = SupabaseReceiptStore(creds[0], creds[1])
+                    self._owned_stores.append(self.receipt_store)
                 if self.storage_store is None:
                     self.storage_store = SupabaseStorageStore(
                         creds[0],
                         creds[1],
                         bucket=self.config.storage_bucket,
                     )
+                    self._owned_stores.append(self.storage_store)
             else:
                 self.catalog_store = SQLiteCatalogStore(self.config.catalog_db_path)
+                self._owned_stores.append(self.catalog_store)
         self.normalizer = (
             ReceiptNormalizer(self.catalog_store)
             if (self.config.enable_normalizer and self.catalog_store is not None)
             else None
         )
+
+    def close(self) -> None:
+        """Close HTTP/SQLite connections created by this engine (caller-injected stores stay open)."""
+        stores = list(self._owned_stores)
+        self._owned_stores.clear()
+        for store in stores:
+            if hasattr(store, "close"):
+                try:
+                    store.close()
+                except Exception:
+                    pass
+
+    def __enter__(self) -> "ReceiptOcrEngine":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
     @property
     def storage_backend_label(self) -> str:
@@ -181,8 +203,11 @@ class ReceiptOcrEngine:
                 classify_receipt_format(retry_receipt, image_quality_poor=image_quality_poor)
                 if _score_receipt(retry_receipt) > _score_receipt(receipt):
                     receipt = retry_receipt
-            except Exception:
-                pass
+            except Exception as exc:
+                if receipt.validation is not None:
+                    receipt.validation.warnings.append(
+                        f"2차 구김 펴기 인식 실패 ({type(exc).__name__}): 1차 인식 결과를 사용합니다."
+                    )
 
         # Apply catalog-backed normalization & suggestions (Tier 1 barcode -> Tier 2 merchant -> Tier 3 global)
         if self.normalizer is not None:

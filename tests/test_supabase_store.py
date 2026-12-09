@@ -88,11 +88,18 @@ class _FakeHttpClient:
         if path == "/catalog_aliases":
             rows = list(self.aliases)
             if "business_number" in params:
-                biz = params["business_number"].removeprefix("eq.")
-                rows = [r for r in rows if r["business_number"] == biz]
+                cond = params["business_number"]
+                if cond.startswith("in.(") and cond.endswith(")"):
+                    allowed = {v.strip('"') for v in cond[4:-1].split(",")}
+                    rows = [r for r in rows if r["business_number"] in allowed]
+                else:
+                    biz = cond.removeprefix("eq.")
+                    rows = [r for r in rows if r["business_number"] == biz]
             if "raw_text" in params:
                 raw = params["raw_text"].removeprefix("eq.")
                 rows = [r for r in rows if r["raw_text"] == raw]
+            if "limit" in params:
+                rows = rows[: int(params["limit"])]
             return _FakeResponse(rows)
         if path == "/receipts":
             rows = [r for r in self.receipts if self._receipt_matches(r, params)]
@@ -150,11 +157,25 @@ class _FakeHttpClient:
             self.merchants[key] = dict(json)
             return _FakeResponse([json])
         if path == "/catalog_items":
+            dup = any(
+                r["business_number"] == json["business_number"]
+                and r["barcode"] == json["barcode"]
+                and r["canonical_name"] == json["canonical_name"]
+                for r in self.items
+            )
+            if dup:
+                return _FakeResponse({"code": "23505"}, status_code=409)
             row = dict(json)
             row["id"] = len(self.items) + 1
             self.items.append(row)
             return _FakeResponse([row])
         if path == "/catalog_aliases":
+            dup = any(
+                r["business_number"] == json["business_number"] and r["raw_text"] == json["raw_text"]
+                for r in self.aliases
+            )
+            if dup:
+                return _FakeResponse({"code": "23505"}, status_code=409)
             row = dict(json)
             row["id"] = len(self.aliases) + 1
             self.aliases.append(row)
@@ -984,6 +1005,59 @@ class TestSupabaseStore(unittest.TestCase):
             st.delete_item_by_name("220-81-62517", "아메리카")  # typo seen once: removed
             names = [e.canonical_name for e in st.list_merchant_items("220-81-62517")]
             self.assertEqual(names, ["아메리카노"], type(st).__name__)
+
+    def test_item_and_alias_created_concurrently_recover_from_409(self) -> None:
+        fake = _FakeHttpClient()
+        store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        real_get = fake.get
+        raced = {"item": False, "alias": False}
+
+        def racing_get(path: str, params: dict[str, str] | None = None) -> _FakeResponse:
+            resp = real_get(path, params)
+            if path == "/catalog_items" and not raced["item"]:
+                raced["item"] = True
+                fake.items.append(
+                    {"id": 1, "business_number": "220-81-62517", "barcode": "", "canonical_name": "라떼",
+                     "unit_price": 5000, "confirm_count": 1, "updated_at": "2026-12-06T00:00:00+00:00"}
+                )
+            elif path == "/catalog_aliases" and not raced["alias"]:
+                raced["alias"] = True
+                fake.aliases.append(
+                    {"id": 1, "business_number": "220-81-62517", "raw_text": "라데", "canonical_name": "라떼",
+                     "confirm_count": 1, "updated_at": "2026-12-06T00:00:00+00:00"}
+                )
+            return resp
+
+        fake.get = racing_get  # type: ignore[method-assign]
+        store.upsert_item(business_number="220-81-62517", barcode="", canonical_name="라떼", unit_price=5000)
+        store.upsert_alias("220-81-62517", "라데", "라떼")
+        self.assertEqual(fake.items[0]["confirm_count"], 2)
+        self.assertEqual(fake.aliases[0]["confirm_count"], 2)
+
+    def test_find_alias_fetches_merchant_and_global_in_one_call(self) -> None:
+        fake = _FakeHttpClient()
+        store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        store.upsert_alias("", "아메리카", "글로벌아메리카노")
+        store.upsert_alias("220-81-62517", "아메리카", "매장아메리카노")
+        fake.calls.clear()
+
+        hit = store.find_alias("220-81-62517", "아메리카")
+        assert hit is not None
+        self.assertEqual(hit.canonical_name, "매장아메리카노")
+        self.assertEqual(len(fake.calls), 1)
+
+        fake.calls.clear()
+        fallback = store.find_alias("111-22-33333", "아메리카")
+        assert fallback is not None
+        self.assertEqual(fallback.canonical_name, "글로벌아메리카노")
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_update_receipt_treats_hyphen_approval_as_blank(self) -> None:
+        fake, eng, store = self._engine()
+        self._seed(fake, "30011111", f"{self._FP3}|30011111")
+        store.update_receipt(1, self._sale("-"))
+        self.assertEqual(fake.receipts[0]["approval_number"], "30011111")
+        self.assertEqual(fake.receipts[0]["receipt_fingerprint"], f"{self._FP3}|30011111")
 
 
 if __name__ == "__main__":

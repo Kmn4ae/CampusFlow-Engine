@@ -28,6 +28,10 @@ _AMPM_RE = re.compile(r"(오전|오후|\bAM\b|\bPM\b)", re.IGNORECASE)
 _BACKFILL_PAGE_SIZE = 1000
 
 
+def _is_conflict(exc: Exception) -> bool:
+    return getattr(getattr(exc, "response", None), "status_code", None) == 409
+
+
 def _utc_now_iso() -> str:
     # Microseconds: which reviewer decision came last is decided by these timestamps
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
@@ -300,7 +304,7 @@ class SupabaseCatalogStore(_PostgrestBase):
             except Exception as exc:
                 # Another client created the same branch between the read and the insert (409 on the
                 # primary key): count this as one more confirmation of that row instead of failing.
-                if getattr(getattr(exc, "response", None), "status_code", None) != 409:
+                if not _is_conflict(exc):
                     raise
                 rows = self._get("catalog_merchants", {"select": "confirm_count", **pair, "limit": "1"})
                 if not rows:
@@ -391,41 +395,40 @@ class SupabaseCatalogStore(_PostgrestBase):
         if not name:
             return
         now = _utc_now_iso()
-        existing = self._get(
+        key = {"business_number": f"eq.{biz}", "barcode": f"eq.{code}", "canonical_name": f"eq.{name}"}
+        existing = self._get("catalog_items", {"select": "id,unit_price,confirm_count", **key, "limit": "1"})
+        if not existing:
+            try:
+                self._post(
+                    "catalog_items",
+                    {
+                        "business_number": biz,
+                        "barcode": code,
+                        "canonical_name": name,
+                        "unit_price": unit_price,
+                        "confirm_count": 1,
+                        "updated_at": now,
+                    },
+                    prefer="return=minimal",
+                )
+                return
+            except Exception as exc:
+                if not _is_conflict(exc):
+                    raise
+                existing = self._get("catalog_items", {"select": "id,unit_price,confirm_count", **key, "limit": "1"})
+                if not existing:
+                    raise
+        row = existing[0]
+        new_price = unit_price if unit_price is not None else row.get("unit_price")
+        self._patch(
             "catalog_items",
+            {"id": f"eq.{row['id']}"},
             {
-                "select": "id,unit_price,confirm_count",
-                "business_number": f"eq.{biz}",
-                "barcode": f"eq.{code}",
-                "canonical_name": f"eq.{name}",
-                "limit": "1",
+                "unit_price": new_price,
+                "confirm_count": int(row.get("confirm_count", 1)) + 1,
+                "updated_at": now,
             },
         )
-        if not existing:
-            self._post(
-                "catalog_items",
-                {
-                    "business_number": biz,
-                    "barcode": code,
-                    "canonical_name": name,
-                    "unit_price": unit_price,
-                    "confirm_count": 1,
-                    "updated_at": now,
-                },
-                prefer="return=minimal",
-            )
-        else:
-            row = existing[0]
-            new_price = unit_price if unit_price is not None else row.get("unit_price")
-            self._patch(
-                "catalog_items",
-                {"id": f"eq.{row['id']}"},
-                {
-                    "unit_price": new_price,
-                    "confirm_count": int(row.get("confirm_count", 1)) + 1,
-                    "updated_at": now,
-                },
-            )
 
     def delete_item_by_name(self, business_number: str, canonical_name: str) -> None:
         biz = business_number.strip()
@@ -443,26 +446,25 @@ class SupabaseCatalogStore(_PostgrestBase):
         if not raw:
             return None
         biz = business_number.strip()
+        cols = "business_number,raw_text,canonical_name,confirm_count,updated_at"
+        # Fetch merchant-scoped and global alias in one round-trip when biz is safe for PostgREST in.()
+        if biz and re.fullmatch(r"[\d-]+", biz):
+            rows = self._get(
+                "catalog_aliases",
+                {"select": cols, "business_number": f'in.("{biz}","")', "raw_text": f"eq.{raw}", "limit": "2"},
+            )
+            hit = next((r for r in rows if r.get("business_number") == biz), None) or (rows[0] if rows else None)
+            return self._row_to_alias(hit) if hit else None
         if biz:
             rows = self._get(
                 "catalog_aliases",
-                {
-                    "select": "business_number,raw_text,canonical_name,confirm_count,updated_at",
-                    "business_number": f"eq.{biz}",
-                    "raw_text": f"eq.{raw}",
-                    "limit": "1",
-                },
+                {"select": cols, "business_number": f"eq.{biz}", "raw_text": f"eq.{raw}", "limit": "1"},
             )
             if rows:
                 return self._row_to_alias(rows[0])
         rows = self._get(
             "catalog_aliases",
-            {
-                "select": "business_number,raw_text,canonical_name,confirm_count,updated_at",
-                "business_number": "eq.",
-                "raw_text": f"eq.{raw}",
-                "limit": "1",
-            },
+            {"select": cols, "business_number": "eq.", "raw_text": f"eq.{raw}", "limit": "1"},
         )
         return self._row_to_alias(rows[0]) if rows else None
 
@@ -478,43 +480,43 @@ class SupabaseCatalogStore(_PostgrestBase):
         if not raw or not name or raw == name:
             return
         now = _utc_now_iso()
-        existing = self._get(
+        key = {"business_number": f"eq.{biz}", "raw_text": f"eq.{raw}"}
+        existing = self._get("catalog_aliases", {"select": "id,canonical_name,confirm_count", **key, "limit": "1"})
+        if not existing:
+            try:
+                self._post(
+                    "catalog_aliases",
+                    {
+                        "business_number": biz,
+                        "raw_text": raw,
+                        "canonical_name": name,
+                        "confirm_count": 1,
+                        "updated_at": now,
+                    },
+                    prefer="return=minimal",
+                )
+                return
+            except Exception as exc:
+                if not _is_conflict(exc):
+                    raise
+                existing = self._get("catalog_aliases", {"select": "id,canonical_name,confirm_count", **key, "limit": "1"})
+                if not existing:
+                    raise
+        row = existing[0]
+        new_count = (
+            int(row.get("confirm_count", 1)) + 1
+            if str(row.get("canonical_name", "")) == name
+            else 1
+        )
+        self._patch(
             "catalog_aliases",
+            {"id": f"eq.{row['id']}"},
             {
-                "select": "id,canonical_name,confirm_count",
-                "business_number": f"eq.{biz}",
-                "raw_text": f"eq.{raw}",
-                "limit": "1",
+                "canonical_name": name,
+                "confirm_count": new_count,
+                "updated_at": now,
             },
         )
-        if not existing:
-            self._post(
-                "catalog_aliases",
-                {
-                    "business_number": biz,
-                    "raw_text": raw,
-                    "canonical_name": name,
-                    "confirm_count": 1,
-                    "updated_at": now,
-                },
-                prefer="return=minimal",
-            )
-        else:
-            row = existing[0]
-            new_count = (
-                int(row.get("confirm_count", 1)) + 1
-                if str(row.get("canonical_name", "")) == name
-                else 1
-            )
-            self._patch(
-                "catalog_aliases",
-                {"id": f"eq.{row['id']}"},
-                {
-                    "canonical_name": name,
-                    "confirm_count": new_count,
-                    "updated_at": now,
-                },
-            )
 
     @staticmethod
     def _row_to_alias(row: dict[str, Any]) -> AliasEntry:
@@ -700,10 +702,12 @@ class SupabaseReceiptStore(_PostgrestBase):
             arithmetic_warnings = balance_warnings(receipt)
         # A re-scan often misses these (many receipts print no representative): a blank never
         # overwrites a value already confirmed on this receipt
-        for key in ("representative", "approval_number"):
-            value = getattr(receipt, key).strip()
-            if value:
-                patch_payload[key] = value
+        rep = receipt.representative.strip()
+        if rep:
+            patch_payload["representative"] = rep
+        # A placeholder like "-" normalizes to "" in the fingerprint, so treat it as blank too
+        if _normalize_approval(receipt.approval_number):
+            patch_payload["approval_number"] = receipt.approval_number.strip()
         # A rescan that misses the discount (None) keeps the stored one; 0 is a real value and updates
         if receipt.discount_amount is not None:
             patch_payload["discount_amount"] = receipt.discount_amount

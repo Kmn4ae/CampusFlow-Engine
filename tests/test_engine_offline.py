@@ -89,9 +89,12 @@ class TestEngineOffline(unittest.TestCase):
         self.assertEqual(loader.call_args.args[0], data)
         self.assertEqual(receipt.file_hash, hashlib.sha256(data).hexdigest())
 
-    def _retry_engine(self, sharpness: float):
+    def _retry_engine(self, sharpness: float, *, side_effect: Exception | None = None):
         retry = mock.Mock()
-        retry.recognize_pages.return_value = []
+        if side_effect is not None:
+            retry.recognize_pages.side_effect = side_effect
+        else:
+            retry.recognize_pages.return_value = []
         eng = object.__new__(ReceiptOcrEngine)
         eng.config = EngineConfig(auto_retry_unwarping=True, normalize_lighting=False)
         eng.backend = _FakeBackend()
@@ -114,6 +117,31 @@ class TestEngineOffline(unittest.TestCase):
         assert receipt.validation is not None
         self.assertEqual(receipt.validation.format_status, "review")
         retry.recognize_pages.assert_called_once()
+
+    def test_unwarp_retry_failure_adds_warning_without_raw_message(self) -> None:
+        receipt, _ = self._retry_engine(
+            sharpness=1.0, side_effect=RuntimeError("/secret/model/path failed")
+        )
+        assert receipt.validation is not None
+        joined = " ".join(receipt.validation.warnings)
+        self.assertIn("2차 구김 펴기 인식 실패 (RuntimeError)", joined)
+        self.assertNotIn("/secret/model/path", joined)
+
+    def test_close_only_closes_owned_stores(self) -> None:
+        injected = mock.Mock()
+        owned = mock.Mock()
+        with (
+            mock.patch("engine.ocr_paddle.PaddleOcrBackend"),
+            mock.patch("engine.get_supabase_credentials", return_value=None),
+            mock.patch("engine.SQLiteCatalogStore", return_value=owned),
+        ):
+            with ReceiptOcrEngine(EngineConfig(enable_normalizer=True)):
+                pass
+            owned.close.assert_called_once()
+
+            with ReceiptOcrEngine(EngineConfig(enable_normalizer=True), catalog_store=injected):
+                pass
+            injected.close.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

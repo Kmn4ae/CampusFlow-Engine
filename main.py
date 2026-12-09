@@ -63,7 +63,7 @@ class ReceiptReviewApp:
         self.unwarp_var = tk.BooleanVar(value=False)
         self.doc_ori_var = tk.BooleanVar(value=False)
 
-        self._engine_cache_key: tuple[bool, bool, bool, bool, bool] | None = None
+        self._engine_model_key: tuple[bool, bool] | None = None
         self.engine: ReceiptOcrEngine | None = None
         self.current_file: Path | None = None
         self.current_receipt: ReceiptData | None = None
@@ -75,26 +75,34 @@ class ReceiptReviewApp:
 
         self._build_ui()
         self._refresh_db_badge()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _on_close(self) -> None:
+        if self.engine is not None:
+            self.engine.close()
+        self.root.destroy()
 
     def _get_engine(self) -> ReceiptOcrEngine:
-        key = (
-            self.auto_crop_var.get(),
-            self.lighting_var.get(),
-            self.enhance_var.get(),
-            self.unwarp_var.get(),
-            self.doc_ori_var.get(),
-        )
-        if self.engine is None or self._engine_cache_key != key:
+        # Only model-loading flags rebuild PaddleOCR; preprocessing toggles update the live config in place
+        model_key = (self.unwarp_var.get(), self.doc_ori_var.get())
+        if self.engine is None or self._engine_model_key != model_key:
             cfg = EngineConfig(
-                auto_crop_receipt=key[0],
-                normalize_lighting=key[1],
-                enhance_contrast=key[2],
-                use_doc_unwarping=key[3],
-                use_doc_orientation_classify=key[4],
+                auto_crop_receipt=self.auto_crop_var.get(),
+                normalize_lighting=self.lighting_var.get(),
+                enhance_contrast=self.enhance_var.get(),
+                use_doc_unwarping=model_key[0],
+                use_doc_orientation_classify=model_key[1],
             )
-            self.engine = ReceiptOcrEngine(cfg)
-            self._engine_cache_key = key
+            new_engine = ReceiptOcrEngine(cfg)
+            if self.engine is not None:
+                self.engine.close()
+            self.engine = new_engine
+            self._engine_model_key = model_key
             self._refresh_db_badge()
+        else:
+            self.engine.config.auto_crop_receipt = self.auto_crop_var.get()
+            self.engine.config.normalize_lighting = self.lighting_var.get()
+            self.engine.config.enhance_contrast = self.enhance_var.get()
         return self.engine
 
     def _refresh_db_badge(self) -> None:
@@ -330,7 +338,7 @@ class ReceiptReviewApp:
         path = filedialog.askopenfilename(
             title="영수증 파일 선택",
             filetypes=[
-                ("Receipt files", "*.pdf *.jpg *.jpeg *.png *.webp *.heic"),
+                ("Receipt files", "*.pdf *.jpg *.jpeg *.png *.webp"),
                 ("All files", "*.*"),
             ],
         )
