@@ -299,6 +299,26 @@ class ReceiptOcrEngine:
                 receipt_fingerprint=receipt.receipt_fingerprint,
                 user_id=user_id,
             )
+            # Skipping still keys the row by its approval, so a different sale is never matched to it. Done before
+            # the image backfill: if another writer re-keyed the row since the match, it may be another sale's.
+            if (
+                dup is not None
+                and dup.match_type == "fingerprint_legacy"
+                and not update_if_duplicate
+                and not self.receipt_store.promote_fingerprint(dup, receipt.approval_number, receipt.receipt_fingerprint)
+            ):
+                dup = self.receipt_store.find_duplicate(
+                    file_hash=receipt.file_hash,
+                    receipt_fingerprint=receipt.receipt_fingerprint,
+                    user_id=user_id,
+                )
+                if (
+                    dup is not None
+                    and dup.match_type == "fingerprint_legacy"
+                    and not self.receipt_store.promote_fingerprint(dup, receipt.approval_number, receipt.receipt_fingerprint)
+                ):
+                    # Lost the race twice: fail before any upload or write instead of skipping as another sale's duplicate
+                    raise RuntimeError("Receipt changed concurrently while matching a duplicate; retry this file.")
             if dup is not None:
                 receipt.duplicate_of_id = dup.receipt_id
                 receipt.duplicate_reason = dup.match_type
@@ -314,11 +334,6 @@ class ReceiptOcrEngine:
                     backfilled = True
                     if not update_if_duplicate:
                         self.receipt_store.update_image_path(dup.receipt_id, final_image)
-                if dup.match_type == "fingerprint_legacy" and not update_if_duplicate:
-                    # Skipping still keys the row by its approval, so a different sale is never matched to it
-                    self.receipt_store.promote_fingerprint(
-                        dup.receipt_id, receipt.approval_number, receipt.receipt_fingerprint
-                    )
                 if update_if_duplicate:
                     self.receipt_store.update_receipt(
                         dup.receipt_id,

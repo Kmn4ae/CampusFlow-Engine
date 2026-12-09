@@ -25,6 +25,7 @@ _DATE_FP_RE = re.compile(
     r"(20\d{2})\D*(\d{1,2})\D*(\d{1,2})(?:\D+(\d{1,2})\D+(\d{2}))?"
 )
 _AMPM_RE = re.compile(r"(오전|오후|\bAM\b|\bPM\b)", re.IGNORECASE)
+_BACKFILL_PAGE_SIZE = 1000
 
 
 def _utc_now_iso() -> str:
@@ -109,6 +110,7 @@ class DuplicateMatch:
     transaction_date: str = ""
     total_amount: int | None = None
     image_path: str = ""
+    approval_number: str = ""  # stored raw value; only read for "fingerprint_legacy"
 
 
 @dataclass(slots=True)
@@ -566,16 +568,15 @@ class SupabaseReceiptStore(_PostgrestBase):
         fp = receipt_fingerprint.strip()
         if not fp:
             return None
-        rows = self._get(
-            "receipts",
-            {"select": cols, "user_id": user_filter, "receipt_fingerprint": f"eq.{fp}", "limit": "1"},
-        )
-        if rows:
-            return self._row_to_dup(rows[0], "fingerprint")
-
         # maxsplit: a free-text approval number may itself contain '|'
         segs = fp.split("|", 3)
         if len(segs) == 4:
+            rows = self._get(
+                "receipts",
+                {"select": cols, "user_id": user_filter, "receipt_fingerprint": f"eq.{fp}", "limit": "1"},
+            )
+            if rows:
+                return self._row_to_dup(rows[0], "fingerprint")
             # Same sale stored under the 3-segment key: before PR #12 (no approval) or after it (same approval)
             prefix, appr = "|".join(segs[:3]), segs[3]
             rows = self._get(
@@ -586,14 +587,17 @@ class SupabaseReceiptStore(_PostgrestBase):
                 if _normalize_approval(row.get("approval_number")) in ("", appr):
                     return self._row_to_dup(row, "fingerprint_legacy")
         else:
-            # OCR missed the approval number: a stored row of this sale with any approval matches, as before,
-            # but only if it is the only one; two sales at the same store, minute and total are ambiguous
-            rows = self._get(
-                "receipts",
-                {"select": cols, "user_id": user_filter, "receipt_fingerprint": f"like.{fp}|*", "limit": "2"},
-            )
-            if len(rows) == 1:
-                return self._row_to_dup(rows[0], "fingerprint")
+            # OCR missed the approval number: a stored row of this sale, keyed with or without its approval,
+            # matches only if it is the only one; two sales at the same store, minute and total are ambiguous
+            candidates = {
+                r["id"]: r
+                for key in (f"eq.{fp}", f"like.{fp}|*")
+                for r in self._get(
+                    "receipts", {"select": cols, "user_id": user_filter, "receipt_fingerprint": key, "limit": "2"}
+                )
+            }
+            if len(candidates) == 1:
+                return self._row_to_dup(next(iter(candidates.values())), "fingerprint")
         return None
 
     def update_image_path(self, receipt_id: int, image_path: str) -> None:
@@ -605,36 +609,58 @@ class SupabaseReceiptStore(_PostgrestBase):
             {"image_path": image_path.strip(), "updated_at": _utc_now_iso()},
         )
 
-    def promote_fingerprint(self, receipt_id: int, approval_number: str, receipt_fingerprint: str) -> None:
-        """Give a row matched as "fingerprint_legacy" the approval number and its 4-segment key."""
-        self._patch(
-            "receipts",
-            {"id": f"eq.{receipt_id}"},
-            {"approval_number": approval_number.strip(), "receipt_fingerprint": receipt_fingerprint},
+    def promote_fingerprint(self, dup: DuplicateMatch, approval_number: str, receipt_fingerprint: str) -> bool:
+        """Give a row matched as "fingerprint_legacy" the approval number and its 4-segment key.
+
+        Returns False if the row left the state seen at match time (e.g. another writer promoted it first).
+        """
+        legacy_key = "|".join(receipt_fingerprint.split("|", 3)[:3])
+        return bool(
+            self._patch(
+                "receipts",
+                {
+                    "id": f"eq.{dup.receipt_id}",
+                    "receipt_fingerprint": f"eq.{legacy_key}",
+                    "approval_number": f"eq.{dup.approval_number}",
+                },
+                {"approval_number": approval_number.strip(), "receipt_fingerprint": receipt_fingerprint},
+            )
         )
 
     def backfill_fingerprints(self, user_id: str | None = None) -> int:
         """Recompute stored fingerprints from each row's fields; returns how many rows changed (idempotent)."""
-        # shortcut: reads one PostgREST page (default max 1000 rows), page with Range headers when a user exceeds that
-        rows = self._get(
-            "receipts",
-            {
-                "select": "id,business_number,transaction_date,total_amount,approval_number,receipt_fingerprint",
-                "user_id": f"eq.{user_id}" if user_id else "is.null",
-            },
-        )
         changed = 0
-        for row in rows:
-            fp = compute_receipt_fingerprint(
-                row.get("business_number") or "",
-                row.get("transaction_date") or "",
-                row.get("total_amount"),
-                row.get("approval_number") or "",
+        last_id = 0
+        while True:
+            rows = self._get(
+                "receipts",
+                {
+                    "select": "id,business_number,transaction_date,total_amount,approval_number,receipt_fingerprint",
+                    "user_id": f"eq.{user_id}" if user_id else "is.null",
+                    "id": f"gt.{last_id}",
+                    "order": "id.asc",
+                    "limit": str(_BACKFILL_PAGE_SIZE),
+                },
             )
-            if fp != (row.get("receipt_fingerprint") or ""):
-                self._patch("receipts", {"id": f"eq.{row['id']}"}, {"receipt_fingerprint": fp})
-                changed += 1
-        return changed
+            # Stop on an empty page, not a short one: the server's max-rows may be below the page size
+            if not rows:
+                return changed
+            for row in rows:
+                old_fp = row.get("receipt_fingerprint") or ""
+                fp = compute_receipt_fingerprint(
+                    row.get("business_number") or "",
+                    row.get("transaction_date") or "",
+                    row.get("total_amount"),
+                    row.get("approval_number") or "",
+                )
+                # Only if unchanged since the read: a save or edit in between already wrote its own key
+                if fp != old_fp and self._patch(
+                    "receipts",
+                    {"id": f"eq.{row['id']}", "receipt_fingerprint": f"eq.{old_fp}"},
+                    {"receipt_fingerprint": fp},
+                ):
+                    changed += 1
+            last_id = int(rows[-1]["id"])
 
     def update_receipt(
         self,
@@ -767,6 +793,7 @@ class SupabaseReceiptStore(_PostgrestBase):
             transaction_date=str(row.get("transaction_date", "")),
             total_amount=int(row["total_amount"]) if row.get("total_amount") is not None else None,
             image_path=str(row.get("image_path", "")),
+            approval_number=str(row.get("approval_number", "")),
         )
 
 

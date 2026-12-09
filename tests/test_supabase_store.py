@@ -4,8 +4,9 @@ import re
 import tempfile
 import unittest
 from typing import Any
+from unittest import mock
 
-from engine import EngineConfig, ReceiptOcrEngine
+from engine import EngineConfig, ReceiptOcrEngine, supabase_store
 from engine.normalizer import ReceiptNormalizer
 from engine.schemas import _BALANCE_WARNING_PREFIXES, LineItem, ReceiptData, ReceiptValidation
 from engine.supabase_store import (
@@ -54,6 +55,7 @@ class _FakeHttpClient:
         self.objects: dict[str, tuple[bytes, dict[str, str]]] = {}
         self.fail_items_post = False
         self.next_item_id = 1  # identity column: never reuses an id, even after deletes
+        self.max_rows: int | None = None  # PostgREST db-max-rows: caps every GET, limit or not
 
     def get(self, path: str, params: dict[str, str] | None = None) -> _FakeResponse:
         params = params or {}
@@ -93,33 +95,38 @@ class _FakeHttpClient:
                 rows = [r for r in rows if r["raw_text"] == raw]
             return _FakeResponse(rows)
         if path == "/receipts":
-            rows = list(self.receipts)
-            if "id" in params:
-                rid = int(params["id"].removeprefix("eq."))
-                rows = [r for r in rows if r["id"] == rid]
-            if "user_id" in params:
-                uf = params["user_id"]
-                if uf == "is.null":
-                    rows = [r for r in rows if r.get("user_id") is None]
-                else:
-                    uid = uf.removeprefix("eq.")
-                    rows = [r for r in rows if r.get("user_id") == uid]
-            if "file_hash" in params:
-                fh = params["file_hash"].removeprefix("eq.")
-                rows = [r for r in rows if r.get("file_hash") == fh]
-            if "receipt_fingerprint" in params:
-                fp = params["receipt_fingerprint"]
-                if fp.startswith("like."):
-                    prefix = fp.removeprefix("like.").removesuffix("*")
-                    rows = [r for r in rows if (r.get("receipt_fingerprint") or "").startswith(prefix)]
-                else:
-                    rows = [r for r in rows if r.get("receipt_fingerprint") == fp.removeprefix("eq.")]
+            rows = [r for r in self.receipts if self._receipt_matches(r, params)]
+            if params.get("order") == "id.asc":
+                rows.sort(key=lambda r: r["id"])
             if "limit" in params:
                 rows = rows[: int(params["limit"])]
+            if self.max_rows is not None:
+                rows = rows[: self.max_rows]
             # Only the selected columns come back, so a column missing from select is caught
             cols = params["select"].split(",")
             return _FakeResponse([{k: r[k] for k in cols if k in r} for r in rows])
         return _FakeResponse([])
+
+    @staticmethod
+    def _receipt_matches(row: dict[str, Any], params: dict[str, str]) -> bool:
+        for col, cond in params.items():
+            if col in ("select", "order", "limit"):
+                continue
+            op, _, val = cond.partition(".")
+            stored = row.get(col)
+            if op == "is" and val == "null":
+                ok = stored is None
+            elif op == "gt":
+                ok = stored is not None and int(stored) > int(val)
+            elif op == "like":
+                ok = stored is not None and str(stored).startswith(val.removesuffix("*"))
+            else:
+                assert op == "eq", cond
+                # eq. with nothing after it matches '' (never NULL), as in PostgREST
+                ok = stored is not None and str(stored) == val
+            if not ok:
+                return False
+        return True
 
     def post(
         self,
@@ -218,11 +225,11 @@ class _FakeHttpClient:
                     r.update(json)
                     return _FakeResponse([r])
         if path == "/receipts":
-            rid = int(params["id"].removeprefix("eq."))
-            for r in self.receipts:
-                if r["id"] == rid:
-                    r.update(json)
-                    return _FakeResponse([r])
+            # return=representation: only the rows this PATCH changed come back
+            hits = [r for r in self.receipts if self._receipt_matches(r, params)]
+            for r in hits:
+                r.update(json)
+            return _FakeResponse(hits)
         return _FakeResponse([])
 
     def delete(
@@ -875,6 +882,91 @@ class TestSupabaseStore(unittest.TestCase):
         self.assertEqual([r["receipt_fingerprint"] for r in fake.receipts],
                          [f"{self._FP3}|30011111", f"{self._FP3}|30022222", self._FP3, self._FP3])
         self.assertEqual(store.backfill_fingerprints(), 0)
+
+    def test_blank_approval_rescan_is_ambiguous_with_legacy_and_keyed_rows(self) -> None:
+        fake, eng, store = self._engine()
+        self._seed(fake, "30011111", self._FP3)  # legacy key, approval stored
+        self._seed(fake, "30022222", f"{self._FP3}|30022222")
+        self.assertIsNone(store.find_duplicate(receipt_fingerprint=self._FP3))
+        fake.receipts.pop()
+        dup = store.find_duplicate(receipt_fingerprint=self._FP3)
+        assert dup is not None
+        self.assertEqual((dup.receipt_id, dup.match_type), (1, "fingerprint"))
+
+    def test_skip_does_not_promote_a_row_another_writer_rekeyed(self) -> None:
+        fake, eng, store = self._engine()
+        self._seed(fake, "", self._FP3)
+        real_find = store.find_duplicate
+        calls = []
+
+        def racing_find(**kwargs: Any):
+            dup = real_find(**kwargs)
+            if not calls:
+                # Another client saves the row's own approval between this match and the promote
+                fake.receipts[0].update(approval_number="30022222", receipt_fingerprint=f"{self._FP3}|30022222")
+            calls.append(dup)
+            return dup
+
+        store.find_duplicate = racing_find  # type: ignore[method-assign]
+        res = eng.learn(self._sale("30011111"), upload_image=False)
+        assert res is not None
+        self.assertFalse(res.is_duplicate)
+        self.assertEqual([(r["approval_number"], r["receipt_fingerprint"]) for r in fake.receipts],
+                         [("30022222", f"{self._FP3}|30022222"), ("30011111", f"{self._FP3}|30011111")])
+
+    def test_skip_raises_when_the_refound_row_is_also_rekeyed(self) -> None:
+        fake, eng, store = self._engine()
+        self._seed(fake, "", self._FP3)  # two blank legacy rows of one store, minute and total
+        self._seed(fake, "", self._FP3)
+        real_find = store.find_duplicate
+        calls = []
+
+        def racing_find(**kwargs: Any):
+            dup = real_find(**kwargs)
+            # Another client re-keys each matched row before this learn() can promote it
+            assert dup is not None
+            row = next(r for r in fake.receipts if r["id"] == dup.receipt_id)
+            appr = ("30022222", "30033333")[len(calls)]
+            row.update(approval_number=appr, receipt_fingerprint=f"{self._FP3}|{appr}")
+            calls.append(dup)
+            return dup
+
+        store.find_duplicate = racing_find  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError):
+            eng.learn(self._sale("30011111"), upload_image=False)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([(r["approval_number"], r["image_path"]) for r in fake.receipts],
+                         [("30022222", ""), ("30033333", "")])
+
+    def test_backfill_skips_row_changed_since_read(self) -> None:
+        fake, eng, store = self._engine()
+        self._seed(fake, "30011111", self._FP3)
+        real_get = fake.get
+
+        def racing_get(path: str, params: dict[str, str] | None = None) -> _FakeResponse:
+            resp = real_get(path, params)
+            if path == "/receipts":
+                fake.receipts[0]["receipt_fingerprint"] = "written-concurrently"
+            return resp
+
+        fake.get = racing_get  # type: ignore[method-assign]
+        self.assertEqual(store.backfill_fingerprints(), 0)
+        self.assertEqual(fake.receipts[0]["receipt_fingerprint"], "written-concurrently")
+
+    def test_backfill_pages_through_all_rows(self) -> None:
+        # Page size equal to, then above, the server's max rows (a short page is not the last one)
+        for page_size in (2, 1000):
+            with self.subTest(page_size=page_size):
+                fake, eng, store = self._engine()
+                for appr in ("30011111", "30022222", "30033333", "30044444", "30055555"):
+                    self._seed(fake, appr, self._FP3)
+                fake.receipts[2]["receipt_fingerprint"] = ""  # never keyed: PATCH filters on receipt_fingerprint=eq.
+                fake.max_rows = 2
+                with mock.patch.object(supabase_store, "_BACKFILL_PAGE_SIZE", page_size, create=True):
+                    self.assertEqual(store.backfill_fingerprints(), 5)
+                    self.assertEqual(store.backfill_fingerprints(), 0)
+                self.assertEqual([r["receipt_fingerprint"] for r in fake.receipts],
+                                 [f"{self._FP3}|{r['approval_number']}" for r in fake.receipts])
 
     def test_item_typo_cleanup_only_removes_single_confirmed_entries(self) -> None:
         from engine.catalog import SQLiteCatalogStore
