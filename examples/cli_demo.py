@@ -22,8 +22,8 @@ def main() -> None:
     args = parser.parse_args()
 
     config = EngineConfig(use_doc_unwarping=args.unwarp)
-    engine = ReceiptOcrEngine(config)
-    receipt = engine.process(args.input_path)
+    with ReceiptOcrEngine(config) as engine:
+        receipt = engine.process(args.input_path)
 
     print(json.dumps(receipt.to_dict(), ensure_ascii=False, indent=2))
     export_excel([receipt], output_path=args.excel)

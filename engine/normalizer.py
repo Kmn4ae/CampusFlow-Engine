@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from functools import lru_cache
 import re
 
 from .catalog import AliasEntry, CatalogItemEntry, CatalogStore, MerchantEntry
@@ -52,8 +53,8 @@ def _clean_for_match(text: str) -> str:
     return re.sub(r"\s+", "", text).lower()
 
 
-def to_jamo_sequence(text: str) -> list[str]:
-    """Decompose Korean Hangul syllables into compatibility Jamo characters."""
+@lru_cache(maxsize=2048)
+def _to_jamo_tuple(text: str) -> tuple[str, ...]:
     out: list[str] = []
     for ch in _clean_for_match(text):
         code = ord(ch)
@@ -68,13 +69,18 @@ def to_jamo_sequence(text: str) -> list[str]:
                 out.append(_JONGSEONG[jong])
         else:
             out.append(ch)
-    return out
+    return tuple(out)
+
+
+def to_jamo_sequence(text: str) -> list[str]:
+    """Decompose Korean Hangul syllables into compatibility Jamo characters."""
+    return list(_to_jamo_tuple(text))
 
 
 def jamo_similarity(a: str, b: str) -> float:
     """Weighted Jamo Levenshtein similarity in [0.0, 1.0] tuned for thermal OCR errors."""
-    seq_a = to_jamo_sequence(a)
-    seq_b = to_jamo_sequence(b)
+    seq_a = _to_jamo_tuple(a)
+    seq_b = _to_jamo_tuple(b)
     if not seq_a and not seq_b:
         return 1.0
     if not seq_a or not seq_b:
@@ -163,8 +169,9 @@ class ReceiptNormalizer:
         if not receipt.raw_merchant_name:
             receipt.raw_merchant_name = receipt.merchant_name
 
+        alias_cache: dict[str, AliasEntry | None] = {}
         # 1. Merchant name
-        self._normalize_merchant(receipt, biz)
+        self._normalize_merchant(receipt, biz, alias_cache)
 
         merchant_items = self.store.list_merchant_items(biz) if biz else []
         global_items = self.store.list_global_items(min_confirm_count=2)
@@ -172,9 +179,19 @@ class ReceiptNormalizer:
         for item in receipt.items:
             if not item.raw_name:
                 item.raw_name = item.name
-            self._normalize_item(item, biz, merchant_items, global_items)
+            self._normalize_item(item, biz, merchant_items, global_items, alias_cache)
 
         return receipt
+
+    def _find_alias_cached(
+        self, business_number: str, raw_text: str, cache: dict[str, AliasEntry | None]
+    ) -> AliasEntry | None:
+        key = raw_text.strip()
+        if not key:
+            return None
+        if key not in cache:
+            cache[key] = self.store.find_alias(business_number, key)
+        return cache[key]
 
     def _normalize_item(
         self,
@@ -182,9 +199,10 @@ class ReceiptNormalizer:
         business_number: str,
         merchant_items: list[CatalogItemEntry],
         global_items: list[CatalogItemEntry],
+        alias_cache: dict[str, AliasEntry | None],
     ) -> None:
         # Tier 0: Exact human-confirmed typo alias (raw OCR text -> canonical name)
-        alias = self.store.find_alias(business_number, item.name)
+        alias = self._find_alias_cached(business_number, item.name, alias_cache)
         if alias is not None and alias.canonical_name:
             item.name = alias.canonical_name
             item.suggested_name = ""
@@ -274,7 +292,9 @@ class ReceiptNormalizer:
                 item.suggested_name = entry.canonical_name
                 item.match_score = round(sim, 3)
 
-    def _normalize_merchant(self, receipt: ReceiptData, biz: str) -> None:
+    def _normalize_merchant(
+        self, receipt: ReceiptData, biz: str, alias_cache: dict[str, AliasEntry | None]
+    ) -> None:
         """Keep the store name as read; a catalog name is a suggestion, never a substitute.
 
         One business number covers many branches (e.g. 이마트), so a confidently read name that is not
@@ -287,7 +307,7 @@ class ReceiptNormalizer:
             return
         merchants = self.store.list_merchants(biz) if biz else []
         known = [m.canonical_name for m in merchants]
-        m_alias = self.store.find_alias(biz, name)
+        m_alias = self._find_alias_cached(biz, name, alias_cache)
         exact = next((m for m in merchants if _clean_for_match(m.canonical_name) == _clean_for_match(name)), None)
         if exact is not None:
             if not _correction_overrides(m_alias, exact, known):

@@ -1,4 +1,5 @@
 from datetime import date
+from functools import lru_cache
 import re
 
 from .schemas import (
@@ -416,6 +417,28 @@ def _spaced_label_regex(label: str) -> str:
     return r"\s*".join(re.escape(ch) for ch in label)
 
 
+_DISCOUNT_TOTAL_STRIP_RE = re.compile("|".join(_spaced_label_regex(k) for k in _DISCOUNT_TOTAL_KEYS))
+_EXEMPT_SUBTOTAL_STRIP_RE = re.compile("|".join(_spaced_label_regex(k) for k in _EXEMPT_SUBTOTAL_KEYS))
+_FUZZY_DISCOUNT_AMOUNT_RE = re.compile(
+    r"(?:총\s*)?할\s*[인긴]\s*(?:[금글]\s*)?액\s*[\]\)】>]?\s*[:：]?\s*[￦₩\\]?\s*(-?\d{1,3}(?:,\d{3})+|-?\d+)(?![\d,]*\s*%)"
+)
+
+
+@lru_cache(maxsize=64)
+def _merchant_label_re(prefix: str) -> re.Pattern[str]:
+    spaced = _spaced_label_regex(prefix)
+    return re.compile(rf"^\s*[\[\(【]?\s*{spaced}\s*[\]\)】]?\s*[:：]?\s*(.+)$")
+
+
+@lru_cache(maxsize=128)
+def _label_amount_re(label: str) -> re.Pattern[str]:
+    spaced = _spaced_label_regex(label)
+    return re.compile(
+        rf"{spaced}\s*(?:\([^)]*\))?\s*[\]\)】>]?\s*(?:\d{{1,2}}(?:\.\d)?\s*%\s*)?[:：]?\s*[￦₩\\]?\s*(-?\d{{1,3}}(?:,\d{{3}})+|-?\d+)(?![\d,]*\s*%)",
+        re.IGNORECASE,
+    )
+
+
 def _strip_trailing_phone(text: str) -> str:
     """Remove a trailing phone number or TID glued to a store name (e.g. 'OO점 0313321182')."""
     cleaned = re.sub(r"\s+TID(?:\s*[:：]\s*|\s+)\S+\s*$", "", text, flags=re.IGNORECASE)
@@ -525,8 +548,7 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
     for line in top_lines:
         text = line.text.strip()
         for prefix in _MERCHANT_LABEL_PREFIXES:
-            spaced = _spaced_label_regex(prefix)
-            m = re.match(rf"^\s*[\[\(【]?\s*{spaced}\s*[\]\)】]?\s*[:：]?\s*(.+)$", text)
+            m = _merchant_label_re(prefix).match(text)
             if m:
                 candidate = m.group(1).strip()
                 if (
@@ -875,8 +897,7 @@ def _extract_amount_after_label(text: str, labels: tuple[str, ...]) -> int | Non
     """Extract the first amount immediately following any of the given Korean/English labels."""
     normalized = _normalize_number_spacing(text)
     for label in labels:
-        spaced = _spaced_label_regex(label)
-        m = re.search(rf"{spaced}\s*(?:\([^)]*\))?\s*[\]\)】>]?\s*(?:\d{{1,2}}(?:\.\d)?\s*%\s*)?[:：]?\s*[￦₩\\]?\s*(-?\d{{1,3}}(?:,\d{{3}})+|-?\d+)(?![\d,]*\s*%)", normalized, re.IGNORECASE)
+        m = _label_amount_re(label).search(normalized)
         if m:
             val = _parse_int_token(m.group(1))
             if val is not None:
@@ -891,11 +912,7 @@ def _extract_discount_summary(text: str, comp: str) -> tuple[int, int] | None:
     if any(k in comp for k in _DISCOUNT_TOTAL_KEYS) or _FUZZY_DISCOUNT_RE.search(text):
         amt = _extract_amount_after_label(text, _DISCOUNT_TOTAL_KEYS)
         if amt is None:
-            normalized = _normalize_number_spacing(text)
-            m = re.search(
-                r"(?:총\s*)?할\s*[인긴]\s*(?:[금글]\s*)?액\s*[\]\)】>]?\s*[:：]?\s*[￦₩\\]?\s*(-?\d{1,3}(?:,\d{3})+|-?\d+)(?![\d,]*\s*%)",
-                normalized,
-            )
+            m = _FUZZY_DISCOUNT_AMOUNT_RE.search(_normalize_number_spacing(text))
             if m:
                 amt = _parse_int_token(m.group(1))
         if amt is not None and abs(amt) < 100_000_000:
@@ -1378,7 +1395,7 @@ class ReceiptParser:
                 if not is_discount_label:
                     return _grab_summary_amount(i, text)
                 _add_discount_candidate(discount_candidates, text, comp, line.avg_confidence, in_discount_detail)
-                total_text = re.sub("|".join(_spaced_label_regex(k) for k in _DISCOUNT_TOTAL_KEYS), " ", text)
+                total_text = _DISCOUNT_TOTAL_STRIP_RE.sub(" ", text)
                 return _extract_amount_after_label(total_text, keys), line.avg_confidence, i
 
             # Single line carrying both subtotal and tax (e.g. "공급가액 12,728 부가세 1,272")
@@ -1388,7 +1405,7 @@ class ReceiptParser:
                 matched_any = False
                 if has_taxable_sub:
                     # Drop exempt labels first so 물품가액 is not found inside 면세물품가액
-                    taxable_text = re.sub("|".join(_spaced_label_regex(k) for k in _EXEMPT_SUBTOTAL_KEYS), " ", text)
+                    taxable_text = _EXEMPT_SUBTOTAL_STRIP_RE.sub(" ", text)
                     t_sub = _extract_amount_after_label(taxable_text, _TAXABLE_SUBTOTAL_KEYS)
                     if t_sub is not None:
                         taxable_subtotal = t_sub

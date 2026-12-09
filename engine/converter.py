@@ -1,6 +1,5 @@
 from io import BytesIO
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -152,7 +151,7 @@ def _is_pdf_bytes(data: bytes) -> bool:
     return data.lstrip().startswith(b"%PDF")
 
 
-def _render_pdf_with_pypdfium2(
+def _render_pdf(
     source: str | Path | bytes,
     *,
     dpi: int,
@@ -182,41 +181,6 @@ def _render_pdf_with_pypdfium2(
     finally:
         pdf.close()
     return pages
-
-
-def _render_pdf(
-    source: str | Path | bytes,
-    *,
-    dpi: int,
-    max_side: int,
-    normalize_lighting: bool,
-    enhance_contrast: bool,
-) -> list[np.ndarray]:
-    try:
-        return _render_pdf_with_pypdfium2(
-            source,
-            dpi=dpi,
-            max_side=max_side,
-            normalize_lighting=normalize_lighting,
-            enhance_contrast=enhance_contrast,
-        )
-    except ImportError:
-        from pdf2image import convert_from_bytes, convert_from_path
-
-        if isinstance(source, (bytes, bytearray)):
-            pil_pages: list[Any] = convert_from_bytes(bytes(source), dpi=dpi)
-        else:
-            pil_pages = convert_from_path(str(source), dpi=dpi)
-        return [
-            _pil_to_bgr_array(
-                page,
-                max_side=max_side,
-                auto_crop_receipt=False,
-                normalize_lighting=normalize_lighting,
-                enhance_contrast=enhance_contrast,
-            )
-            for page in pil_pages
-        ]
 
 
 def load_images(
