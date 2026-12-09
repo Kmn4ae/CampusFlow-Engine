@@ -1,12 +1,14 @@
 from dataclasses import replace
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from typing import Any
+from unittest import mock
 
-from engine import EngineConfig, ReceiptOcrEngine
+from engine import EngineConfig, ReceiptOcrEngine, supabase_store
 from engine.normalizer import ReceiptNormalizer
-from engine.schemas import LineItem, ReceiptData, ReceiptValidation
+from engine.schemas import _BALANCE_WARNING_PREFIXES, LineItem, ReceiptData, ReceiptValidation
 from engine.supabase_store import (
     SupabaseCatalogStore,
     SupabaseReceiptStore,
@@ -14,6 +16,16 @@ from engine.supabase_store import (
     compute_file_hash,
     compute_receipt_fingerprint,
 )
+
+# The keys the SQL functions read: jsonb_populate_record silently drops a misspelled one
+_RECEIPT_KEYS = {
+    "user_id", "source_filename", "file_hash", "receipt_fingerprint", "image_path", "merchant_name",
+    "business_number", "representative", "approval_number", "transaction_date", "subtotal", "tax",
+    "discount_amount", "total_amount", "items_sum", "is_balanced", "business_number_valid", "tax_consistent",
+    "blur_score", "warnings", "updated_at",
+}
+_PATCH_KEYS = _RECEIPT_KEYS - {"user_id", "file_hash", "blur_score"}
+_ITEM_KEYS = {"line_order", "name", "barcode", "quantity", "unit_price", "amount", "confidence", "raw_line"}
 
 
 class _FakeResponse:
@@ -43,6 +55,7 @@ class _FakeHttpClient:
         self.objects: dict[str, tuple[bytes, dict[str, str]]] = {}
         self.fail_items_post = False
         self.next_item_id = 1  # identity column: never reuses an id, even after deletes
+        self.max_rows: int | None = None  # PostgREST db-max-rows: caps every GET, limit or not
 
     def get(self, path: str, params: dict[str, str] | None = None) -> _FakeResponse:
         params = params or {}
@@ -82,25 +95,38 @@ class _FakeHttpClient:
                 rows = [r for r in rows if r["raw_text"] == raw]
             return _FakeResponse(rows)
         if path == "/receipts":
-            rows = list(self.receipts)
-            if "id" in params:
-                rid = int(params["id"].removeprefix("eq."))
-                rows = [r for r in rows if r["id"] == rid]
-            if "user_id" in params:
-                uf = params["user_id"]
-                if uf == "is.null":
-                    rows = [r for r in rows if r.get("user_id") is None]
-                else:
-                    uid = uf.removeprefix("eq.")
-                    rows = [r for r in rows if r.get("user_id") == uid]
-            if "file_hash" in params:
-                fh = params["file_hash"].removeprefix("eq.")
-                rows = [r for r in rows if r.get("file_hash") == fh]
-            if "receipt_fingerprint" in params:
-                fp = params["receipt_fingerprint"].removeprefix("eq.")
-                rows = [r for r in rows if r.get("receipt_fingerprint") == fp]
-            return _FakeResponse(rows)
+            rows = [r for r in self.receipts if self._receipt_matches(r, params)]
+            if params.get("order") == "id.asc":
+                rows.sort(key=lambda r: r["id"])
+            if "limit" in params:
+                rows = rows[: int(params["limit"])]
+            if self.max_rows is not None:
+                rows = rows[: self.max_rows]
+            # Only the selected columns come back, so a column missing from select is caught
+            cols = params["select"].split(",")
+            return _FakeResponse([{k: r[k] for k in cols if k in r} for r in rows])
         return _FakeResponse([])
+
+    @staticmethod
+    def _receipt_matches(row: dict[str, Any], params: dict[str, str]) -> bool:
+        for col, cond in params.items():
+            if col in ("select", "order", "limit"):
+                continue
+            op, _, val = cond.partition(".")
+            stored = row.get(col)
+            if op == "is" and val == "null":
+                ok = stored is None
+            elif op == "gt":
+                ok = stored is not None and int(stored) > int(val)
+            elif op == "like":
+                ok = stored is not None and str(stored).startswith(val.removesuffix("*"))
+            else:
+                assert op == "eq", cond
+                # eq. with nothing after it matches '' (never NULL), as in PostgREST
+                ok = stored is not None and str(stored) == val
+            if not ok:
+                return False
+        return True
 
     def post(
         self,
@@ -133,21 +159,45 @@ class _FakeHttpClient:
             row["id"] = len(self.aliases) + 1
             self.aliases.append(row)
             return _FakeResponse([row])
-        if path == "/receipts":
-            row = dict(json)
-            row["id"] = len(self.receipts) + 1
-            self.receipts.append(row)
-            return _FakeResponse([row])
-        if path == "/receipt_items":
-            if self.fail_items_post:
+        # The RPCs below mimic the SQL functions: one transaction, so a failure changes nothing
+        if path == "/rpc/save_receipt_with_items":
+            assert set(json) == {"p_receipt", "p_items"}
+            assert set(json["p_receipt"]) == _RECEIPT_KEYS, set(json["p_receipt"]) ^ _RECEIPT_KEYS
+            if self.fail_items_post and json["p_items"]:
                 return _FakeResponse({"code": "XX000"}, status_code=500)
-            rows = []
-            for r in json if isinstance(json, list) else [json]:
-                rows.append(dict(r, id=self.next_item_id))
-                self.next_item_id += 1
-            self.receipt_items.extend(rows)
-            return _FakeResponse(rows)
+            row = dict(json["p_receipt"], id=len(self.receipts) + 1)
+            self.receipts.append(row)
+            self._insert_items(row["id"], json["p_items"])
+            return _FakeResponse(row["id"])
+        if path == "/rpc/update_receipt_with_items":
+            assert set(json) == {"p_receipt_id", "p_patch", "p_items", "p_arithmetic_warnings"}
+            patch = json["p_patch"]
+            assert set(patch) <= _PATCH_KEYS, set(patch) - _PATCH_KEYS
+            rid = json["p_receipt_id"]
+            stored = next((r for r in self.receipts if r["id"] == rid), None)
+            if stored is None:
+                return _FakeResponse({"code": "P0002"}, status_code=500)
+            if self.fail_items_post and json["p_items"]:
+                return _FakeResponse({"code": "XX000"}, status_code=500)
+            old_appr = re.sub(r"[\s-]", "", stored.get("approval_number") or "")
+            row = dict(stored, **patch)
+            fp = row.get("receipt_fingerprint") or ""
+            if "approval_number" not in patch and old_appr and fp and fp.count("|") == 2:
+                row["receipt_fingerprint"] = f"{fp}|{old_appr}"
+            if json["p_arithmetic_warnings"] is not None:
+                kept = [w for w in stored.get("warnings") or [] if not w.startswith(_BALANCE_WARNING_PREFIXES)]
+                row["warnings"] = kept + json["p_arithmetic_warnings"]
+            stored.update(row)
+            self.receipt_items = [r for r in self.receipt_items if r["receipt_id"] != rid]
+            self._insert_items(rid, json["p_items"])
+            return _FakeResponse(rid)
         return _FakeResponse([])
+
+    def _insert_items(self, receipt_id: int, items: list[dict[str, Any]]) -> None:
+        for r in items:
+            assert set(r) == _ITEM_KEYS, set(r) ^ _ITEM_KEYS
+            self.receipt_items.append(dict(r, receipt_id=receipt_id, id=self.next_item_id))
+            self.next_item_id += 1
 
     def patch(
         self,
@@ -175,11 +225,11 @@ class _FakeHttpClient:
                     r.update(json)
                     return _FakeResponse([r])
         if path == "/receipts":
-            rid = int(params["id"].removeprefix("eq."))
-            for r in self.receipts:
-                if r["id"] == rid:
-                    r.update(json)
-                    return _FakeResponse([r])
+            # return=representation: only the rows this PATCH changed come back
+            hits = [r for r in self.receipts if self._receipt_matches(r, params)]
+            for r in hits:
+                r.update(json)
+            return _FakeResponse(hits)
         return _FakeResponse([])
 
     def delete(
@@ -201,16 +251,6 @@ class _FakeHttpClient:
                     and r["canonical_name"] == name
                     and (only_count is None or r["confirm_count"] == only_count)
                 )
-            ]
-        elif path == "/receipts":
-            rid = int(params["id"].removeprefix("eq."))
-            self.receipts = [r for r in self.receipts if r["id"] != rid]
-        elif path == "/receipt_items":
-            rid = int(params["receipt_id"].removeprefix("eq."))
-            cut = int(params["id"].removeprefix("lt.")) if "id" in params else None
-            self.receipt_items = [
-                r for r in self.receipt_items
-                if not (r["receipt_id"] == rid and (cut is None or r["id"] < cut))
             ]
         return _FakeResponse(None)
 
@@ -314,7 +354,7 @@ class TestSupabaseStore(unittest.TestCase):
         self.assertEqual(fake.receipts[0]["representative"], "홍길동")
         self.assertEqual(fake.receipts[0]["approval_number"], "00501694")
         self.assertEqual(fake.receipts[0]["discount_amount"], 500)
-        self.assertEqual(fake.receipts[0]["receipt_fingerprint"], "2208162517|202612040230|5000")
+        self.assertEqual(fake.receipts[0]["receipt_fingerprint"], "2208162517|202612040230|5000|00501694")
 
         # A rescan that missed the discount (None) keeps the stored one; 0 is a real value and updates
         fake.receipts[0]["discount_amount"] = 1200
@@ -705,6 +745,228 @@ class TestSupabaseStore(unittest.TestCase):
         )
         store.save_receipt(replace(base, validation=stale), source_filename="a.jpg")
         self.assertEqual(fake.receipts[0]["warnings"], ["Low blur"])
+
+    # --- approval-aware fingerprint and the transactional RPCs ---
+
+    _FP3 = "2208162517|202612041200|12000"
+
+    def _engine(self):
+        fake = _FakeHttpClient()
+        eng = object.__new__(ReceiptOcrEngine)
+        eng.config = EngineConfig()
+        eng.catalog_store = None
+        eng.normalizer = None
+        store = SupabaseReceiptStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        eng.receipt_store = store
+        eng.storage_store = None
+        return fake, eng, store
+
+    @staticmethod
+    def _sale(approval: str) -> ReceiptData:
+        # No file hash: only the fingerprint can match, as for a re-photographed receipt
+        return ReceiptData(
+            merchant_name="샘플식당", business_number="220-81-62517", transaction_date="2026-12-04 12:00",
+            total_amount=12000, approval_number=approval,
+            items=[LineItem(name="비빔밥", quantity=1, unit_price=12000, amount=12000)],
+        )
+
+    @staticmethod
+    def _seed(fake: _FakeHttpClient, approval: str, fp: str) -> None:
+        fake.receipts.append(
+            {"id": len(fake.receipts) + 1, "user_id": None, "file_hash": "old-hash", "source_filename": "old.jpg",
+             "merchant_name": "샘플식당", "business_number": "220-81-62517",
+             "transaction_date": "2026-12-04 12:00", "total_amount": 12000, "image_path": "",
+             "approval_number": approval, "receipt_fingerprint": fp, "warnings": []}
+        )
+
+    def test_same_sale_with_different_approvals_is_not_a_duplicate(self) -> None:
+        fake, eng, store = self._engine()
+        r1 = eng.learn(self._sale("30011111"), upload_image=False)
+        r2 = eng.learn(self._sale("30022222"), upload_image=False)
+        assert r1 is not None and r2 is not None
+        self.assertFalse(r2.is_duplicate)
+        self.assertEqual([r["receipt_fingerprint"] for r in fake.receipts],
+                         [f"{self._FP3}|30011111", f"{self._FP3}|30022222"])
+
+    def test_legacy_row_is_matched_and_promoted_by_learn(self) -> None:
+        for update in (True, False):
+            with self.subTest(update_if_duplicate=update):
+                fake, eng, store = self._engine()
+                self._seed(fake, "", self._FP3)  # saved before the approval number was read
+                res = eng.learn(self._sale("3001-1111"), upload_image=False, update_if_duplicate=update)
+                assert res is not None
+                self.assertEqual((res.receipt_id, res.duplicate_reason), (1, "fingerprint_legacy"))
+                self.assertEqual(len(fake.receipts), 1)
+                self.assertEqual(fake.receipts[0]["approval_number"], "3001-1111")
+                self.assertEqual(fake.receipts[0]["receipt_fingerprint"], f"{self._FP3}|30011111")
+                # Once keyed by its approval, another sale at the same store, minute and total stays apart
+                other = compute_receipt_fingerprint("220-81-62517", "2026-12-04 12:00", 12000, "30099999")
+                self.assertIsNone(store.find_duplicate(receipt_fingerprint=other))
+
+    def test_row_with_approval_but_old_three_segment_key(self) -> None:
+        fake, eng, store = self._engine()
+        self._seed(fake, "30011111", self._FP3)  # saved after PR #12, before the key included the approval
+        same = compute_receipt_fingerprint("220-81-62517", "2026-12-04 12:00", 12000, "30011111")
+        dup = store.find_duplicate(receipt_fingerprint=same)
+        assert dup is not None
+        self.assertEqual(dup.match_type, "fingerprint_legacy")
+        other = compute_receipt_fingerprint("220-81-62517", "2026-12-04 12:00", 12000, "30022222")
+        self.assertIsNone(store.find_duplicate(receipt_fingerprint=other))
+
+    def test_blank_approval_rescan_matches_and_keeps_stored_approval_in_key(self) -> None:
+        fake, eng, store = self._engine()
+        self._seed(fake, "30011111", f"{self._FP3}|30011111")
+        dup = store.find_duplicate(receipt_fingerprint=compute_receipt_fingerprint("220-81-62517", "2026-12-04 12:00", 12000))
+        assert dup is not None
+        self.assertEqual((dup.receipt_id, dup.match_type), (1, "fingerprint"))
+        # OCR missed the approval: the kept approval stays in the key instead of falling back to 3 segments
+        store.update_receipt(1, self._sale(""))
+        self.assertEqual(fake.receipts[0]["approval_number"], "30011111")
+        self.assertEqual(fake.receipts[0]["receipt_fingerprint"], f"{self._FP3}|30011111")
+
+    def test_blank_approval_rescan_is_ambiguous_with_two_sales(self) -> None:
+        fake, eng, store = self._engine()
+        self._seed(fake, "30011111", f"{self._FP3}|30011111")
+        self._seed(fake, "30022222", f"{self._FP3}|30022222")
+        # Two sales at the same store, minute and total: a key without the approval cannot pick one
+        self.assertIsNone(
+            store.find_duplicate(receipt_fingerprint=compute_receipt_fingerprint("220-81-62517", "2026-12-04 12:00", 12000))
+        )
+
+    def _receipt_calls(self, fake: _FakeHttpClient) -> list[tuple[str, str]]:
+        return [(m, p) for m, p, _ in fake.calls if p.startswith(("/receipt", "/rpc/"))]
+
+    def test_failed_rpc_changes_nothing(self) -> None:
+        fake, store, base = self._store_with_receipt()
+        fake.fail_items_post = True
+        with self.assertRaises(RuntimeError):
+            store.save_receipt(base, source_filename="a.jpg")
+        self.assertEqual((fake.receipts, fake.receipt_items), ([], []))
+        self.assertEqual(self._receipt_calls(fake), [("POST", "/rpc/save_receipt_with_items")])
+
+        fake.fail_items_post = False
+        rid = store.save_receipt(base, source_filename="a.jpg")
+        fake.calls.clear()
+        fake.fail_items_post = True
+        with self.assertRaises(RuntimeError):
+            store.update_receipt(rid, replace(base, merchant_name="바뀐이름", items=[LineItem(name="라떼", amount=5000)]))
+        self.assertEqual(fake.receipts[0]["merchant_name"], "샘플카페")
+        self.assertEqual([r["name"] for r in fake.receipt_items], ["아메리카노"])
+        self.assertEqual(self._receipt_calls(fake), [("POST", "/rpc/update_receipt_with_items")])
+
+    def test_update_without_validation_merges_arithmetic_warnings_in_one_call(self) -> None:
+        fake, store, base = self._store_with_receipt()
+        rid = store.save_receipt(base, source_filename="a.jpg")
+        fake.receipts[0]["warnings"] = ["Low blur", "Total amount could not be detected."]
+        fake.calls.clear()
+        store.update_receipt(rid, replace(base, items=[LineItem(name="아메리카노", amount=4000)]))
+        self.assertEqual(
+            fake.receipts[0]["warnings"], ["Low blur", "Items sum (4,000) differs from total (5,000) by 1,000."]
+        )
+        self.assertEqual(self._receipt_calls(fake), [("POST", "/rpc/update_receipt_with_items")])
+
+    def test_update_of_missing_receipt_raises(self) -> None:
+        fake, store, base = self._store_with_receipt()
+        with self.assertRaises(RuntimeError):
+            store.update_receipt(99, base)
+        self.assertEqual((fake.receipts, fake.receipt_items), ([], []))
+
+    def test_backfill_fingerprints_patches_only_changed_rows(self) -> None:
+        fake, eng, store = self._engine()
+        self._seed(fake, "30011111", self._FP3)  # stale: approval not in the key
+        self._seed(fake, "30022222", f"{self._FP3}|30022222")  # already current
+        self._seed(fake, "", self._FP3)  # no approval: 3 segments is current
+        self._seed(fake, "30033333", self._FP3)
+        fake.receipts[-1]["user_id"] = "someone-else"  # another user's row is left alone
+        self.assertEqual(store.backfill_fingerprints(), 1)
+        self.assertEqual([r["receipt_fingerprint"] for r in fake.receipts],
+                         [f"{self._FP3}|30011111", f"{self._FP3}|30022222", self._FP3, self._FP3])
+        self.assertEqual(store.backfill_fingerprints(), 0)
+
+    def test_blank_approval_rescan_is_ambiguous_with_legacy_and_keyed_rows(self) -> None:
+        fake, eng, store = self._engine()
+        self._seed(fake, "30011111", self._FP3)  # legacy key, approval stored
+        self._seed(fake, "30022222", f"{self._FP3}|30022222")
+        self.assertIsNone(store.find_duplicate(receipt_fingerprint=self._FP3))
+        fake.receipts.pop()
+        dup = store.find_duplicate(receipt_fingerprint=self._FP3)
+        assert dup is not None
+        self.assertEqual((dup.receipt_id, dup.match_type), (1, "fingerprint"))
+
+    def test_skip_does_not_promote_a_row_another_writer_rekeyed(self) -> None:
+        fake, eng, store = self._engine()
+        self._seed(fake, "", self._FP3)
+        real_find = store.find_duplicate
+        calls = []
+
+        def racing_find(**kwargs: Any):
+            dup = real_find(**kwargs)
+            if not calls:
+                # Another client saves the row's own approval between this match and the promote
+                fake.receipts[0].update(approval_number="30022222", receipt_fingerprint=f"{self._FP3}|30022222")
+            calls.append(dup)
+            return dup
+
+        store.find_duplicate = racing_find  # type: ignore[method-assign]
+        res = eng.learn(self._sale("30011111"), upload_image=False)
+        assert res is not None
+        self.assertFalse(res.is_duplicate)
+        self.assertEqual([(r["approval_number"], r["receipt_fingerprint"]) for r in fake.receipts],
+                         [("30022222", f"{self._FP3}|30022222"), ("30011111", f"{self._FP3}|30011111")])
+
+    def test_skip_raises_when_the_refound_row_is_also_rekeyed(self) -> None:
+        fake, eng, store = self._engine()
+        self._seed(fake, "", self._FP3)  # two blank legacy rows of one store, minute and total
+        self._seed(fake, "", self._FP3)
+        real_find = store.find_duplicate
+        calls = []
+
+        def racing_find(**kwargs: Any):
+            dup = real_find(**kwargs)
+            # Another client re-keys each matched row before this learn() can promote it
+            assert dup is not None
+            row = next(r for r in fake.receipts if r["id"] == dup.receipt_id)
+            appr = ("30022222", "30033333")[len(calls)]
+            row.update(approval_number=appr, receipt_fingerprint=f"{self._FP3}|{appr}")
+            calls.append(dup)
+            return dup
+
+        store.find_duplicate = racing_find  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError):
+            eng.learn(self._sale("30011111"), upload_image=False)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([(r["approval_number"], r["image_path"]) for r in fake.receipts],
+                         [("30022222", ""), ("30033333", "")])
+
+    def test_backfill_skips_row_changed_since_read(self) -> None:
+        fake, eng, store = self._engine()
+        self._seed(fake, "30011111", self._FP3)
+        real_get = fake.get
+
+        def racing_get(path: str, params: dict[str, str] | None = None) -> _FakeResponse:
+            resp = real_get(path, params)
+            if path == "/receipts":
+                fake.receipts[0]["receipt_fingerprint"] = "written-concurrently"
+            return resp
+
+        fake.get = racing_get  # type: ignore[method-assign]
+        self.assertEqual(store.backfill_fingerprints(), 0)
+        self.assertEqual(fake.receipts[0]["receipt_fingerprint"], "written-concurrently")
+
+    def test_backfill_pages_through_all_rows(self) -> None:
+        # Page size equal to, then above, the server's max rows (a short page is not the last one)
+        for page_size in (2, 1000):
+            with self.subTest(page_size=page_size):
+                fake, eng, store = self._engine()
+                for appr in ("30011111", "30022222", "30033333", "30044444", "30055555"):
+                    self._seed(fake, appr, self._FP3)
+                fake.receipts[2]["receipt_fingerprint"] = ""  # never keyed: PATCH filters on receipt_fingerprint=eq.
+                fake.max_rows = 2
+                with mock.patch.object(supabase_store, "_BACKFILL_PAGE_SIZE", page_size, create=True):
+                    self.assertEqual(store.backfill_fingerprints(), 5)
+                    self.assertEqual(store.backfill_fingerprints(), 0)
+                self.assertEqual([r["receipt_fingerprint"] for r in fake.receipts],
+                                 [f"{self._FP3}|{r['approval_number']}" for r in fake.receipts])
 
     def test_item_typo_cleanup_only_removes_single_confirmed_entries(self) -> None:
         from engine.catalog import SQLiteCatalogStore

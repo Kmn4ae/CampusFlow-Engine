@@ -8,7 +8,7 @@ import re
 from typing import Any
 
 from .catalog import AliasEntry, CatalogItemEntry, MerchantEntry
-from .schemas import ReceiptData, compute_balance, refreshed_warnings
+from .schemas import ReceiptData, balance_warnings, compute_balance, refreshed_warnings
 
 DEFAULT_STORAGE_BUCKET = "receipt-images"
 
@@ -25,6 +25,7 @@ _DATE_FP_RE = re.compile(
     r"(20\d{2})\D*(\d{1,2})\D*(\d{1,2})(?:\D+(\d{1,2})\D+(\d{2}))?"
 )
 _AMPM_RE = re.compile(r"(오전|오후|\bAM\b|\bPM\b)", re.IGNORECASE)
+_BACKFILL_PAGE_SIZE = 1000
 
 
 def _utc_now_iso() -> str:
@@ -52,14 +53,21 @@ def compute_file_hash(source: str | Path | bytes) -> str:
     return hasher.hexdigest()
 
 
+def _normalize_approval(approval_number: str | None) -> str:
+    # Must match the SQL functions' regexp_replace(coalesce(x, ''), '[[:space:]-]', '', 'g')
+    return re.sub(r"[\s-]", "", approval_number or "")
+
+
 def compute_receipt_fingerprint(
     business_number: str,
     transaction_date: str,
     total_amount: int | None,
+    approval_number: str = "",
 ) -> str:
-    """Build deterministic semantic key: '<10-digit-biz>|<YYYYMMDD[HHMM]>|<total>'.
+    """Build deterministic semantic key: '<10-digit-biz>|<YYYYMMDD[HHMM]>|<total>[|<approval>]'.
 
-    Returns '' if any key field is missing so incomplete receipts do not collide.
+    Returns '' if any of the first three fields is missing so incomplete receipts do not collide;
+    the approval number alone never makes a key.
     """
     biz_digits = re.sub(r"\D", "", business_number or "")
     if len(biz_digits) != 10 or total_amount is None or not (transaction_date or "").strip():
@@ -85,7 +93,9 @@ def compute_receipt_fingerprint(
             return ""
         date_key = digits[:12]
 
-    return f"{biz_digits}|{date_key}|{int(total_amount)}"
+    key = f"{biz_digits}|{date_key}|{int(total_amount)}"
+    appr = _normalize_approval(approval_number)
+    return f"{key}|{appr}" if appr else key
 
 
 @dataclass(slots=True)
@@ -93,12 +103,14 @@ class DuplicateMatch:
     """Existing receipt matched by file_hash or semantic receipt_fingerprint."""
 
     receipt_id: int
-    match_type: str  # "file_hash" | "fingerprint"
+    # "file_hash" | "fingerprint" | "fingerprint_legacy" (row keyed before its approval number joined the key)
+    match_type: str
     source_filename: str = ""
     merchant_name: str = ""
     transaction_date: str = ""
     total_amount: int | None = None
     image_path: str = ""
+    approval_number: str = ""  # stored raw value; only read for "fingerprint_legacy"
 
 
 @dataclass(slots=True)
@@ -227,6 +239,11 @@ class _PostgrestBase:
             return []
         data = resp.json()
         return data if isinstance(data, list) else [data]
+
+    def _rpc(self, name: str, payload: dict[str, Any]) -> Any:
+        resp = self._client.post(f"/rpc/{name}", json=payload)
+        resp.raise_for_status()
+        return resp.json()
 
 
 class SupabaseCatalogStore(_PostgrestBase):
@@ -548,19 +565,39 @@ class SupabaseReceiptStore(_PostgrestBase):
             if rows:
                 return self._row_to_dup(rows[0], "file_hash")
 
-        if receipt_fingerprint.strip():
+        fp = receipt_fingerprint.strip()
+        if not fp:
+            return None
+        # maxsplit: a free-text approval number may itself contain '|'
+        segs = fp.split("|", 3)
+        if len(segs) == 4:
             rows = self._get(
                 "receipts",
-                {
-                    "select": cols,
-                    "user_id": user_filter,
-                    "receipt_fingerprint": f"eq.{receipt_fingerprint.strip()}",
-                    "limit": "1",
-                },
+                {"select": cols, "user_id": user_filter, "receipt_fingerprint": f"eq.{fp}", "limit": "1"},
             )
             if rows:
                 return self._row_to_dup(rows[0], "fingerprint")
-
+            # Same sale stored under the 3-segment key: before PR #12 (no approval) or after it (same approval)
+            prefix, appr = "|".join(segs[:3]), segs[3]
+            rows = self._get(
+                "receipts",
+                {"select": cols + ",approval_number", "user_id": user_filter, "receipt_fingerprint": f"eq.{prefix}"},
+            )
+            for row in rows:
+                if _normalize_approval(row.get("approval_number")) in ("", appr):
+                    return self._row_to_dup(row, "fingerprint_legacy")
+        else:
+            # OCR missed the approval number: a stored row of this sale, keyed with or without its approval,
+            # matches only if it is the only one; two sales at the same store, minute and total are ambiguous
+            candidates = {
+                r["id"]: r
+                for key in (f"eq.{fp}", f"like.{fp}|*")
+                for r in self._get(
+                    "receipts", {"select": cols, "user_id": user_filter, "receipt_fingerprint": key, "limit": "2"}
+                )
+            }
+            if len(candidates) == 1:
+                return self._row_to_dup(next(iter(candidates.values())), "fingerprint")
         return None
 
     def update_image_path(self, receipt_id: int, image_path: str) -> None:
@@ -572,6 +609,59 @@ class SupabaseReceiptStore(_PostgrestBase):
             {"image_path": image_path.strip(), "updated_at": _utc_now_iso()},
         )
 
+    def promote_fingerprint(self, dup: DuplicateMatch, approval_number: str, receipt_fingerprint: str) -> bool:
+        """Give a row matched as "fingerprint_legacy" the approval number and its 4-segment key.
+
+        Returns False if the row left the state seen at match time (e.g. another writer promoted it first).
+        """
+        legacy_key = "|".join(receipt_fingerprint.split("|", 3)[:3])
+        return bool(
+            self._patch(
+                "receipts",
+                {
+                    "id": f"eq.{dup.receipt_id}",
+                    "receipt_fingerprint": f"eq.{legacy_key}",
+                    "approval_number": f"eq.{dup.approval_number}",
+                },
+                {"approval_number": approval_number.strip(), "receipt_fingerprint": receipt_fingerprint},
+            )
+        )
+
+    def backfill_fingerprints(self, user_id: str | None = None) -> int:
+        """Recompute stored fingerprints from each row's fields; returns how many rows changed (idempotent)."""
+        changed = 0
+        last_id = 0
+        while True:
+            rows = self._get(
+                "receipts",
+                {
+                    "select": "id,business_number,transaction_date,total_amount,approval_number,receipt_fingerprint",
+                    "user_id": f"eq.{user_id}" if user_id else "is.null",
+                    "id": f"gt.{last_id}",
+                    "order": "id.asc",
+                    "limit": str(_BACKFILL_PAGE_SIZE),
+                },
+            )
+            # Stop on an empty page, not a short one: the server's max-rows may be below the page size
+            if not rows:
+                return changed
+            for row in rows:
+                old_fp = row.get("receipt_fingerprint") or ""
+                fp = compute_receipt_fingerprint(
+                    row.get("business_number") or "",
+                    row.get("transaction_date") or "",
+                    row.get("total_amount"),
+                    row.get("approval_number") or "",
+                )
+                # Only if unchanged since the read: a save or edit in between already wrote its own key
+                if fp != old_fp and self._patch(
+                    "receipts",
+                    {"id": f"eq.{row['id']}", "receipt_fingerprint": f"eq.{old_fp}"},
+                    {"receipt_fingerprint": fp},
+                ):
+                    changed += 1
+            last_id = int(rows[-1]["id"])
+
     def update_receipt(
         self,
         receipt_id: int,
@@ -582,14 +672,9 @@ class SupabaseReceiptStore(_PostgrestBase):
     ) -> int:
         """Update an existing receipt header and replace its line items with human-edited values."""
         items_sum, _, _, is_balanced, tax_consistent = compute_balance(receipt)
-        fp = (
-            receipt.receipt_fingerprint
-            or compute_receipt_fingerprint(
-                receipt.business_number,
-                receipt.transaction_date,
-                receipt.total_amount,
-            )
-        ).strip()
+        fp = compute_receipt_fingerprint(
+            receipt.business_number, receipt.transaction_date, receipt.total_amount, receipt.approval_number
+        )
 
         patch_payload: dict[str, Any] = {
             "merchant_name": receipt.merchant_name,
@@ -605,12 +690,14 @@ class SupabaseReceiptStore(_PostgrestBase):
             "updated_at": _utc_now_iso(),
         }
         # Stored warnings must follow the new arithmetic, or an old "Items sum (" mismatch outlives the fix
+        arithmetic_warnings = None
         if receipt.validation:
             patch_payload["warnings"] = refreshed_warnings(receipt, receipt.validation.warnings)
             patch_payload["business_number_valid"] = receipt.validation.business_number_valid
         else:
-            stored = self._get("receipts", {"select": "warnings", "id": f"eq.{receipt_id}", "limit": "1"})
-            patch_payload["warnings"] = refreshed_warnings(receipt, (stored[0].get("warnings") if stored else None) or [])
+            # The SQL function swaps these into the stored warnings by prefix: keep its prefix list in sync
+            # with schemas._BALANCE_WARNING_PREFIXES
+            arithmetic_warnings = balance_warnings(receipt)
         # A re-scan often misses these (many receipts print no representative): a blank never
         # overwrites a value already confirmed on this receipt
         for key in ("representative", "approval_number"):
@@ -625,18 +712,16 @@ class SupabaseReceiptStore(_PostgrestBase):
         if image_path is not None and image_path.strip():
             patch_payload["image_path"] = image_path.strip()
 
-        self._patch("receipts", {"id": f"eq.{receipt_id}"}, patch_payload)
-        # shortcut: two REST calls (insert then delete old); move to one Postgres RPC if strict multi-writer atomicity is needed
-        # New items go in first and the old ones are removed after: a failed insert keeps the old items
-        # (identity ids only grow, so everything below the first new id is old)
-        old_cut = None
-        if receipt.items:
-            new_rows = self._post("receipt_items", self._item_rows(receipt_id, receipt))
-            old_cut = min(int(r["id"]) for r in new_rows)
-        params = {"receipt_id": f"eq.{receipt_id}"}
-        if old_cut is not None:
-            params["id"] = f"lt.{old_cut}"
-        self._delete("receipt_items", params)
+        # One transaction: header, warnings and items change together or not at all
+        self._rpc(
+            "update_receipt_with_items",
+            {
+                "p_receipt_id": receipt_id,
+                "p_patch": patch_payload,
+                "p_items": self._item_rows(receipt),
+                "p_arithmetic_warnings": arithmetic_warnings,
+            },
+        )
         return receipt_id
 
     def save_receipt(
@@ -646,24 +731,14 @@ class SupabaseReceiptStore(_PostgrestBase):
         source_filename: str = "",
         user_id: str | None = None,
         file_hash: str | None = None,
-        receipt_fingerprint: str | None = None,
         image_path: str | None = None,
     ) -> int:
         val = receipt.validation
         items_sum, _, _, is_balanced, tax_consistent = compute_balance(receipt)
         resolved_hash = (file_hash if file_hash is not None else receipt.file_hash).strip()
-        resolved_fp = (
-            receipt_fingerprint
-            if receipt_fingerprint is not None
-            else (
-                receipt.receipt_fingerprint
-                or compute_receipt_fingerprint(
-                    receipt.business_number,
-                    receipt.transaction_date,
-                    receipt.total_amount,
-                )
-            )
-        ).strip()
+        resolved_fp = compute_receipt_fingerprint(
+            receipt.business_number, receipt.transaction_date, receipt.total_amount, receipt.approval_number
+        )
         resolved_img = (image_path if image_path is not None else receipt.image_path).strip()
 
         payload: dict[str, Any] = {
@@ -689,27 +764,13 @@ class SupabaseReceiptStore(_PostgrestBase):
             "warnings": refreshed_warnings(receipt, val.warnings if val else []),
             "updated_at": _utc_now_iso(),
         }
-        inserted = self._post("receipts", payload)
-        receipt_id = int(inserted[0]["id"])
-
-        if receipt.items:
-            try:
-                self._post("receipt_items", self._item_rows(receipt_id, receipt), prefer="return=minimal")
-            except Exception:
-                # No header without items: a half-saved receipt would later be seen as a duplicate
-                try:
-                    self._delete("receipts", {"id": f"eq.{receipt_id}"})
-                except Exception:
-                    pass
-                raise
-
-        return receipt_id
+        # One transaction: no header without its items, which would later be seen as a duplicate
+        return int(self._rpc("save_receipt_with_items", {"p_receipt": payload, "p_items": self._item_rows(receipt)}))
 
     @staticmethod
-    def _item_rows(receipt_id: int, receipt: ReceiptData) -> list[dict[str, Any]]:
+    def _item_rows(receipt: ReceiptData) -> list[dict[str, Any]]:
         return [
             {
-                "receipt_id": receipt_id,
                 "line_order": idx,
                 "name": item.name,
                 "barcode": item.barcode,
@@ -732,6 +793,7 @@ class SupabaseReceiptStore(_PostgrestBase):
             transaction_date=str(row.get("transaction_date", "")),
             total_amount=int(row["total_amount"]) if row.get("total_amount") is not None else None,
             image_path=str(row.get("image_path", "")),
+            approval_number=str(row.get("approval_number", "")),
         )
 
 
