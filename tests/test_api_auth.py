@@ -2,9 +2,10 @@ import json
 import unittest
 from typing import Any
 
-import pytest
-
-pytest.importorskip("fastapi", reason="needs the [api] extra")
+try:
+    import fastapi  # noqa: F401
+except ImportError:
+    raise unittest.SkipTest("needs the [api] extra")
 
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
@@ -140,6 +141,8 @@ class _FakeClient:
     def get(self, path: str, params: dict[str, str]) -> _Resp:
         self.calls.append(("GET", path, params, {}))
         rows = self.receipts if path == "/receipts" else self.items
+        if "items:receipt_items(*)" in params.get("select", ""):
+            rows = [{**r, "items": [i for i in self.items if i["receipt_id"] == r["id"]]} for r in rows]
         for col, cond in params.items():
             if cond.startswith("eq."):
                 rows = [r for r in rows if str(r[col]) == cond[3:]]
@@ -173,7 +176,10 @@ class ReceiptStoreReadDeleteTests(unittest.TestCase):
         got = self.store.get_receipt_with_items(2)
         assert got is not None
         self.assertEqual(got["merchant_name"], "m2")
-        self.assertEqual([i["name"] for i in got["items"]], ["a", "b"])
+        self.assertEqual([i["name"] for i in got["items"]], ["a", "b"])  # fake returns b before a
+        self.assertEqual(len(self.client.calls), 1)
+        self.assertEqual(self.client.calls[0][:2], ("GET", "/receipts"))
+        self.assertIn("items:receipt_items(*)", self.client.calls[0][2]["select"])
         self.assertIsNone(self.store.get_receipt_with_items(99))
 
     def test_delete_receipt(self) -> None:

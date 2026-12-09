@@ -180,7 +180,7 @@ def receipt_from_row(row: dict[str, Any]) -> ReceiptData:
         items=[
             LineItem(
                 name=it.get("name") or "",
-                quantity=it.get("quantity") or 1,
+                quantity=1 if it.get("quantity") is None else it["quantity"],
                 unit_price=it.get("unit_price"),
                 amount=it.get("amount") or 0,
                 barcode=it.get("barcode") or "",

@@ -1,17 +1,24 @@
+import asyncio
 import json
-import threading
+import unittest
+from io import BytesIO
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest import mock
 
-import pytest
+try:
+    import fastapi  # noqa: F401
+except ImportError:
+    raise unittest.SkipTest("needs the [api] extra")
 
-pytest.importorskip("fastapi", reason="needs the [api] extra")
-
+import pypdfium2 as pdfium
 from fastapi import FastAPI
+from PIL import Image
 from fastapi.testclient import TestClient
 from api import routes
 from api.auth import ApiSettings, CurrentUser, get_current_user
-from api.service import MAX_UPLOAD_BYTES, UserStores, get_user_stores
+from api.schemas import receipt_from_row
+from api.service import MAX_PDF_PAGES, MAX_UPLOAD_BYTES, UserStores, get_user_stores
 from engine.schemas import LineItem, ReceiptData, ReceiptValidation
 from engine.supabase_store import DUPLICATE_RACE_MESSAGE, FILE_CHANGED_MESSAGE, SaveReceiptResult
 
@@ -37,11 +44,20 @@ def _receipt(*, balanced: bool = True, status: str = "pass", dup: int | None = N
     )
 
 
+def _png(width: int) -> bytes:
+    """A real 1-pixel-high PNG; the width makes the content distinct for the fake engine."""
+    buf = BytesIO()
+    Image.new("RGB", (width, 1)).save(buf, "PNG")
+    return buf.getvalue()
+
+
+GOOD, UNBALANCED, REJECT, DUP, BOOM = (_png(w) for w in range(1, 6))
+
 _BY_CONTENT = {
-    b"good": lambda: _receipt(),
-    b"unbalanced": lambda: _receipt(balanced=False),
-    b"reject": lambda: _receipt(status="reject"),
-    b"dup": lambda: _receipt(dup=7),
+    GOOD: lambda: _receipt(),
+    UNBALANCED: lambda: _receipt(balanced=False),
+    REJECT: lambda: _receipt(status="reject"),
+    DUP: lambda: _receipt(dup=7),
 }
 
 
@@ -56,7 +72,7 @@ class FakeEngine:
 
     def process(self, data: bytes, *, user_id: str | None = None) -> ReceiptData:
         assert user_id == USER.user_id
-        if data == b"boom":
+        if data == BOOM:
             raise RuntimeError("secret internal detail")
         return _BY_CONTENT[data]()
 
@@ -103,73 +119,25 @@ class Env:
         app = FastAPI()
         app.include_router(routes.router)
         app.state.engine = self.engine
-        app.state.ocr_lock = threading.Lock()
+        app.state.ocr_lock = asyncio.Lock()
         app.state.settings = ApiSettings("http://supabase.test", "pk")
         app.dependency_overrides[get_current_user] = lambda: USER
         app.dependency_overrides[get_user_stores] = lambda: self.stores
         self.client = TestClient(app)
 
 
-@pytest.fixture
-def env() -> Env:
-    return Env()
-
-
 def _files(*items: tuple[str, bytes]) -> list[tuple[str, tuple[str, bytes]]]:
     return [("files", item) for item in items]
 
 
-def test_single_ocr(env: Env):
-    r = env.client.post("/api/v1/receipts/ocr", files={"file": ("a.jpg", b"good")})
-    assert r.status_code == 200
-    assert r.json()["merchant_name"] == "Cafe"
-    assert env.engine.scoped_calls[0]["storage_store"] is None
-    assert env.engine.learn_calls == []
-
-
-def test_single_ocr_rejects_bad_extension_and_oversize(env: Env):
-    assert env.client.post("/api/v1/receipts/ocr", files={"file": ("a.txt", b"good")}).status_code == 400
-    big = env.client.post("/api/v1/receipts/ocr", files={"file": ("a.png", b"x" * (MAX_UPLOAD_BYTES + 1))})
-    assert big.status_code == 413
-
-
-def test_batch_isolates_each_file(env: Env):
-    r = env.client.post(
-        "/api/v1/receipts/batch",
-        files=_files(
-            ("good.jpg", b"good"),
-            ("bad.txt", b"good"),
-            ("big.png", b"x" * (MAX_UPLOAD_BYTES + 1)),
-            ("boom.jpg", b"boom"),
-            ("dup.jpg", b"dup"),
-        ),
-    )
-    assert r.status_code == 200
-    out = r.json()
-    assert [o["status"] for o in out] == ["ok", "error", "error", "error", "duplicate"]
-    assert out[0]["receipt"]["merchant_name"] == "Cafe" and out[0]["receipt_id"] is None
-    assert out[4]["duplicate_of_id"] == 7
-    assert out[3]["error"] and "secret" not in out[3]["error"]
-    assert env.engine.learn_calls == []
-
-
-def test_batch_rejects_more_than_20_files(env: Env):
-    r = env.client.post("/api/v1/receipts/batch", files=_files(*[(f"{i}.jpg", b"good") for i in range(21)]))
-    assert r.status_code == 400
-
-
-def test_batch_auto_save_only_balanced_non_reject(env: Env):
-    r = env.client.post(
-        "/api/v1/receipts/batch",
-        params={"auto_save": "true"},
-        files=_files(("a.jpg", b"good"), ("b.jpg", b"unbalanced"), ("c.jpg", b"reject"), ("d.jpg", b"dup")),
-    )
-    out = r.json()
-    assert [o["status"] for o in out] == ["ok", "skipped", "skipped", "duplicate"]
-    assert [o["receipt_id"] for o in out] == [42, None, None, None]
-    assert len(env.engine.learn_calls) == 1
-    kwargs = env.engine.learn_calls[0][1]
-    assert kwargs["user_id"] == "user-1" and kwargs["source_file"] == b"good" and kwargs["upload_image"] is True
+def _pdf(pages: int, size: tuple[int, int] = (100, 100)) -> bytes:
+    pdf = pdfium.PdfDocument.new()
+    for _ in range(pages):
+        pdf.new_page(*size)
+    buf = BytesIO()
+    pdf.save(buf)
+    pdf.close()
+    return buf.getvalue()
 
 
 _PAYLOAD = {
@@ -185,97 +153,198 @@ _PAYLOAD = {
 }
 
 
-def _confirm(env: Env, payload: dict[str, Any], **kwargs: Any):
-    return env.client.post("/api/v1/receipts/confirm", data={"payload": json.dumps(payload)}, **kwargs)
+class TestApiRoutes(unittest.TestCase):
+    def setUp(self) -> None:
+        self.env = Env()
+
+    def _confirm(self, payload: dict[str, Any], env: Env | None = None, **kwargs: Any):
+        return (env or self.env).client.post("/api/v1/receipts/confirm", data={"payload": json.dumps(payload)}, **kwargs)
+
+    def test_single_ocr(self) -> None:
+        env = self.env
+        r = env.client.post("/api/v1/receipts/ocr", files={"file": ("a.jpg", GOOD)})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["merchant_name"], "Cafe")
+        self.assertIsNone(env.engine.scoped_calls[0]["storage_store"])
+        self.assertEqual(env.engine.learn_calls, [])
+
+    def test_single_ocr_rejects_bad_extension_and_oversize(self) -> None:
+        client = self.env.client
+        self.assertEqual(client.post("/api/v1/receipts/ocr", files={"file": ("a.txt", GOOD)}).status_code, 400)
+        big = client.post("/api/v1/receipts/ocr", files={"file": ("a.png", b"x" * (MAX_UPLOAD_BYTES + 1))})
+        self.assertEqual(big.status_code, 413)
+
+    def test_valid_a4_pdf_passes_upload_check(self) -> None:
+        a4 = _pdf(2, (595, 842))
+        with mock.patch.dict(_BY_CONTENT, {a4: lambda: _receipt()}):
+            r = self.env.client.post("/api/v1/receipts/ocr", files={"file": ("a.pdf", a4)})
+        self.assertEqual(r.status_code, 200)
+
+    def test_pdf_check_holds_ocr_lock(self) -> None:
+        lock = self.env.client.app.state.ocr_lock  # type: ignore[attr-defined]
+        held: list[bool] = []
+        fake = {b"%PDF-x": lambda: _receipt()}
+        with mock.patch.dict(_BY_CONTENT, fake), mock.patch("api.service._check_decode_budget", side_effect=lambda *_a: held.append(lock.locked())):
+            self.env.client.post("/api/v1/receipts/ocr", files={"file": ("a.pdf", b"%PDF-x")})
+        self.assertEqual(held, [True])
+
+    def test_upload_decode_budget_is_enforced(self) -> None:
+        client = self.env.client
+        too_many = client.post("/api/v1/receipts/ocr", files={"file": ("a.pdf", _pdf(MAX_PDF_PAGES + 1))})
+        self.assertEqual(too_many.status_code, 400)
+        corrupt = client.post("/api/v1/receipts/ocr", files={"file": ("a.jpg", b"not an image")})
+        self.assertEqual(corrupt.status_code, 400)
+        self.assertEqual(client.post("/api/v1/receipts/ocr", files={"file": ("a.pdf", b"%PDF-broken")}).status_code, 400)
+        self.assertEqual(self.env.engine.scoped_calls, [])  # rejected before OCR
+
+    def test_batch_isolates_each_file(self) -> None:
+        env = self.env
+        r = env.client.post(
+            "/api/v1/receipts/batch",
+            files=_files(
+                ("good.jpg", GOOD),
+                ("bad.txt", GOOD),
+                ("big.png", b"x" * (MAX_UPLOAD_BYTES + 1)),
+                ("boom.jpg", BOOM),
+                ("dup.jpg", DUP),
+            ),
+        )
+        self.assertEqual(r.status_code, 200)
+        out = r.json()
+        self.assertEqual([o["status"] for o in out], ["ok", "error", "error", "error", "duplicate"])
+        self.assertEqual(out[0]["receipt"]["merchant_name"], "Cafe")
+        self.assertIsNone(out[0]["receipt_id"])
+        self.assertEqual(out[4]["duplicate_of_id"], 7)
+        self.assertTrue(out[3]["error"])
+        self.assertNotIn("secret", out[3]["error"])
+        self.assertEqual(env.engine.learn_calls, [])
+
+    def test_batch_rejects_more_than_20_files(self) -> None:
+        r = self.env.client.post("/api/v1/receipts/batch", files=_files(*[(f"{i}.jpg", GOOD) for i in range(21)]))
+        self.assertEqual(r.status_code, 400)
+
+    def test_batch_auto_save_only_balanced_non_reject(self) -> None:
+        env = self.env
+        r = env.client.post(
+            "/api/v1/receipts/batch",
+            params={"auto_save": "true"},
+            files=_files(("a.jpg", GOOD), ("b.jpg", UNBALANCED), ("c.jpg", REJECT), ("d.jpg", DUP)),
+        )
+        out = r.json()
+        self.assertEqual([o["status"] for o in out], ["ok", "skipped", "skipped", "duplicate"])
+        self.assertEqual([o["receipt_id"] for o in out], [42, None, None, None])
+        self.assertEqual(len(env.engine.learn_calls), 1)
+        kwargs = env.engine.learn_calls[0][1]
+        self.assertEqual(kwargs["user_id"], "user-1")
+        self.assertEqual(kwargs["source_file"], GOOD)
+        self.assertIs(kwargs["upload_image"], True)
+
+    def test_confirm_saves_with_user_id_from_token(self) -> None:
+        env = self.env
+        r = self._confirm(_PAYLOAD, files={"file": ("a.jpg", GOOD)})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["receipt_id"], 42)
+        receipt, kwargs = env.engine.learn_calls[0]
+        self.assertEqual(receipt.merchant_name, "Cafe")
+        self.assertEqual(kwargs["user_id"], "user-1")
+        self.assertIs(kwargs["update_if_duplicate"], True)
+        self.assertEqual(kwargs["source_file"], GOOD)
+        self.assertIs(kwargs["upload_image"], True)
+        self.assertIs(env.engine.scoped_calls[0]["catalog_store"], env.stores.catalog_learn)
+
+    def test_confirm_maps_learn_conflicts_to_409(self) -> None:
+        for exc in (ValueError(FILE_CHANGED_MESSAGE), RuntimeError(DUPLICATE_RACE_MESSAGE)):
+            with mock.patch.object(self.env.engine, "learn", side_effect=exc):
+                r = self._confirm(_PAYLOAD, files={"file": ("a.jpg", GOOD)})
+            self.assertEqual(r.status_code, 409)
+            self.assertEqual(r.json()["detail"], str(exc))
+        with mock.patch.object(self.env.engine, "learn", side_effect=ValueError("other")):
+            with self.assertRaises(ValueError):  # unrelated errors are not turned into 409
+                self._confirm(_PAYLOAD)
+
+    def test_confirm_without_file_does_not_upload(self) -> None:
+        self.assertEqual(self._confirm(_PAYLOAD).status_code, 200)
+        kwargs = self.env.engine.learn_calls[0][1]
+        self.assertIsNone(kwargs["source_file"])
+        self.assertIs(kwargs["upload_image"], False)
+
+    def test_confirm_reject_is_422_unless_catalog_only(self) -> None:
+        env = self.env
+        rejected = {**_PAYLOAD, "receipt": {**_PAYLOAD["receipt"], "approval_number": ""}}
+        self.assertEqual(self._confirm(rejected).status_code, 422)
+        self.assertEqual(self._confirm({**rejected, "learn_catalog_only": True}).status_code, 200)
+        self.assertIs(env.engine.learn_calls[0][1]["save_receipt"], False)
+        self.assertEqual(len(env.engine.learn_calls), 1)
+
+        no_learn = Env(with_catalog_learn=False)
+        self.assertEqual(self._confirm({**rejected, "learn_catalog_only": True}, no_learn).status_code, 422)
+        self.assertEqual(no_learn.engine.learn_calls, [])
+
+    def test_confirm_invalid_payload_is_422(self) -> None:
+        r = self.env.client.post("/api/v1/receipts/confirm", data={"payload": "{not json"})
+        self.assertEqual(r.status_code, 422)
+
+    def test_list_get_delete(self) -> None:
+        env = self.env
+        r = env.client.get("/api/v1/receipts", params={"limit": 5, "offset": 2})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(r.json()), 2)
+        self.assertEqual(env.receipts.listed, (5, 2))
+        self.assertEqual(env.client.get("/api/v1/receipts", params={"limit": 101}).status_code, 422)
+
+        self.assertEqual(env.client.get("/api/v1/receipts/1").json()["items"][0]["name"], "Latte")
+        self.assertEqual(env.client.get("/api/v1/receipts/999").status_code, 404)
+
+        self.assertEqual(env.client.delete("/api/v1/receipts/1").status_code, 204)
+        self.assertEqual(env.client.delete("/api/v1/receipts/1").status_code, 404)
+        self.assertEqual(env.client.get("/api/v1/receipts/1").status_code, 404)
+
+    def test_image_url(self) -> None:
+        client = self.env.client
+        r = client.get("/api/v1/receipts/1/image-url")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), {"url": "https://signed.example/u/1.jpg?e=3600", "expires_in": 3600})
+        self.assertEqual(client.get("/api/v1/receipts/2/image-url").status_code, 404)
+        self.assertEqual(client.get("/api/v1/receipts/999/image-url").status_code, 404)
+
+    def test_export_excel_returns_xlsx(self) -> None:
+        r = self.env.client.post("/api/v1/receipts/export-excel", json={"receipt_ids": [1, 2]})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.content.startswith(b"PK"))
+        self.assertEqual(
+            r.headers["content-type"], "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+        self.assertIn("attachment", r.headers["content-disposition"])
+
+    def test_export_excel_404_if_any_missing(self) -> None:
+        client = self.env.client
+        self.assertEqual(client.post("/api/v1/receipts/export-excel", json={"receipt_ids": [1, 999]}).status_code, 404)
+        self.assertEqual(client.post("/api/v1/receipts/export-excel", json={"receipt_ids": []}).status_code, 422)
+
+    def test_quantity_zero_is_preserved(self) -> None:
+        rows = [{"name": "Free", "quantity": 0, "amount": 0}, {"name": "Unset", "quantity": None, "amount": 5}]
+        items = receipt_from_row({"items": rows}).items
+        self.assertEqual([it.quantity for it in items], [0, 1])
+
+        self.env.receipts.rows[3] = {"id": 3, "merchant_name": "Zero", "items": rows[:1]}
+        with mock.patch.object(routes, "export_excel", return_value=b"PK") as export:
+            r = self.env.client.post("/api/v1/receipts/export-excel", json={"receipt_ids": [3]})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(export.call_args.args[0][0].items[0].quantity, 0)
+
+    def test_requests_without_valid_auth_are_401(self) -> None:
+        class FakeHttp:
+            def get(self, *_a: Any, **_k: Any) -> Any:
+                return SimpleNamespace(status_code=401)
+
+        app = FastAPI()
+        app.include_router(routes.router)
+        app.state.settings = ApiSettings("http://supabase.test", "pk")
+        app.state.http = FakeHttp()
+        client = TestClient(app)
+        self.assertEqual(client.get("/api/v1/receipts").status_code, 401)
+        self.assertEqual(client.get("/api/v1/receipts", headers={"Authorization": "Bearer nope"}).status_code, 401)
 
 
-def test_confirm_saves_with_user_id_from_token(env: Env):
-    r = _confirm(env, _PAYLOAD, files={"file": ("a.jpg", b"img")})
-    assert r.status_code == 200 and r.json()["receipt_id"] == 42
-    receipt, kwargs = env.engine.learn_calls[0]
-    assert receipt.merchant_name == "Cafe"
-    assert kwargs["user_id"] == "user-1"
-    assert kwargs["update_if_duplicate"] is True
-    assert kwargs["source_file"] == b"img" and kwargs["upload_image"] is True
-    assert env.engine.scoped_calls[0]["catalog_store"] is env.stores.catalog_learn
-
-
-def test_confirm_maps_learn_conflicts_to_409(env: Env, monkeypatch: pytest.MonkeyPatch):
-    for exc in (ValueError(FILE_CHANGED_MESSAGE), RuntimeError(DUPLICATE_RACE_MESSAGE)):
-        monkeypatch.setattr(env.engine, "learn", lambda receipt, _e=exc, **kw: (_ for _ in ()).throw(_e))
-        r = _confirm(env, _PAYLOAD, files={"file": ("a.jpg", b"img")})
-        assert r.status_code == 409 and r.json()["detail"] == str(exc)
-    monkeypatch.setattr(env.engine, "learn", lambda receipt, **kw: (_ for _ in ()).throw(ValueError("other")))
-    with pytest.raises(ValueError):  # unrelated errors are not turned into 409
-        _confirm(env, _PAYLOAD)
-
-
-def test_confirm_without_file_does_not_upload(env: Env):
-    assert _confirm(env, _PAYLOAD).status_code == 200
-    kwargs = env.engine.learn_calls[0][1]
-    assert kwargs["source_file"] is None and kwargs["upload_image"] is False
-
-
-def test_confirm_reject_is_422_unless_catalog_only(env: Env):
-    rejected = {**_PAYLOAD, "receipt": {**_PAYLOAD["receipt"], "approval_number": ""}}
-    assert _confirm(env, rejected).status_code == 422
-    assert _confirm(env, {**rejected, "learn_catalog_only": True}).status_code == 200
-    assert env.engine.learn_calls[0][1]["save_receipt"] is False
-    assert len(env.engine.learn_calls) == 1
-
-    no_learn = Env(with_catalog_learn=False)
-    assert _confirm(no_learn, {**rejected, "learn_catalog_only": True}).status_code == 422
-    assert no_learn.engine.learn_calls == []
-
-
-def test_confirm_invalid_payload_is_422(env: Env):
-    r = env.client.post("/api/v1/receipts/confirm", data={"payload": "{not json"})
-    assert r.status_code == 422
-
-
-def test_list_get_delete(env: Env):
-    r = env.client.get("/api/v1/receipts", params={"limit": 5, "offset": 2})
-    assert r.status_code == 200 and len(r.json()) == 2 and env.receipts.listed == (5, 2)
-    assert env.client.get("/api/v1/receipts", params={"limit": 101}).status_code == 422
-
-    assert env.client.get("/api/v1/receipts/1").json()["items"][0]["name"] == "Latte"
-    assert env.client.get("/api/v1/receipts/999").status_code == 404
-
-    assert env.client.delete("/api/v1/receipts/1").status_code == 204
-    assert env.client.delete("/api/v1/receipts/1").status_code == 404
-    assert env.client.get("/api/v1/receipts/1").status_code == 404
-
-
-def test_image_url(env: Env):
-    r = env.client.get("/api/v1/receipts/1/image-url")
-    assert r.status_code == 200
-    assert r.json() == {"url": "https://signed.example/u/1.jpg?e=3600", "expires_in": 3600}
-    assert env.client.get("/api/v1/receipts/2/image-url").status_code == 404
-    assert env.client.get("/api/v1/receipts/999/image-url").status_code == 404
-
-
-def test_export_excel_returns_xlsx(env: Env):
-    r = env.client.post("/api/v1/receipts/export-excel", json={"receipt_ids": [1, 2]})
-    assert r.status_code == 200
-    assert r.content.startswith(b"PK")
-    assert r.headers["content-type"] == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    assert "attachment" in r.headers["content-disposition"]
-
-
-def test_export_excel_404_if_any_missing(env: Env):
-    assert env.client.post("/api/v1/receipts/export-excel", json={"receipt_ids": [1, 999]}).status_code == 404
-    assert env.client.post("/api/v1/receipts/export-excel", json={"receipt_ids": []}).status_code == 422
-
-
-def test_requests_without_valid_auth_are_401():
-    class FakeHttp:
-        def get(self, *_a: Any, **_k: Any) -> Any:
-            return SimpleNamespace(status_code=401)
-
-    app = FastAPI()
-    app.include_router(routes.router)
-    app.state.settings = ApiSettings("http://supabase.test", "pk")
-    app.state.http = FakeHttp()
-    client = TestClient(app)
-    assert client.get("/api/v1/receipts").status_code == 401
-    assert client.get("/api/v1/receipts", headers={"Authorization": "Bearer nope"}).status_code == 401
+if __name__ == "__main__":
+    unittest.main()

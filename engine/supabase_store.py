@@ -639,14 +639,12 @@ class SupabaseReceiptStore(_PostgrestBase):
 
     def get_receipt_with_items(self, receipt_id: int) -> dict[str, Any] | None:
         """Receipt header row plus its "items" (by line_order), or None if absent or not visible."""
-        rows = self._get("receipts", {"select": "*", "id": f"eq.{receipt_id}", "limit": "1"})
+        rows = self._get("receipts", {"select": "*,items:receipt_items(*)", "id": f"eq.{receipt_id}", "limit": "1"})
         if not rows:
             return None
-        items = self._get(
-            "receipt_items",
-            {"select": "*", "receipt_id": f"eq.{receipt_id}", "order": "line_order.asc"},
-        )
-        return {**rows[0], "items": items}
+        row = rows[0]
+        row["items"] = sorted(row["items"], key=lambda i: i.get("line_order") or 0)
+        return row
 
     def delete_receipt(self, receipt_id: int) -> bool:
         """True if a row was deleted (items cascade); False if absent or not visible."""

@@ -42,7 +42,7 @@ async def ocr_receipt(
     user: CurrentUser = Depends(get_current_user),
     stores: UserStores = Depends(get_user_stores),
 ) -> ReceiptOut:
-    data = await read_upload(file)
+    data = await read_upload(file, request)
     return receipt_to_out(await run_ocr(request, stores, data, user.user_id))
 
 
@@ -60,7 +60,7 @@ async def batch_receipts(
     for f in files:
         name = f.filename or ""
         try:
-            data = await read_upload(f)
+            data = await read_upload(f, request)
         except HTTPException as exc:
             outcomes.append(BatchFileOutcome(filename=name, status="error", error=str(exc.detail)))
             continue
@@ -109,7 +109,7 @@ async def confirm_receipt(
         req = ConfirmReceiptRequest.model_validate_json(payload)
     except ValidationError:
         raise HTTPException(422, "payload is not a valid ConfirmReceiptRequest JSON.") from None
-    data = await read_upload(file) if file is not None else None
+    data = await read_upload(file, request) if file is not None else None
     receipt = req.receipt.to_receipt_data()
     refresh_balance(receipt)
     classify_receipt_format(receipt)
@@ -117,6 +117,7 @@ async def confirm_receipt(
 
     # shortcut: with SUPABASE_SECRET_KEY set, any signed-in user's confirm teaches the shared catalog; add a
     # per-user catalog or a multi-user confirmation threshold before opening sign-up to untrusted users.
+    # shortcut: format gate checks submitted fields without re-running OCR on the file; add an HMAC-signed OCR token before opening sign-up to untrusted users
     if receipt.validation is not None and receipt.validation.format_status == "reject":
         if not (req.learn_catalog_only and stores.catalog_learn is not None):
             raise HTTPException(422, "Receipt format rejected: " + "; ".join(receipt.validation.format_reasons))

@@ -1,10 +1,12 @@
+import asyncio
 import os
 import unittest
 from unittest import mock
 
-import pytest
-
-pytest.importorskip("fastapi", reason="needs the [api] extra")
+try:
+    import fastapi  # noqa: F401
+except ImportError:
+    raise unittest.SkipTest("needs the [api] extra")
 
 import httpx
 from fastapi.testclient import TestClient
@@ -38,6 +40,15 @@ class TestApiApp(unittest.TestCase):
                     r = client.get(f"/boom/{code}")
                     self.assertEqual(r.status_code, expected)
                     self.assertNotIn("SQL detail", r.text)
+
+                def unreachable() -> None:
+                    raise httpx.ConnectError("dns failure", request=httpx.Request("GET", "https://x.supabase.co/rest/v1/receipts?secret=1"))
+
+                app_module.app.add_api_route("/unreachable", unreachable)
+                r = client.get("/unreachable")
+                self.assertEqual(r.status_code, 502)
+                self.assertEqual(r.json(), {"detail": "Upstream Supabase request failed."})
+                self.assertIsInstance(app_module.app.state.ocr_lock, asyncio.Lock)
             engine.close.assert_called_once()  # the shared engine is closed on shutdown
             engine.scoped.assert_called_once()  # unwarp model warmed at startup
             engine_cls.assert_called_once()

@@ -1,10 +1,10 @@
 """FastAPI application: `uvicorn api.app:app` (needs SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY)."""
 
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 import logging
 import os
-import threading
 
 import httpx
 from fastapi import FastAPI, Request
@@ -27,7 +27,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # One PaddleOCR model per process: requests use scoped() clones and take ocr_lock around OCR.
     # enable_normalizer=False keeps this base engine from opening service-role stores from the env.
     app.state.engine = ReceiptOcrEngine(EngineConfig(enable_normalizer=False))
-    app.state.ocr_lock = threading.Lock()
+    app.state.ocr_lock = asyncio.Lock()
     # Loads the unwarp model now: a first scoped() outside ocr_lock could otherwise load it twice
     app.state.engine.scoped(catalog_store=None, receipt_store=None, storage_store=None)
     try:
@@ -60,6 +60,13 @@ async def supabase_error(request: Request, exc: httpx.HTTPStatusError) -> JSONRe
     if status == 409:
         return JSONResponse({"detail": "Conflicts with an existing receipt."}, 409)
     logger.warning("Supabase %s %s returned %s", exc.request.method, exc.request.url.path, status)
+    return JSONResponse({"detail": "Upstream Supabase request failed."}, 502)
+
+
+@app.exception_handler(httpx.RequestError)
+async def supabase_unreachable(request: Request, exc: httpx.RequestError) -> JSONResponse:
+    """Supabase was unreachable (timeout, DNS, connection reset): log method and path only, never the URL."""
+    logger.warning("Supabase request failed for %s %s: %s", request.method, request.url.path, type(exc).__name__)
     return JSONResponse({"detail": "Upstream Supabase request failed."}, 502)
 
 
