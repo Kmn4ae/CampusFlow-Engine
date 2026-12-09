@@ -137,6 +137,41 @@ create policy "catalog_aliases_authenticated_read"
     to authenticated
     using (true);
 
+-- Existing projects: run supabase/migrations/20261210_receipts_owner_rls.sql once.
+-- Signed-in users (the API forwards their JWT) read the catalog; writes stay with the service-role key.
+create policy "catalog_merchants_authenticated_read"
+    on public.catalog_merchants
+    for select
+    to authenticated
+    using (true);
+
+create policy "catalog_items_authenticated_read"
+    on public.catalog_items
+    for select
+    to authenticated
+    using (true);
+
+-- Each user reaches only their own receipts; rows with user_id null are service-role only.
+create policy "receipts_owner_all"
+    on public.receipts
+    for all
+    to authenticated
+    using ((select auth.uid()) = user_id)
+    with check ((select auth.uid()) = user_id);
+
+create policy "receipt_items_owner_all"
+    on public.receipt_items
+    for all
+    to authenticated
+    using (exists (
+        select 1 from public.receipts r
+        where r.id = receipt_id and r.user_id = (select auth.uid())
+    ))
+    with check (exists (
+        select 1 from public.receipts r
+        where r.id = receipt_id and r.user_id = (select auth.uid())
+    ));
+
 -- Existing projects: run supabase/migrations/20261208_receipt_rpc_and_fingerprint.sql once.
 -- Explicit column lists: id is GENERATED ALWAYS and created_at must take its default.
 create or replace function public.save_receipt_with_items(p_receipt jsonb, p_items jsonb)

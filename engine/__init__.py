@@ -1,4 +1,4 @@
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import replace
 import hashlib
 from pathlib import Path
@@ -21,6 +21,7 @@ from .supabase_store import (
     SupabaseReceiptStore,
     SupabaseStorageStore,
     compute_file_hash,
+    DUPLICATE_RACE_MESSAGE,
     FILE_CHANGED_MESSAGE,
     compute_receipt_fingerprint,
     get_supabase_credentials,
@@ -120,6 +121,26 @@ class ReceiptOcrEngine:
                 except Exception:
                     pass
 
+    def scoped(
+        self,
+        *,
+        catalog_store: CatalogStore | None,
+        receipt_store: SupabaseReceiptStore | None,
+        storage_store: SupabaseStorageStore | None,
+    ) -> "ReceiptOcrEngine":
+        """This engine's OCR models with other stores (e.g. one user's per API request), without reloading.
+
+        The caller owns and closes the stores. With no catalog_store the clone neither normalizes nor
+        learns the catalog. OCR models are shared: callers must not run two clones' process() at once.
+        """
+        if self.config.use_doc_unwarping or self.config.auto_retry_unwarping:
+            self._get_unwarp_backend()  # load once here so clones reuse it instead of each loading its own
+        clone = copy(self)
+        clone.catalog_store, clone.receipt_store, clone.storage_store = catalog_store, receipt_store, storage_store
+        clone._owned_stores = []
+        clone.normalizer = ReceiptNormalizer(catalog_store) if catalog_store is not None else None
+        return clone
+
     def __enter__(self) -> "ReceiptOcrEngine":
         return self
 
@@ -151,7 +172,7 @@ class ReceiptOcrEngine:
             return True
         return False
 
-    def process(self, source: "str | Path | bytes") -> ReceiptData:
+    def process(self, source: "str | Path | bytes", *, user_id: str | None = None) -> ReceiptData:
         from .converter import _normalize_lighting_bgr, load_images, measure_sharpness
 
         # Read the file once: OCR and file_hash then describe the same bytes, which a later upload is
@@ -255,6 +276,7 @@ class ReceiptOcrEngine:
                 dup = self.receipt_store.find_duplicate(
                     file_hash=receipt.file_hash,
                     receipt_fingerprint=receipt.receipt_fingerprint,
+                    user_id=user_id,
                 )
             except Exception:
                 dup = None
@@ -343,7 +365,7 @@ class ReceiptOcrEngine:
                     and not self.receipt_store.promote_fingerprint(dup, receipt.approval_number, receipt.receipt_fingerprint)
                 ):
                     # Lost the race twice: fail before any upload or write instead of skipping as another sale's duplicate
-                    raise RuntimeError("Receipt changed concurrently while matching a duplicate; retry this file.")
+                    raise RuntimeError(DUPLICATE_RACE_MESSAGE)
             if dup is not None:
                 receipt.duplicate_of_id = dup.receipt_id
                 receipt.duplicate_reason = dup.match_type

@@ -38,6 +38,7 @@ def _utc_now_iso() -> str:
 
 
 FILE_CHANGED_MESSAGE = "영수증 파일이 인식 이후 변경되었습니다. 파일을 다시 열어 인식한 뒤 저장해 주세요."
+DUPLICATE_RACE_MESSAGE = "Receipt changed concurrently while matching a duplicate; retry this file."
 
 
 def read_source_bytes(source: str | Path | bytes) -> bytes:
@@ -161,6 +162,16 @@ def get_supabase_credentials(env_path: str | Path = ".env") -> tuple[str, str] |
     return None
 
 
+def get_supabase_publishable_key(env_path: str | Path = ".env") -> tuple[str, str] | None:
+    """Return (supabase_url, publishable_key) if configured in env or .env, else None."""
+    load_dotenv(env_path)
+    url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+    key = os.environ.get("SUPABASE_PUBLISHABLE_KEY", "").strip()
+    if url and key:
+        return url, key
+    return None
+
+
 class _PostgrestBase:
     """Lightweight Supabase PostgREST client using httpx (already installed with PaddlePaddle)."""
 
@@ -169,6 +180,7 @@ class _PostgrestBase:
         url: str,
         api_key: str,
         *,
+        access_token: str | None = None,
         timeout: float = 15.0,
         client: Any = None,
     ) -> None:
@@ -185,7 +197,7 @@ class _PostgrestBase:
                 timeout=timeout,
                 headers={
                     "apikey": api_key,
-                    "Authorization": f"Bearer {api_key}",
+                    "Authorization": f"Bearer {access_token or api_key}",
                     "Content-Type": "application/json",
                 },
             )
@@ -218,13 +230,23 @@ class _PostgrestBase:
         data = resp.json()
         return data if isinstance(data, list) else [data]
 
-    def _delete(self, table: str, params: dict[str, str]) -> None:
+    def _delete(
+        self,
+        table: str,
+        params: dict[str, str],
+        *,
+        prefer: str = "return=minimal",
+    ) -> list[dict[str, Any]]:
         resp = self._client.delete(
             f"/{table}",
             params=params,
-            headers={"Prefer": "return=minimal"},
+            headers={"Prefer": prefer},
         )
         resp.raise_for_status()
+        if not resp.content:
+            return []
+        data = resp.json()
+        return data if isinstance(data, list) else [data]
 
     def _patch(
         self,
@@ -602,6 +624,34 @@ class SupabaseReceiptStore(_PostgrestBase):
                 return self._row_to_dup(next(iter(candidates.values())), "fingerprint")
         return None
 
+    def list_receipts(self, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+        """Newest-first receipt summaries; RLS limits them to the caller's own rows."""
+        return self._get(
+            "receipts",
+            {
+                "select": "id,source_filename,merchant_name,business_number,transaction_date,total_amount,"
+                "is_balanced,image_path,created_at",
+                "order": "id.desc",
+                "limit": str(limit),
+                "offset": str(offset),
+            },
+        )
+
+    def get_receipt_with_items(self, receipt_id: int) -> dict[str, Any] | None:
+        """Receipt header row plus its "items" (by line_order), or None if absent or not visible."""
+        rows = self._get("receipts", {"select": "*", "id": f"eq.{receipt_id}", "limit": "1"})
+        if not rows:
+            return None
+        items = self._get(
+            "receipt_items",
+            {"select": "*", "receipt_id": f"eq.{receipt_id}", "order": "line_order.asc"},
+        )
+        return {**rows[0], "items": items}
+
+    def delete_receipt(self, receipt_id: int) -> bool:
+        """True if a row was deleted (items cascade); False if absent or not visible."""
+        return bool(self._delete("receipts", {"id": f"eq.{receipt_id}"}, prefer="return=representation"))
+
     def update_image_path(self, receipt_id: int, image_path: str) -> None:
         if not image_path.strip():
             return
@@ -809,6 +859,7 @@ class SupabaseStorageStore:
         url: str,
         api_key: str,
         *,
+        access_token: str | None = None,
         bucket: str | None = None,
         timeout: float = 30.0,
         client: Any = None,
@@ -832,7 +883,7 @@ class SupabaseStorageStore:
                 timeout=timeout,
                 headers={
                     "apikey": api_key,
-                    "Authorization": f"Bearer {api_key}",
+                    "Authorization": f"Bearer {access_token or api_key}",
                 },
             )
 
