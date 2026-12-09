@@ -610,9 +610,6 @@ class ReceiptReviewApp:
             items=items,
             validation=self.current_receipt.validation if self.current_receipt else None,
             file_hash=self.current_receipt.file_hash if self.current_receipt else "",
-            receipt_fingerprint=(
-                self.current_receipt.receipt_fingerprint if self.current_receipt else ""
-            ),
             image_path=self.current_receipt.image_path if self.current_receipt else "",
             duplicate_of_id=self.current_receipt.duplicate_of_id if self.current_receipt else None,
             duplicate_reason=(

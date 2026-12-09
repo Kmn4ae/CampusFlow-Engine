@@ -205,6 +205,7 @@ class ReceiptOcrEngine:
             receipt.business_number,
             receipt.transaction_date,
             receipt.total_amount,
+            receipt.approval_number,
         )
 
         # Attach image quality diagnostics to validation
@@ -283,12 +284,13 @@ class ReceiptOcrEngine:
             receipt.business_number,
             receipt.transaction_date,
             receipt.total_amount,
+            receipt.approval_number,
         )
 
         if self.normalizer is not None:
             self.normalizer.learn(receipt)
 
-        if not will_store:
+        if not will_store or self.receipt_store is None:
             return None
 
         if not allow_duplicate:
@@ -312,6 +314,11 @@ class ReceiptOcrEngine:
                     backfilled = True
                     if not update_if_duplicate:
                         self.receipt_store.update_image_path(dup.receipt_id, final_image)
+                if dup.match_type == "fingerprint_legacy" and not update_if_duplicate:
+                    # Skipping still keys the row by its approval, so a different sale is never matched to it
+                    self.receipt_store.promote_fingerprint(
+                        dup.receipt_id, receipt.approval_number, receipt.receipt_fingerprint
+                    )
                 if update_if_duplicate:
                     self.receipt_store.update_receipt(
                         dup.receipt_id,
@@ -344,7 +351,6 @@ class ReceiptOcrEngine:
             source_filename=source_filename,
             user_id=user_id,
             file_hash=receipt.file_hash,
-            receipt_fingerprint=receipt.receipt_fingerprint,
             image_path=uploaded_path,
         )
         return SaveReceiptResult(
