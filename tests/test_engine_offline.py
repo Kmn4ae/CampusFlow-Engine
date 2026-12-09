@@ -1,4 +1,5 @@
 from io import BytesIO
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -142,6 +143,29 @@ class TestEngineOffline(unittest.TestCase):
             with ReceiptOcrEngine(EngineConfig(enable_normalizer=True), catalog_store=injected):
                 pass
             injected.close.assert_not_called()
+
+    def test_scoped_shares_models_and_swaps_stores(self) -> None:
+        base: Any = object.__new__(ReceiptOcrEngine)
+        base.config = EngineConfig(auto_retry_unwarping=True, normalize_lighting=False)
+        base.backend = _FakeBackend()
+        base._unwarp_backend = None
+        base.parser = ReceiptParser()
+        base.catalog_store = base.receipt_store = base.storage_store = base.normalizer = None
+        base._owned_stores = []
+        loads = []
+        with mock.patch("engine.ocr_paddle.PaddleOcrBackend", side_effect=lambda cfg: loads.append(cfg) or _FakeBackend()):
+            catalog, receipts = mock.Mock(), mock.Mock()
+            a = base.scoped(catalog_store=catalog, receipt_store=receipts, storage_store=None)
+            b = base.scoped(catalog_store=None, receipt_store=None, storage_store=None)
+        self.assertEqual(len(loads), 1)  # the unwarp model is loaded once, on the shared engine
+        self.assertIs(a.backend, base.backend)
+        self.assertIs(a._unwarp_backend, b._unwarp_backend)
+        self.assertIs(a.receipt_store, receipts)
+        self.assertIsNone(base.receipt_store)
+        self.assertIsNotNone(a.normalizer)
+        self.assertIsNone(b.normalizer)
+        a.close()
+        receipts.close.assert_not_called()  # caller-owned stores stay open
 
 if __name__ == "__main__":
     unittest.main()

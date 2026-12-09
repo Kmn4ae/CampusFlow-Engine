@@ -1,0 +1,130 @@
+"""Per-request wiring for the receipt API: user-scoped Supabase stores and upload/OCR helpers."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from io import BytesIO
+from pathlib import PurePath
+
+import pypdfium2 as pdfium
+from fastapi import Depends, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
+
+from PIL import Image
+
+from api.auth import CurrentUser, get_current_user
+from engine.config import EngineConfig
+from engine.schemas import ReceiptData
+from engine.supabase_store import SupabaseCatalogStore, SupabaseReceiptStore, SupabaseStorageStore
+
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+ALLOWED_EXTENSIONS = frozenset({".pdf", ".jpg", ".jpeg", ".png", ".webp"})
+MAX_PDF_PAGES = 10
+MAX_DECODED_PIXELS = 25_000_000
+_PDF_SCALE = EngineConfig().pdf_dpi / 72  # EngineConfig is slots=True: the default only exists on an instance
+
+
+@dataclass
+class UserStores:
+    """Stores acting with the caller's own JWT (RLS applies); catalog_learn uses the secret key, if configured."""
+
+    catalog_read: SupabaseCatalogStore
+    receipts: SupabaseReceiptStore
+    storage: SupabaseStorageStore
+    catalog_learn: SupabaseCatalogStore | None = None
+
+    def close(self) -> None:
+        for store in (self.catalog_read, self.receipts, self.storage, self.catalog_learn):
+            if store is not None:
+                store.close()
+
+
+def get_user_stores(request: Request, user: CurrentUser = Depends(get_current_user)) -> Iterator[UserStores]:
+    s = request.app.state.settings
+    token = user.access_token
+    stores = UserStores(
+        catalog_read=SupabaseCatalogStore(s.supabase_url, s.publishable_key, access_token=token),
+        receipts=SupabaseReceiptStore(s.supabase_url, s.publishable_key, access_token=token),
+        storage=SupabaseStorageStore(s.supabase_url, s.publishable_key, access_token=token),
+        catalog_learn=SupabaseCatalogStore(s.supabase_url, s.secret_key) if s.secret_key else None,
+    )
+    try:
+        yield stores
+    finally:
+        stores.close()
+
+
+def _is_pdf(data: bytes, suffix: str) -> bool:
+    return suffix == ".pdf" or data.lstrip().startswith(b"%PDF")
+
+
+def _check_decode_budget(data: bytes, suffix: str) -> None:
+    """400 if the upload is corrupt or would decode past MAX_PDF_PAGES / MAX_DECODED_PIXELS (headers only)."""
+    try:
+        if _is_pdf(data, suffix):
+            pdf = pdfium.PdfDocument(data)
+            try:
+                pages = len(pdf)
+                pixels = 0.0
+                for i in range(min(pages, MAX_PDF_PAGES)):
+                    page = pdf[i]
+                    width, height = page.get_size()
+                    pixels += width * _PDF_SCALE * height * _PDF_SCALE
+                    page.close()
+            finally:
+                pdf.close()
+            if pages > MAX_PDF_PAGES:
+                raise HTTPException(400, f"PDF has more than {MAX_PDF_PAGES} pages.")
+        else:
+            with Image.open(BytesIO(data)) as img:
+                pixels = img.width * img.height
+    except HTTPException:
+        raise
+    except Exception:  # corrupt or hostile file (pdfium, PIL and decompression-bomb errors all land here)
+        raise HTTPException(400, "Unreadable or corrupt file.") from None
+    if pixels > MAX_DECODED_PIXELS:
+        raise HTTPException(400, f"File decodes to more than {MAX_DECODED_PIXELS:,} pixels.")
+
+
+async def read_upload(file: UploadFile, request: Request) -> bytes:
+    """Validated bytes of an upload (extension allow-list, MAX_UPLOAD_BYTES, decode budget)."""
+    suffix = PurePath(file.filename or "").suffix.lower()
+    if suffix not in ALLOWED_EXTENSIONS:
+        raise HTTPException(400, f"Unsupported file type (allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}).")
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
+    if _is_pdf(data, suffix):
+        # pdfium is not thread-safe: share ocr_lock with OCR rendering
+        async with request.app.state.ocr_lock:
+            await run_in_threadpool(_check_decode_budget, data, suffix)
+    else:
+        _check_decode_budget(data, suffix)  # PIL header read only: cheap, no lock
+    return data
+
+
+async def run_ocr(request: Request, stores: UserStores, data: bytes, user_id: str) -> ReceiptData:
+    """OCR in a worker thread; the shared OCR models allow one process() at a time."""
+
+    def _process() -> ReceiptData:
+        engine = request.app.state.engine.scoped(
+            catalog_store=stores.catalog_read, receipt_store=stores.receipts, storage_store=None
+        )
+        return engine.process(data, user_id=user_id)
+
+    # asyncio.Lock: waiting requests queue on the event loop instead of each pinning a worker thread
+    async with request.app.state.ocr_lock:
+        return await run_in_threadpool(_process)
+
+
+async def run_learn(request: Request, stores: UserStores, receipt: ReceiptData, **kwargs):
+    """engine.learn() in a worker thread, catalog-learning through the secret-key store (None: no catalog learning)."""
+
+    def _learn():
+        engine = request.app.state.engine.scoped(
+            catalog_store=stores.catalog_learn, receipt_store=stores.receipts, storage_store=stores.storage
+        )
+        return engine.learn(receipt, **kwargs)
+
+    return await run_in_threadpool(_learn)

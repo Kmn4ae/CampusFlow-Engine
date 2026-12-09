@@ -137,6 +137,86 @@ create policy "catalog_aliases_authenticated_read"
     to authenticated
     using (true);
 
+-- Existing projects: run supabase/migrations/20261210_receipts_owner_rls.sql once.
+-- Signed-in users (the API forwards their JWT) read the catalog; writes stay with the service-role key.
+create policy "authenticated_read_catalog_merchants"
+    on public.catalog_merchants
+    for select
+    to authenticated
+    using (true);
+
+create policy "authenticated_read_catalog_items"
+    on public.catalog_items
+    for select
+    to authenticated
+    using (true);
+
+-- Each user reaches only their own receipts; rows with user_id null are service-role only.
+create policy "users_select_own_receipts"
+    on public.receipts
+    for select
+    to authenticated
+    using ((select auth.uid()) = user_id);
+
+create policy "users_insert_own_receipts"
+    on public.receipts
+    for insert
+    to authenticated
+    with check ((select auth.uid()) = user_id);
+
+create policy "users_update_own_receipts"
+    on public.receipts
+    for update
+    to authenticated
+    using ((select auth.uid()) = user_id)
+    with check ((select auth.uid()) = user_id);
+
+create policy "users_delete_own_receipts"
+    on public.receipts
+    for delete
+    to authenticated
+    using ((select auth.uid()) = user_id);
+
+create policy "users_select_own_receipt_items"
+    on public.receipt_items
+    for select
+    to authenticated
+    using (exists (
+        select 1 from public.receipts r
+        where r.id = receipt_items.receipt_id and r.user_id = (select auth.uid())
+    ));
+
+create policy "users_insert_own_receipt_items"
+    on public.receipt_items
+    for insert
+    to authenticated
+    with check (exists (
+        select 1 from public.receipts r
+        where r.id = receipt_items.receipt_id and r.user_id = (select auth.uid())
+    ));
+
+create policy "users_update_own_receipt_items"
+    on public.receipt_items
+    for update
+    to authenticated
+    using (exists (
+        select 1 from public.receipts r
+        where r.id = receipt_items.receipt_id and r.user_id = (select auth.uid())
+    ))
+    with check (exists (
+        select 1 from public.receipts r
+        where r.id = receipt_items.receipt_id and r.user_id = (select auth.uid())
+    ));
+
+create policy "users_delete_own_receipt_items"
+    on public.receipt_items
+    for delete
+    to authenticated
+    using (exists (
+        select 1 from public.receipts r
+        where r.id = receipt_items.receipt_id and r.user_id = (select auth.uid())
+    ));
+
 -- Existing projects: run supabase/migrations/20261208_receipt_rpc_and_fingerprint.sql once.
 -- Explicit column lists: id is GENERATED ALWAYS and created_at must take its default.
 create or replace function public.save_receipt_with_items(p_receipt jsonb, p_items jsonb)
