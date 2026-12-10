@@ -1,6 +1,6 @@
 import math
 from statistics import median
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     import numpy as np
@@ -143,6 +143,76 @@ def merge_overlapping_tokens(
     return [t for t, _ in items], [p for _, p in items]
 
 
+def _ink_segments(crop: "np.ndarray", min_gap: float) -> list[tuple[int, int]]:
+    """Column ranges [start, end) of ink in a text-line crop, split at blank runs >= min_gap px."""
+    gray = crop.mean(axis=2) if crop.ndim == 3 else crop
+    lo, hi = float(gray.min()), float(gray.max())
+    if hi - lo < 60:  # no clear ink/paper contrast -> don't guess
+        return []
+    cols = [i for i, n in enumerate((gray < (lo + hi) / 2).sum(axis=0)) if n >= 2]
+    if not cols:
+        return []
+    segments, start, prev = [], cols[0], cols[0]
+    for c in cols[1:]:
+        if c - prev - 1 >= min_gap:
+            segments.append((start, prev + 1))
+            start = c
+        prev = c
+    segments.append((start, prev + 1))
+    return segments
+
+
+def split_fused_columns(
+    image: "np.ndarray",
+    tokens: list[OcrToken],
+    polys: list[list[list[float]]],
+    recognize: Callable[["np.ndarray"], tuple[str, float]],
+    *,
+    gap_ratio: float = 0.3,
+) -> tuple[list[OcrToken], list[list[list[float]]]]:
+    """Split a detected line whose columns the recognizer fused ('생수 1,000 1 1,000' -> '생수1,00011,000').
+
+    The recognizer drops narrow column gaps, which glues adjacent numbers together. A line box that
+    contains digits and more blank-column gaps (>= gap_ratio x box height) in the image than spaces in
+    its text is cut at those gaps and each piece is recognized again. If any piece comes back empty,
+    the original token is kept.
+    """
+    # ponytail: one extra recognize() call per piece of a fused line; batch them if receipts get slow.
+    out_tokens: list[OcrToken] = []
+    out_polys: list[list[list[float]]] = []
+    h_img, w_img = image.shape[:2]
+    for tok, poly in zip(tokens, polys):
+        b = tok.bbox
+        x1, y1 = max(0, int(b.x1)), max(0, int(b.y1))
+        x2, y2 = min(w_img, int(math.ceil(b.x2))), min(h_img, int(math.ceil(b.y2)))
+        pieces: list[tuple[OcrToken, list[list[float]]]] = []
+        if any(ch.isdigit() for ch in tok.text) and x2 - x1 > 2 and y2 - y1 > 2:
+            segments = _ink_segments(image[y1:y2, x1:x2], gap_ratio * (y2 - y1))
+            if len(segments) > len(tok.text.split()):
+                # Widen each piece halfway into its neighbouring gaps: tight crops misread lone digits.
+                bounds = [0] + [(e + s2) // 2 for (_, e), (s2, _) in zip(segments, segments[1:])] + [x2 - x1]
+                for i in range(len(segments)):
+                    s, e = bounds[i], bounds[i + 1]
+                    text, conf = recognize(image[y1:y2, x1 + s : x1 + e])
+                    if not text.strip():
+                        pieces = []
+                        break
+                    seg_poly = [[x1 + s, y1], [x1 + e, y1], [x1 + e, y2], [x1 + s, y2]]
+                    pieces.append(
+                        (
+                            OcrToken(text=text.strip(), confidence=conf, bbox=BoundingBox.from_polygon(seg_poly), page=tok.page),
+                            [[float(x), float(y)] for x, y in seg_poly],
+                        )
+                    )
+        if pieces:
+            out_tokens.extend(t for t, _ in pieces)
+            out_polys.extend(p for _, p in pieces)
+        else:
+            out_tokens.append(tok)
+            out_polys.append(poly)
+    return out_tokens, out_polys
+
+
 def group_tokens_into_lines(
     tokens: list[OcrToken],
     *,
@@ -247,6 +317,13 @@ def _extract_tokens_and_polys(
     return tokens, raw_polys
 
 
+def _result_image(result: Any, fallback: Any) -> Any:
+    """The image the result's polygons refer to (after orientation/unwarping, if enabled)."""
+    pre = result.get("doc_preprocessor_res") if hasattr(result, "get") else None
+    img = pre.get("output_img") if pre is not None and hasattr(pre, "get") else None
+    return img if img is not None else fallback
+
+
 class PaddleOcrBackend:
     """Lazy-loaded PaddleOCR 3.x wrapper suitable for worker reuse."""
 
@@ -273,6 +350,21 @@ class PaddleOcrBackend:
             self._ocr = PaddleOCR(**kwargs)
         return self._ocr
 
+    def _recognize_crop(self, crop: "np.ndarray") -> tuple[str, float]:
+        """Recognize one small crop (padded with paper color so the detector finds it)."""
+        import numpy as np
+
+        pad = max(8, crop.shape[0] // 2)
+        widths = ((pad, pad), (pad, pad)) + (((0, 0),) if crop.ndim == 3 else ())
+        padded = np.pad(crop, widths, mode="constant", constant_values=int(crop.max()))
+        toks: list[OcrToken] = []
+        for res in self._get_client().predict(padded):
+            toks.extend(_extract_tokens_and_polys(res, page=1)[0])
+        if not toks:
+            return "", 0.0
+        toks.sort(key=lambda t: t.bbox.x1)
+        return " ".join(t.text for t in toks), min(t.confidence for t in toks)
+
     def recognize_pages(self, pages: "list[np.ndarray]") -> list[OcrLine]:
         """Run OCR across all pages, deskew coordinates per page, and group lines."""
         client = self._get_client()
@@ -284,6 +376,9 @@ class PaddleOcrBackend:
             page_polys: list[list[list[float]]] = []
             for res in results:
                 toks, polys = _extract_tokens_and_polys(res, page=page_idx)
+                src = _result_image(res, image)
+                if self.config.split_fused_columns and toks and src is not None:
+                    toks, polys = split_fused_columns(src, toks, polys, self._recognize_crop)
                 page_tokens.extend(toks)
                 page_polys.extend(polys)
             if self.config.merge_overlapping_boxes:
