@@ -1175,6 +1175,32 @@ $$;
 drop function if exists public.sign_transaction(bigint);
 drop function if exists public.reject_transaction(bigint, text);
 
+-- What signing step p_step of p_tx by the caller would leave the row as: 'approved' when it is the final signature.
+-- sign_transaction acts on it and allowed_actions hides a final signature that 중복 의심 would refuse.
+create or replace function private.sign_outcome(p_tx public.transactions, p_step text)
+returns text
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select case p_step
+        when 'confirm' then private.after_confirm(p_tx.fiscal_year_id, p_tx.author_id, (select auth.uid()))
+        when 'approve' then 'approved'
+        -- the second of the 총무's and 부학회장's audits approves (this caller's audit counted as done)
+        when 'audit' then case when (
+            select count(distinct a.user_id) from (
+                select s.user_id from public.transaction_signoffs s
+                where s.transaction_id = p_tx.id and s.step = 'audit' and s.created_at >= p_tx.stage_entered_at
+                union
+                select (select auth.uid())
+            ) a
+            where a.user_id in (private.seat_holder(p_tx.fiscal_year_id, 'confirm'),
+                                private.seat_holder(p_tx.fiscal_year_id, 'proxy'))
+        ) = 2 then 'approved' else 'approving' end
+    end
+$$;
+
 -- Sign the step the caller holds (confirm, approve or overdue audit) and move the row on.
 -- p_expected_updated_at is the row version the screen showed: a row edited or resubmitted since then is refused.
 create or replace function public.sign_transaction(p_id bigint, p_expected_updated_at timestamptz)
@@ -1198,14 +1224,14 @@ begin
     if v_step is null then
         raise exception '지금 이 거래에 서명할 차례가 아닙니다';
     end if;
+    v_status := private.sign_outcome(v_tx, v_step);
+    if v_status = 'approved' and v_tx.duplicate_suspect then
+        raise exception '중복 의심을 해제해야 승인할 수 있습니다';
+    end if;
     insert into public.transaction_signoffs (transaction_id, step, user_id) values (p_id, v_step, v_uid);
 
-    if v_step = 'confirm' then
-        v_status := private.after_confirm(v_tx.fiscal_year_id, v_tx.author_id, v_uid);
-    elsif v_step = 'approve' then
-        v_status := 'approved';
-    else
-        -- The first audit records the 학회장's warning; the second audit approves
+    if v_step = 'audit' then
+        -- The first audit records the 학회장's warning
         insert into public.officer_warnings (membership_id, transaction_id)
         select m.id, p_id
         from public.memberships m
@@ -1217,18 +1243,9 @@ begin
         order by r.sort_order, m.id
         limit 1
         on conflict (transaction_id) do nothing;
-        v_status := case when (
-            select count(distinct s.user_id) from public.transaction_signoffs s
-            where s.transaction_id = p_id and s.step = 'audit' and s.created_at >= v_tx.stage_entered_at
-              and s.user_id in (private.seat_holder(v_tx.fiscal_year_id, 'confirm'),
-                                private.seat_holder(v_tx.fiscal_year_id, 'proxy'))
-        ) = 2 then 'approved' else 'approving' end;
     end if;
 
     if v_status = 'approved' then
-        if v_tx.duplicate_suspect then
-            raise exception '중복 의심을 해제해야 승인할 수 있습니다';
-        end if;
         if v_tx.replaces_id is not null then
             update public.transactions
             set status = case when v_tx.action = 'void' then 'voided' else 'replaced' end, updated_at = now()
@@ -1360,7 +1377,12 @@ begin
     end if;
     v_step := private.caller_step(v_tx);
     if v_step is not null then
-        v_actions := v_actions || array[v_step, 'reject'];
+        -- a signature that would approve a row still marked 중복 의심 is refused: offer only the reject
+        if v_tx.duplicate_suspect and private.sign_outcome(v_tx, v_step) = 'approved' then
+            v_actions := v_actions || array['reject'];
+        else
+            v_actions := v_actions || array[v_step, 'reject'];
+        end if;
     end if;
     if private.can_revise(v_tx) and not private.has_open_revision(v_tx.id) then
         v_actions := v_actions || case when v_tx.kind = 'carryover' then array['revise'] else array['revise', 'void'] end;
@@ -1966,7 +1988,7 @@ set search_path = ''
 as $$
     select exists (
         select 1 from public.transactions t
-        where t.evidence_path = p_name and private.can_read_year(t.fiscal_year_id)
+        where t.evidence_path <> '' and t.evidence_path = p_name and private.can_read_year(t.fiscal_year_id)
           and (t.submitted_at is not null or t.author_id = (select auth.uid()))
     )
 $$;
@@ -1979,7 +2001,7 @@ stable
 security definer
 set search_path = ''
 as $$
-    select exists (select 1 from public.transactions t where t.evidence_path = p_name)
+    select exists (select 1 from public.transactions t where t.evidence_path <> '' and t.evidence_path = p_name)
 $$;
 
 -- Attach (or with p_path '' remove) the evidence of the caller's own draft or rejected row. Returns 중복 의심.
@@ -2022,8 +2044,8 @@ begin
         v_hash := v_orig.evidence_hash;
         v_fp := v_orig.evidence_fingerprint;
         v_total := v_orig.evidence_total;
-    elsif split_part(v_path, '/', 1) <> v_uid::text or position('..' in v_path) > 0 then
-        -- the first segment is what Storage's foldername(name)[1] checks for the owner
+    elsif v_path not like v_uid::text || '/evidence/_%' or position('..' in v_path) > 0 then
+        -- the owner's evidence folder only (Storage checks foldername(name)[1] = uid): never a personal receipt image
         raise exception '내가 올린 증빙 파일만 붙일 수 있습니다';
     end if;
     -- One attach per organization at a time: two rows taking the same file at once must not both miss each other
@@ -2032,7 +2054,10 @@ begin
         select 1 from public.transactions t
         where t.org_id = v_tx.org_id and t.id <> p_id and t.id is distinct from v_tx.replaces_id
           and t.status not in ('cancelled', 'replaced', 'voided')
-          and ((v_hash <> '' and t.evidence_hash = v_hash) or (v_fp <> '' and t.evidence_fingerprint = v_fp))
+          -- the literal <> '' conditions let the partial indexes serve these lookups
+          and ((t.evidence_path <> '' and t.evidence_path = v_path)
+               or (v_hash <> '' and t.evidence_hash <> '' and t.evidence_hash = v_hash)
+               or (v_fp <> '' and t.evidence_fingerprint <> '' and t.evidence_fingerprint = v_fp))
     );
     if v_dup and not coalesce(p_allow_duplicate, false) then
         -- no row number: the other row may be someone's private draft
@@ -2072,10 +2097,13 @@ $$;
 
 revoke all on function private.can_read_evidence(text) from public, anon;
 revoke all on function private.is_attached_evidence(text) from public, anon;
+revoke all on function private.sign_outcome(public.transactions, text) from public, anon;
 revoke all on function public.attach_evidence(bigint, text, text, text, bigint, boolean) from public, anon;
 revoke all on function public.clear_duplicate(bigint, timestamptz) from public, anon;
 grant execute on function private.can_read_evidence(text) to authenticated, service_role;
 grant execute on function private.is_attached_evidence(text) to authenticated, service_role;
+-- allowed_actions runs as the caller, like caller_step
+grant execute on function private.sign_outcome(public.transactions, text) to authenticated, service_role;
 grant execute on function public.attach_evidence(bigint, text, text, text, bigint, boolean) to authenticated;
 grant execute on function public.clear_duplicate(bigint, timestamptz) to authenticated;
 

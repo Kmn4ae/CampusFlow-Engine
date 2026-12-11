@@ -165,15 +165,17 @@ begin
     reset role;
 end $$;
 
--- 2. Only a file in the caller's own folder; no climbing out of it
+-- 2. Only a file in the caller's own evidence folder (not a personal receipt image); no climbing out of it
 do $$
 declare t bigint;
 begin
     perform pg_temp.as_user(2);
     t := pg_temp.draft('dept-a', 'expense', 100);
     perform pg_temp.fails(format('select pg_temp.attach(%s, %L, ''h'')', t, pg_temp.path(3, 'x.jpg')), '%내가 올린 증빙 파일만%');
-    perform pg_temp.fails(format('select pg_temp.attach(%s, %L, ''h'')', t, pg_temp.u(2)::text || '/../' || pg_temp.path(3, 'x.jpg')), '%내가 올린 증빙 파일만%');
+    perform pg_temp.fails(format('select pg_temp.attach(%s, %L, ''h'')', t, pg_temp.u(2)::text || '/evidence/../../' || pg_temp.path(3, 'x.jpg')), '%내가 올린 증빙 파일만%');
     perform pg_temp.fails(format('select pg_temp.attach(%s, %L, ''h'')', t, '/' || pg_temp.path(2, 'x.jpg')), '%내가 올린 증빙 파일만%');
+    perform pg_temp.fails(format('select pg_temp.attach(%s, %L, ''h'')', t, pg_temp.u(2)::text || '/2026/12/r.jpg'), '%내가 올린 증빙 파일만%');
+    perform pg_temp.fails(format('select pg_temp.attach(%s, %L, ''h'')', t, pg_temp.u(2)::text || '/evidence/'), '%내가 올린 증빙 파일만%');
     perform pg_temp.put('spare', t);
     reset role;
 end $$;
@@ -209,6 +211,9 @@ begin
     perform pg_temp.check(not (pg_temp.tx(b)).duplicate_suspect, 'removing the evidence clears 중복 의심');
     perform pg_temp.attach(b, pg_temp.path(3, 'b.jpg'), 'h1', '', 3000, true);
     perform pg_temp.check(pg_temp.attach(b, pg_temp.path(3, 'b.jpg'), 'h-new', '', 3000) = false, 'a new file clears it');
+    d := pg_temp.draft('dept-a', 'expense', 10);
+    perform pg_temp.fails(format('select pg_temp.attach(%s, %L, ''h-other'')', d, pg_temp.path(3, 'b.jpg')), '%이미 장부에 같은 증빙%');
+    perform public.cancel_transaction(d);
     perform pg_temp.attach(b, pg_temp.path(3, 'b.jpg'), 'h1', '', 3000, true);
     perform pg_temp.put('b', b);
     d := pg_temp.draft('dept-a', 'expense', 10);
@@ -309,7 +314,49 @@ begin
     reset role;
 end $$;
 
--- 8. Direct writes stay closed; a closed year allows neither attaching nor clearing
+-- 8. Buttons follow sign_outcome: while 중복 의심 stands, a signature that would approve is not offered (reject is);
+--    a signature that would not approve still is
+do $$
+declare x bigint; y bigint;
+begin
+    -- 학회장's row: the 총무's confirm approves it at once
+    perform pg_temp.as_user(1);
+    x := pg_temp.draft('dept-a', 'expense', 700);
+    perform pg_temp.attach(x, pg_temp.path(1, 'x.jpg'), 'h1', '', null, true);
+    perform public.submit_transaction(x);
+    perform pg_temp.as_user(2);
+    perform pg_temp.check(public.allowed_actions(x) = array['reject'], 'final confirm hidden');
+    perform pg_temp.fails(format('select pg_temp.sign(%s)', x), '%중복 의심을 해제해야%');
+    perform pg_temp.as_user(1);
+    perform public.clear_duplicate(x, (pg_temp.tx(x)).updated_at);
+    perform pg_temp.as_user(2);
+    perform pg_temp.check(public.allowed_actions(x) = array['confirm', 'reject'], 'confirm back after clearing');
+    -- 부학회장's row: the 총무's confirm only moves it on; the 학회장's approve is the final one
+    perform pg_temp.as_user(3);
+    y := pg_temp.draft('dept-a', 'expense', 800);
+    perform pg_temp.attach(y, pg_temp.path(3, 'y.jpg'), 'h1', '', null, true);
+    perform public.submit_transaction(y);
+    perform pg_temp.as_user(2);
+    perform pg_temp.check(public.allowed_actions(y) = array['confirm', 'reject'], 'non-final confirm offered');
+    perform pg_temp.sign(y);
+    perform pg_temp.as_user(1);
+    perform pg_temp.check(public.allowed_actions(y) = array['reject'], 'final approve hidden');
+    -- overdue: the first audit is offered, the second (which would approve) is not
+    reset role;
+    update public.transactions set stage_entered_at = now() - interval '10 days' where id = y;
+    perform pg_temp.as_user(2);
+    perform pg_temp.check(public.allowed_actions(y) = array['audit', 'reject'], 'first audit offered');
+    perform pg_temp.check(pg_temp.sign(y) = 'approving', 'first audit signs');
+    perform pg_temp.as_user(3);
+    perform pg_temp.check(public.allowed_actions(y) = array['cancel', 'reject'], 'second audit hidden');
+    perform pg_temp.fails(format('select pg_temp.sign(%s)', y), '%중복 의심을 해제해야%');
+    perform public.clear_duplicate(y, (pg_temp.tx(y)).updated_at);
+    perform pg_temp.check(public.allowed_actions(y) = array['cancel', 'audit', 'reject'], 'second audit back');
+    perform pg_temp.check(pg_temp.sign(y) = 'approved', 'second audit approves');
+    reset role;
+end $$;
+
+-- 9. Direct writes stay closed; a closed year allows neither attaching nor clearing
 do $$
 declare s bigint := pg_temp.get('spare');
 begin
