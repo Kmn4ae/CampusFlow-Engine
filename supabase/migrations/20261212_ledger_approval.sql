@@ -1,0 +1,895 @@
+-- Step 1-1 of the student-council ledger: transactions with the approval flow, sign-offs, overdue warnings
+-- and an append-only audit log. Also moves the step-0 RLS helpers into the unexposed private schema so the
+-- Data API cannot call them (Security Advisor: authenticated_security_definer_function_executable).
+-- Signed-in users only read tables; every write goes through the public RPCs below. Safe to run more than once.
+begin;
+
+-- Private schema: not exposed by the Data API. Policies run as the caller, so the caller needs USAGE and
+-- EXECUTE here (verified: without EXECUTE the policy itself fails with permission denied).
+create schema if not exists private;
+revoke all on schema private from public;
+grant usage on schema private to authenticated, service_role;
+
+-- Step-0 helpers, moved from public (same bodies; shares_org_with now calls the private can_read_year)
+create or replace function private.is_org_member(p_org bigint)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select exists (
+        select 1
+        from public.memberships m
+        where m.org_id = p_org
+          and m.user_id = (select auth.uid())
+          and m.status = 'active'
+    );
+$$;
+
+-- A year is readable by its own officers and by officers of any later year (past ledgers stay viewable);
+-- officers never see a later year's ledger.
+create or replace function private.can_read_year(p_year bigint)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select exists (
+        select 1
+        from public.fiscal_years target
+        join public.fiscal_years mine
+            on mine.org_id = target.org_id
+           and mine.year >= target.year
+        join public.memberships m
+            on m.fiscal_year_id = mine.id
+        where target.id = p_year
+          and m.user_id = (select auth.uid())
+          and m.status = 'active'
+    );
+$$;
+
+-- A name is readable when the caller can read a year that person served in (revoked officers included).
+create or replace function private.shares_org_with(p_user uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select p_user = (select auth.uid())
+        or exists (
+            select 1
+            from public.memberships other
+            where other.user_id = p_user
+              and private.can_read_year(other.fiscal_year_id)
+        );
+$$;
+
+drop policy if exists "members_read_organizations" on public.organizations;
+create policy "members_read_organizations"
+    on public.organizations for select to authenticated
+    using ((select private.is_org_member(id)));
+drop policy if exists "members_read_org_roles" on public.org_roles;
+create policy "members_read_org_roles"
+    on public.org_roles for select to authenticated
+    using ((select private.is_org_member(org_id)));
+drop policy if exists "readers_read_fiscal_years" on public.fiscal_years;
+create policy "readers_read_fiscal_years"
+    on public.fiscal_years for select to authenticated
+    using ((select private.can_read_year(id)));
+drop policy if exists "readers_read_memberships" on public.memberships;
+create policy "readers_read_memberships"
+    on public.memberships for select to authenticated
+    using ((select private.can_read_year(fiscal_year_id)));
+drop policy if exists "org_peers_read_profiles" on public.profiles;
+create policy "org_peers_read_profiles"
+    on public.profiles for select to authenticated
+    using ((select private.shares_org_with(user_id)));
+
+drop function if exists public.shares_org_with(uuid);
+drop function if exists public.can_read_year(bigint);
+drop function if exists public.is_org_member(bigint);
+
+-- Days a pending approval may wait before the 총무 and 부학회장 can audit it instead
+alter table public.organizations
+    add column if not exists overdue_days smallint not null default 3
+    constraint organizations_overdue_days_check check (overdue_days between 1 and 14);
+
+create table if not exists public.categories (
+    id bigint generated always as identity primary key,
+    org_id bigint not null references public.organizations(id),
+    kind text not null check (kind in ('income', 'expense')),
+    name text not null check (btrim(name) <> ''),
+    sort_order smallint not null default 0,
+    hidden boolean not null default false,
+    created_at timestamptz not null default now(),
+    unique (org_id, kind, name),
+    unique (org_id, id)
+);
+
+-- A correction to an approved row is a new row (replaces_id); approving it retires the original as
+-- replaced (action record) or voided (action void). Only approved record rows count in the ledger.
+create table if not exists public.transactions (
+    id bigint generated always as identity primary key,
+    org_id bigint not null,
+    fiscal_year_id bigint not null,
+    kind text not null check (kind in ('income', 'expense', 'carryover')),
+    category_id bigint,
+    occurred_on date not null,
+    amount bigint not null,
+    summary text not null check (btrim(summary) <> ''),
+    counterparty text not null default '',
+    memo text not null default '',
+    prior_year_correction boolean not null default false,
+    replaces_id bigint references public.transactions(id),
+    action text not null default 'record' check (action in ('record', 'void')),
+    status text not null default 'draft'
+        check (status in ('draft', 'confirming', 'approving', 'approved', 'rejected', 'cancelled', 'replaced', 'voided')),
+    author_id uuid not null references auth.users(id),
+    rejected_reason text not null default '',
+    stage_entered_at timestamptz,
+    submitted_at timestamptz,
+    decided_at timestamptz,
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now(),
+    foreign key (org_id, fiscal_year_id) references public.fiscal_years(org_id, id),
+    foreign key (org_id, category_id) references public.categories(org_id, id),
+    check ((kind = 'carryover') = (category_id is null)),
+    -- The opening balance may be 0; every other row moves at least 1 won
+    constraint transactions_amount_range
+        check (amount between (case when kind = 'carryover' then 0 else 1 end) and 100000000),
+    check (action = 'record' or replaces_id is not null),
+    check (status <> 'rejected' or btrim(rejected_reason) <> '')
+);
+
+-- One open correction per row
+create unique index if not exists transactions_one_open_revision
+    on public.transactions (replaces_id) where status in ('draft', 'confirming', 'approving', 'rejected');
+-- One opening balance per year; its corrections (replaces_id set) are not counted here
+create unique index if not exists transactions_one_carryover_per_year
+    on public.transactions (fiscal_year_id)
+    where kind = 'carryover' and replaces_id is null and status not in ('cancelled', 'voided');
+create index if not exists transactions_year_status on public.transactions (fiscal_year_id, status);
+
+create table if not exists public.transaction_signoffs (
+    id bigint generated always as identity primary key,
+    transaction_id bigint not null references public.transactions(id),
+    step text not null check (step in ('confirm', 'approve', 'audit', 'reject')),
+    user_id uuid not null references auth.users(id),
+    reason text not null default '',
+    created_at timestamptz not null default now()
+);
+create index if not exists transaction_signoffs_tx on public.transaction_signoffs (transaction_id);
+
+-- One warning per transaction for the 학회장 who let it pass the overdue limit
+create table if not exists public.officer_warnings (
+    id bigint generated always as identity primary key,
+    membership_id bigint not null references public.memberships(id),
+    transaction_id bigint not null unique references public.transactions(id),
+    created_at timestamptz not null default now()
+);
+
+create table if not exists public.audit_log (
+    id bigint generated always as identity primary key,
+    table_name text not null,
+    row_id bigint not null,
+    op text not null check (op in ('INSERT', 'UPDATE')),
+    old_row jsonb,
+    new_row jsonb,
+    actor uuid,
+    created_at timestamptz not null default now()
+);
+create index if not exists audit_log_row on public.audit_log (table_name, row_id);
+
+-- Default categories; the operator calls this for every new organization
+create or replace function private.seed_default_categories(p_org bigint)
+returns void
+language sql
+security definer
+set search_path = ''
+as $$
+    insert into public.categories (org_id, kind, name, sort_order)
+    select p_org, d.kind, d.name, d.sort_order
+    from (values
+        ('income', '학생회비', 1), ('income', '학교·학과 지원금', 2), ('income', '행사 참가비', 3),
+        ('income', '후원·기타', 4),
+        ('expense', '식비', 1), ('expense', '비품·소모품', 2), ('expense', '인쇄·홍보', 3),
+        ('expense', '행사 운영', 4), ('expense', '교통·운송', 5), ('expense', '환불', 6),
+        ('expense', '수수료', 7), ('expense', '기타', 8)
+    ) d(kind, name, sort_order)
+    on conflict (org_id, kind, name) do nothing;
+$$;
+
+-- Audit trail and immutability
+create or replace function private.write_audit_log()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+    insert into public.audit_log (table_name, row_id, op, old_row, new_row, actor)
+    values (tg_table_name, new.id, tg_op,
+            case when tg_op = 'UPDATE' then to_jsonb(old) end, to_jsonb(new), auth.uid());
+    return null;
+end;
+$$;
+
+create or replace function private.forbid_change()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+    raise exception '% 기록은 수정하거나 삭제할 수 없습니다', tg_table_name;
+end;
+$$;
+
+drop trigger if exists transactions_audit on public.transactions;
+create trigger transactions_audit after insert or update on public.transactions
+    for each row execute function private.write_audit_log();
+drop trigger if exists categories_audit on public.categories;
+create trigger categories_audit after insert or update on public.categories
+    for each row execute function private.write_audit_log();
+-- Backfill after the audit trigger so existing organizations get insertion history too
+select private.seed_default_categories(id) from public.organizations;
+
+-- History tables are append-only and ledger rows are never deleted, for every role
+drop trigger if exists transactions_no_delete on public.transactions;
+create trigger transactions_no_delete before delete on public.transactions
+    for each row execute function private.forbid_change();
+drop trigger if exists transactions_no_truncate on public.transactions;
+create trigger transactions_no_truncate before truncate on public.transactions
+    for each statement execute function private.forbid_change();
+drop trigger if exists audit_log_append_only on public.audit_log;
+create trigger audit_log_append_only before update or delete on public.audit_log
+    for each row execute function private.forbid_change();
+drop trigger if exists audit_log_no_truncate on public.audit_log;
+create trigger audit_log_no_truncate before truncate on public.audit_log
+    for each statement execute function private.forbid_change();
+drop trigger if exists signoffs_append_only on public.transaction_signoffs;
+create trigger signoffs_append_only before update or delete on public.transaction_signoffs
+    for each row execute function private.forbid_change();
+drop trigger if exists signoffs_no_truncate on public.transaction_signoffs;
+create trigger signoffs_no_truncate before truncate on public.transaction_signoffs
+    for each statement execute function private.forbid_change();
+drop trigger if exists warnings_append_only on public.officer_warnings;
+create trigger warnings_append_only before update or delete on public.officer_warnings
+    for each row execute function private.forbid_change();
+drop trigger if exists warnings_no_truncate on public.officer_warnings;
+create trigger warnings_no_truncate before truncate on public.officer_warnings
+    for each statement execute function private.forbid_change();
+
+-- Permission helpers for the approval flow
+create or replace function private.can_write_year(p_year bigint)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select exists (
+        select 1
+        from public.fiscal_years y
+        join public.memberships m on m.fiscal_year_id = y.id
+        where y.id = p_year
+          and y.status = 'open'
+          and m.user_id = (select auth.uid())
+          and m.status = 'active'
+    );
+$$;
+
+-- Active holder of a seat in a year: confirm = 총무, approve = 학회장, proxy = 부학회장
+create or replace function private.seat_holder(p_year bigint, p_seat text)
+returns uuid
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select m.user_id
+    from public.memberships m
+    join public.org_roles r on r.id = m.role_id
+    where m.fiscal_year_id = p_year
+      and m.status = 'active'
+      and case p_seat when 'confirm' then r.can_confirm
+                      when 'approve' then r.can_approve
+                      when 'proxy' then r.can_proxy_approve end
+    order by r.sort_order, m.id
+    limit 1;
+$$;
+
+-- The step the caller may sign now: confirm, approve, audit, or null. The only place the flow rules live.
+-- Seats are resolved at call time, so a seat that empties mid-flow falls to the 부학회장.
+create or replace function private.caller_step(p_tx public.transactions)
+returns text
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+    v_uid uuid := auth.uid();
+    v_confirm uuid := private.seat_holder(p_tx.fiscal_year_id, 'confirm');
+    v_approve uuid := private.seat_holder(p_tx.fiscal_year_id, 'approve');
+    v_proxy uuid := private.seat_holder(p_tx.fiscal_year_id, 'proxy');
+    v_confirmer uuid := coalesce(v_confirm, v_proxy);
+    v_approver uuid := coalesce(v_approve, v_proxy);
+    v_days smallint;
+begin
+    if v_uid is null or not private.can_write_year(p_tx.fiscal_year_id) then
+        return null;
+    end if;
+    if p_tx.status = 'confirming' then
+        if v_confirmer is not null and v_confirmer <> p_tx.author_id then
+            return case when v_uid = v_confirmer then 'confirm' end;
+        end if;
+        -- Every step fell to the author: any other officer of the year checks it
+        return case when v_uid <> p_tx.author_id then 'confirm' end;
+    end if;
+    if p_tx.status <> 'approving' then
+        return null;
+    end if;
+    -- The approval seat emptied or fell to the author after submission: finish it like a confirm instead
+    if v_approver is null or v_approver = p_tx.author_id then
+        if v_confirmer is not null and v_confirmer <> p_tx.author_id then
+            return case when v_uid = v_confirmer then 'confirm' end;
+        end if;
+        return case when v_uid <> p_tx.author_id then 'confirm' end;
+    end if;
+    if v_uid = v_approver and v_uid <> p_tx.author_id then
+        return 'approve';
+    end if;
+    -- Overdue: with a 학회장 in the seat, the 총무 and 부학회장 (three different people) audit instead.
+    -- shortcut: the user may change this rule; it lives only here and in sign_transaction.
+    select o.overdue_days into v_days from public.organizations o where o.id = p_tx.org_id;
+    if v_approve is not null and v_confirm is not null and v_proxy is not null
+       and v_approve <> v_confirm and v_approve <> v_proxy and v_confirm <> v_proxy
+       and v_uid in (v_confirm, v_proxy)
+       and now() - p_tx.stage_entered_at >= v_days * interval '1 day'
+       and not exists (
+           select 1 from public.transaction_signoffs s
+           where s.transaction_id = p_tx.id and s.step = 'audit' and s.user_id = v_uid
+             and s.created_at >= p_tx.stage_entered_at
+       ) then
+        return 'audit';
+    end if;
+    return null;
+end;
+$$;
+
+-- Loads a transaction for a state change, locked, and checks the year is writable by the caller
+create or replace function private.lock_transaction(p_id bigint)
+returns public.transactions
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_tx public.transactions;
+begin
+    select * into v_tx from public.transactions where id = p_id for update;
+    if not found or not private.can_read_year(v_tx.fiscal_year_id)
+       or (v_tx.submitted_at is null and v_tx.author_id <> auth.uid()) then
+        raise exception '거래를 찾을 수 없습니다';
+    end if;
+    if not private.can_write_year(v_tx.fiscal_year_id) then
+        raise exception '이 연도 장부에 기록할 권한이 없습니다';
+    end if;
+    return v_tx;
+end;
+$$;
+
+-- Who may correct an approved row: its author while still an active officer of that year, else any officer
+create or replace function private.can_revise(p_tx public.transactions)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select p_tx.status = 'approved' and p_tx.action = 'record'
+       and private.can_write_year(p_tx.fiscal_year_id)
+       and (p_tx.author_id = (select auth.uid())
+            or not exists (
+                select 1 from public.memberships m
+                where m.fiscal_year_id = p_tx.fiscal_year_id and m.user_id = p_tx.author_id
+                  and m.status = 'active'
+            ));
+$$;
+
+-- An unsubmitted or rejected correction whose author has left that year: a successor may clear it
+create or replace function private.is_abandoned(p_tx public.transactions)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select p_tx.status in ('draft', 'rejected') and p_tx.author_id <> (select auth.uid())
+       and not exists (
+           select 1 from public.memberships m
+           where m.fiscal_year_id = p_tx.fiscal_year_id and m.user_id = p_tx.author_id and m.status = 'active'
+       );
+$$;
+
+-- Whether an open correction blocks a new one (sees hidden drafts, returns only a boolean)
+create or replace function private.has_open_revision(p_id bigint)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select exists (
+        select 1 from public.transactions r
+        where r.replaces_id = p_id and r.status in ('draft', 'confirming', 'approving', 'rejected')
+          and not private.is_abandoned(r)
+    );
+$$;
+
+-- Locks an approved row for a correction and drops an unsubmitted correction its departed author left behind
+create or replace function private.lock_original(p_id bigint)
+returns public.transactions
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_orig public.transactions;
+begin
+    select * into v_orig from public.transactions where id = p_id for update;
+    if not found or not private.can_revise(v_orig) then
+        raise exception '승인된 거래의 작성자(또는 작성자가 물러난 경우 그 연도 임원)만 수정·취소를 요청할 수 있습니다';
+    end if;
+    update public.transactions r
+    set status = 'cancelled', decided_at = now(), updated_at = now()
+    where r.replaces_id = p_id and private.is_abandoned(r);
+    return v_orig;
+end;
+$$;
+
+-- Public RPCs (the browser calls these)
+
+-- Create (p_id null) or edit an own draft or rejected row. p_replaces_id starts a correction of an approved row.
+create or replace function public.save_draft(
+    p_id bigint,
+    p_fiscal_year_id bigint,
+    p_replaces_id bigint,
+    p_kind text,
+    p_category_id bigint,
+    p_occurred_on date,
+    p_amount bigint,
+    p_summary text,
+    p_counterparty text default '',
+    p_memo text default '',
+    p_prior_year_correction boolean default false
+)
+returns bigint
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_uid uuid := auth.uid();
+    v_tx public.transactions;
+    v_orig public.transactions;
+    v_year public.fiscal_years;
+    v_prev public.fiscal_years;
+    v_date date := p_occurred_on;
+    v_correction boolean := coalesce(p_prior_year_correction, false);
+begin
+    if p_id is not null then
+        v_tx := private.lock_transaction(p_id);
+        if v_tx.author_id <> v_uid or v_tx.status not in ('draft', 'rejected') then
+            raise exception '작성자가 임시저장·반려 상태에서만 고칠 수 있습니다';
+        end if;
+        if v_tx.action = 'void' then
+            raise exception '취소 요청은 고칠 수 없습니다';
+        end if;
+        p_fiscal_year_id := v_tx.fiscal_year_id;
+        p_replaces_id := v_tx.replaces_id;
+    end if;
+
+    select * into v_year from public.fiscal_years where id = p_fiscal_year_id;
+    if not found or not private.can_write_year(p_fiscal_year_id) then
+        raise exception '이 연도 장부에 기록할 권한이 없습니다';
+    end if;
+
+    if p_replaces_id is not null then
+        if p_id is null then
+            v_orig := private.lock_original(p_replaces_id);
+        else
+            select * into v_orig from public.transactions where id = p_replaces_id;
+        end if;
+        if v_orig.fiscal_year_id <> p_fiscal_year_id then
+            raise exception '고칠 원본 거래를 찾을 수 없습니다';
+        end if;
+        if p_kind is distinct from v_orig.kind then
+            raise exception '수정본은 원본과 같은 종류여야 합니다';
+        end if;
+    end if;
+
+    if p_kind = 'carryover' then
+        if p_replaces_id is null and v_uid is distinct from private.seat_holder(p_fiscal_year_id, 'confirm') then
+            raise exception '이월금은 총무만 입력할 수 있습니다';
+        end if;
+        if exists (
+            select 1 from public.fiscal_years y
+            where y.org_id = v_year.org_id and y.year < v_year.year and y.status = 'closed'
+        ) then
+            raise exception '이월금 입력은 이전 마감 연도가 없는 첫 해에만 할 수 있습니다';
+        end if;
+        v_date := v_year.starts_on;
+        v_correction := false;
+        p_category_id := null;
+    elsif p_kind in ('income', 'expense') then
+        if not exists (
+            select 1 from public.categories c
+            where c.id = p_category_id and c.org_id = v_year.org_id and c.kind = p_kind and not c.hidden
+        ) then
+            raise exception '거래 종류에 맞는 항목을 고르세요';
+        end if;
+    else
+        raise exception '알 수 없는 거래 종류입니다';
+    end if;
+
+    if v_correction then
+        select * into v_prev from public.fiscal_years
+        where org_id = v_year.org_id and year = v_year.year - 1 and status = 'closed';
+        if not found or v_date not between v_prev.starts_on and v_prev.ends_on then
+            raise exception '전년도 정정은 마감된 바로 앞 연도 기간의 날짜만 쓸 수 있습니다';
+        end if;
+    elsif v_date is null or v_date not between v_year.starts_on and v_year.ends_on then
+        raise exception '날짜가 이 연도 기간 밖입니다';
+    end if;
+
+    if p_id is null then
+        insert into public.transactions (
+            org_id, fiscal_year_id, kind, category_id, occurred_on, amount, summary, counterparty, memo,
+            prior_year_correction, replaces_id, author_id)
+        values (
+            v_year.org_id, p_fiscal_year_id, p_kind, p_category_id, v_date, p_amount, p_summary,
+            coalesce(p_counterparty, ''), coalesce(p_memo, ''), v_correction, p_replaces_id, v_uid)
+        returning id into p_id;
+    else
+        update public.transactions
+        set kind = p_kind, category_id = p_category_id, occurred_on = v_date, amount = p_amount,
+            summary = p_summary, counterparty = coalesce(p_counterparty, ''), memo = coalesce(p_memo, ''),
+            prior_year_correction = v_correction, updated_at = now()
+        where id = p_id;
+    end if;
+    return p_id;
+end;
+$$;
+
+-- Send an own draft (or a fixed rejected row) into the flow; skipped steps follow private.caller_step
+create or replace function public.submit_transaction(p_id bigint)
+returns text
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_tx public.transactions := private.lock_transaction(p_id);
+    v_confirmer uuid := coalesce(private.seat_holder(v_tx.fiscal_year_id, 'confirm'),
+                                 private.seat_holder(v_tx.fiscal_year_id, 'proxy'));
+    v_approver uuid := coalesce(private.seat_holder(v_tx.fiscal_year_id, 'approve'),
+                                private.seat_holder(v_tx.fiscal_year_id, 'proxy'));
+    v_status text;
+begin
+    if v_tx.author_id <> auth.uid() or v_tx.status not in ('draft', 'rejected') then
+        raise exception '작성자가 임시저장·반려 상태에서만 제출할 수 있습니다';
+    end if;
+    if v_confirmer is not null and v_confirmer <> v_tx.author_id then
+        v_status := 'confirming';
+    elsif v_approver is not null and v_approver <> v_tx.author_id then
+        v_status := 'approving';
+    elsif exists (
+        select 1 from public.memberships m
+        where m.fiscal_year_id = v_tx.fiscal_year_id and m.status = 'active' and m.user_id <> v_tx.author_id
+    ) then
+        v_status := 'confirming';  -- the author holds every step: another officer checks it
+    else
+        raise exception '작성자 외에 확인할 임원이 없습니다';
+    end if;
+    update public.transactions
+    set status = v_status, rejected_reason = '', stage_entered_at = now(), submitted_at = now(),
+        decided_at = null, updated_at = now()
+    where id = p_id;
+    return v_status;
+end;
+$$;
+
+-- Sign the step the caller holds (confirm, approve or overdue audit) and move the row on
+create or replace function public.sign_transaction(p_id bigint)
+returns text
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_uid uuid := auth.uid();
+    v_tx public.transactions := private.lock_transaction(p_id);
+    v_step text := private.caller_step(v_tx);
+    v_approver uuid;
+    v_status text;
+begin
+    if v_step is null then
+        raise exception '지금 이 거래에 서명할 차례가 아닙니다';
+    end if;
+    insert into public.transaction_signoffs (transaction_id, step, user_id) values (p_id, v_step, v_uid);
+
+    if v_step = 'confirm' then
+        v_approver := coalesce(private.seat_holder(v_tx.fiscal_year_id, 'approve'),
+                               private.seat_holder(v_tx.fiscal_year_id, 'proxy'));
+        v_status := case when v_approver is not null and v_approver <> v_tx.author_id and v_approver <> v_uid
+                         then 'approving' else 'approved' end;
+    elsif v_step = 'approve' then
+        v_status := 'approved';
+    else
+        -- The first audit records the 학회장's warning; the second audit approves
+        insert into public.officer_warnings (membership_id, transaction_id)
+        select m.id, p_id
+        from public.memberships m
+        join public.org_roles r on r.id = m.role_id
+        join public.organizations o on o.id = v_tx.org_id
+        cross join lateral (select v_tx.stage_entered_at + o.overdue_days * interval '24 hours' as at) deadline
+        where m.fiscal_year_id = v_tx.fiscal_year_id and r.can_approve
+          and m.created_at <= deadline.at and (m.revoked_at is null or m.revoked_at > deadline.at)
+        order by r.sort_order, m.id
+        limit 1
+        on conflict (transaction_id) do nothing;
+        v_status := case when (
+            select count(distinct s.user_id) from public.transaction_signoffs s
+            where s.transaction_id = p_id and s.step = 'audit' and s.created_at >= v_tx.stage_entered_at
+              and s.user_id in (private.seat_holder(v_tx.fiscal_year_id, 'confirm'),
+                                private.seat_holder(v_tx.fiscal_year_id, 'proxy'))
+        ) = 2 then 'approved' else 'approving' end;
+    end if;
+
+    if v_status = 'approved' then
+        if v_tx.replaces_id is not null then
+            update public.transactions
+            set status = case when v_tx.action = 'void' then 'voided' else 'replaced' end, updated_at = now()
+            where id = v_tx.replaces_id and status = 'approved';
+            if not found then
+                raise exception '원본 거래가 승인 상태가 아닙니다';
+            end if;
+        end if;
+        update public.transactions
+        set status = 'approved', decided_at = now(), updated_at = now()
+        where id = p_id;
+    elsif v_status <> v_tx.status then
+        update public.transactions
+        set status = v_status, stage_entered_at = now(), updated_at = now()
+        where id = p_id;
+    end if;
+    return v_status;
+end;
+$$;
+
+-- Send a row back to its author with a reason; whoever may sign it now may reject it
+create or replace function public.reject_transaction(p_id bigint, p_reason text)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_tx public.transactions := private.lock_transaction(p_id);
+begin
+    if btrim(coalesce(p_reason, '')) = '' then
+        raise exception '반려 사유를 적어 주세요';
+    end if;
+    if private.caller_step(v_tx) is null then
+        raise exception '지금 이 거래를 반려할 차례가 아닙니다';
+    end if;
+    insert into public.transaction_signoffs (transaction_id, step, user_id, reason)
+    values (p_id, 'reject', auth.uid(), p_reason);
+    update public.transactions
+    set status = 'rejected', rejected_reason = p_reason, decided_at = now(), updated_at = now()
+    where id = p_id;
+end;
+$$;
+
+-- The author withdraws a row that is not approved yet (drafts are never deleted, only cancelled)
+create or replace function public.cancel_transaction(p_id bigint)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_tx public.transactions := private.lock_transaction(p_id);
+begin
+    if v_tx.author_id <> auth.uid() or v_tx.status not in ('draft', 'confirming', 'approving', 'rejected') then
+        raise exception '작성자가 승인 전에만 취소할 수 있습니다';
+    end if;
+    update public.transactions set status = 'cancelled', decided_at = now(), updated_at = now() where id = p_id;
+end;
+$$;
+
+-- Ask to remove an approved row: a void correction that goes through the same flow at once
+create or replace function public.request_void(p_original bigint, p_reason text)
+returns bigint
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_orig public.transactions;
+    v_id bigint;
+begin
+    if btrim(coalesce(p_reason, '')) = '' then
+        raise exception '취소 사유를 적어 주세요';
+    end if;
+    v_orig := private.lock_original(p_original);
+    -- The opening balance always exists: correct its amount (0 is allowed) instead of removing it
+    if v_orig.kind = 'carryover' then
+        raise exception '이월금은 취소할 수 없습니다. 금액을 수정하세요';
+    end if;
+    insert into public.transactions (
+        org_id, fiscal_year_id, kind, category_id, occurred_on, amount, summary, counterparty, memo,
+        prior_year_correction, replaces_id, action, author_id)
+    values (
+        v_orig.org_id, v_orig.fiscal_year_id, v_orig.kind, v_orig.category_id, v_orig.occurred_on, v_orig.amount,
+        v_orig.summary, v_orig.counterparty, p_reason, v_orig.prior_year_correction, v_orig.id, 'void', auth.uid())
+    returning id into v_id;
+    perform public.submit_transaction(v_id);
+    return v_id;
+end;
+$$;
+
+-- What the caller may do with a row now, for the screen's buttons (the RPCs check again)
+create or replace function public.allowed_actions(p_id bigint)
+returns text[]
+language plpgsql
+stable
+security invoker
+set search_path = ''
+as $$
+declare
+    v_tx public.transactions;
+    v_uid uuid := auth.uid();
+    v_step text;
+    v_actions text[] := '{}';
+begin
+    select * into v_tx from public.transactions where id = p_id;  -- RLS: only rows the caller can read
+    if not found or not private.can_write_year(v_tx.fiscal_year_id) then
+        return v_actions;
+    end if;
+    if v_tx.author_id = v_uid and v_tx.status in ('draft', 'rejected') then
+        v_actions := v_actions || case when v_tx.action = 'void' then array['submit'] else array['edit', 'submit'] end;
+    end if;
+    if v_tx.author_id = v_uid and v_tx.status in ('draft', 'confirming', 'approving', 'rejected') then
+        v_actions := v_actions || array['cancel'];
+    end if;
+    v_step := private.caller_step(v_tx);
+    if v_step is not null then
+        v_actions := v_actions || array[v_step, 'reject'];
+    end if;
+    if private.can_revise(v_tx) and not private.has_open_revision(v_tx.id) then
+        v_actions := v_actions || case when v_tx.kind = 'carryover' then array['revise'] else array['revise', 'void'] end;
+    end if;
+    return v_actions;
+end;
+$$;
+
+-- Rows in a year waiting for the caller's signature
+create or replace function public.my_inbox(p_fiscal_year_id bigint)
+returns setof public.transactions
+language sql
+stable
+security invoker
+set search_path = ''
+as $$
+    select t.*
+    from public.transactions t
+    where t.fiscal_year_id = p_fiscal_year_id
+      and t.status in ('confirming', 'approving')
+      and private.caller_step(t) is not null
+    order by t.stage_entered_at;
+$$;
+
+-- What the ledger balance sums: approved record rows only (void corrections and retired originals excluded)
+create or replace view public.ledger_entries
+with (security_invoker = true)
+as
+select * from public.transactions where status = 'approved' and action = 'record';
+
+-- Execute rights: private helpers for signed-in callers (policies and RPCs need them), never anon
+revoke all on function private.is_org_member(bigint) from public, anon;
+revoke all on function private.can_read_year(bigint) from public, anon;
+revoke all on function private.shares_org_with(uuid) from public, anon;
+revoke all on function private.can_write_year(bigint) from public, anon;
+revoke all on function private.seat_holder(bigint, text) from public, anon, authenticated;
+revoke all on function private.caller_step(public.transactions) from public, anon;
+revoke all on function private.lock_transaction(bigint) from public, anon, authenticated;
+revoke all on function private.lock_original(bigint) from public, anon, authenticated;
+revoke all on function private.is_abandoned(public.transactions) from public, anon, authenticated;
+revoke all on function private.has_open_revision(bigint) from public, anon;
+revoke all on function private.can_revise(public.transactions) from public, anon;
+revoke all on function private.seed_default_categories(bigint) from public, anon, authenticated;
+revoke all on function private.write_audit_log() from public, anon, authenticated;
+revoke all on function private.forbid_change() from public, anon, authenticated;
+grant execute on function private.is_org_member(bigint) to authenticated, service_role;
+grant execute on function private.can_read_year(bigint) to authenticated, service_role;
+grant execute on function private.shares_org_with(uuid) to authenticated, service_role;
+grant execute on function private.can_write_year(bigint) to authenticated, service_role;
+grant execute on function private.seat_holder(bigint, text) to service_role;
+grant execute on function private.caller_step(public.transactions) to authenticated, service_role;
+grant execute on function private.can_revise(public.transactions) to authenticated, service_role;
+grant execute on function private.has_open_revision(bigint) to authenticated, service_role;
+grant execute on function private.seed_default_categories(bigint) to service_role;
+
+revoke all on function public.save_draft(bigint, bigint, bigint, text, bigint, date, bigint, text, text, text, boolean)
+    from public, anon;
+revoke all on function public.submit_transaction(bigint) from public, anon;
+revoke all on function public.sign_transaction(bigint) from public, anon;
+revoke all on function public.reject_transaction(bigint, text) from public, anon;
+revoke all on function public.cancel_transaction(bigint) from public, anon;
+revoke all on function public.request_void(bigint, text) from public, anon;
+revoke all on function public.allowed_actions(bigint) from public, anon;
+revoke all on function public.my_inbox(bigint) from public, anon;
+grant execute on function public.save_draft(bigint, bigint, bigint, text, bigint, date, bigint, text, text, text, boolean)
+    to authenticated;
+grant execute on function public.submit_transaction(bigint) to authenticated;
+grant execute on function public.sign_transaction(bigint) to authenticated;
+grant execute on function public.reject_transaction(bigint, text) to authenticated;
+grant execute on function public.cancel_transaction(bigint) to authenticated;
+grant execute on function public.request_void(bigint, text) to authenticated;
+grant execute on function public.allowed_actions(bigint) to authenticated;
+grant execute on function public.my_inbox(bigint) to authenticated;
+
+-- Tables: signed-in users only read; writes happen inside the RPCs above
+alter table public.categories enable row level security;
+alter table public.transactions enable row level security;
+alter table public.transaction_signoffs enable row level security;
+alter table public.officer_warnings enable row level security;
+alter table public.audit_log enable row level security;
+
+revoke all on public.categories, public.transactions, public.transaction_signoffs, public.officer_warnings,
+    public.audit_log, public.ledger_entries
+    from anon;
+revoke insert, update, delete, truncate, references, trigger
+    on public.categories, public.transactions, public.transaction_signoffs, public.officer_warnings,
+    public.audit_log, public.ledger_entries
+    from authenticated;
+grant select on public.categories, public.transactions, public.transaction_signoffs, public.officer_warnings,
+    public.audit_log, public.ledger_entries
+    to authenticated;
+
+drop policy if exists "members_read_categories" on public.categories;
+create policy "members_read_categories"
+    on public.categories for select to authenticated
+    using ((select private.is_org_member(org_id)));
+
+-- Rows never submitted (drafts, and drafts cancelled before submitting) stay private to their author
+drop policy if exists "readers_read_transactions" on public.transactions;
+create policy "readers_read_transactions"
+    on public.transactions for select to authenticated
+    using ((select private.can_read_year(fiscal_year_id))
+           and (submitted_at is not null or author_id = (select auth.uid())));
+
+-- Sign-offs, warnings and history follow the visibility of the row they describe
+drop policy if exists "readers_read_signoffs" on public.transaction_signoffs;
+create policy "readers_read_signoffs"
+    on public.transaction_signoffs for select to authenticated
+    using (exists (select 1 from public.transactions t where t.id = transaction_id));
+drop policy if exists "readers_read_warnings" on public.officer_warnings;
+create policy "readers_read_warnings"
+    on public.officer_warnings for select to authenticated
+    using (exists (select 1 from public.transactions t where t.id = transaction_id));
+drop policy if exists "readers_read_audit_log" on public.audit_log;
+create policy "readers_read_audit_log"
+    on public.audit_log for select to authenticated
+    using (case table_name
+               when 'transactions' then exists (select 1 from public.transactions t where t.id = row_id)
+               when 'categories' then exists (select 1 from public.categories c where c.id = row_id)
+               else false
+           end);
+
+commit;
