@@ -3,11 +3,12 @@
 --        -f ../migrations/20261212_ledger_approval.sql -f ledger_approval_test.sql
 -- dept-a: 2025 closed, 2026 open (1 학회장, 2 총무, 3 부학회장), 2027 pending (6 incoming).
 -- dept-b: first year 2026 open (4 학회장, 5 총무, 7 부학회장). 8 has no membership.
+-- dept-c: first year 2026 open, 5 alone as 총무 at first.
 \set ON_ERROR_STOP 1
 create function pg_temp.u(n int) returns uuid language sql immutable as
 $$ select ('00000000-0000-0000-0000-' || lpad(n::text, 12, '0'))::uuid $$;
-insert into auth.users (id) select pg_temp.u(n) from generate_series(1, 8) n;
-insert into public.organizations (slug, name) values ('dept-a', '학과 A'), ('dept-b', '학과 B');
+insert into auth.users (id) select pg_temp.u(n) from generate_series(1, 9) n;
+insert into public.organizations (slug, name) values ('dept-a', '학과 A'), ('dept-b', '학과 B'), ('dept-c', '학과 C');
 select private.seed_default_categories(id) from public.organizations;
 insert into public.org_roles (org_id, name, sort_order, can_approve, can_proxy_approve, can_confirm)
 select o.id, r.name, r.ord, r.ap, r.px, r.cf
@@ -39,7 +40,7 @@ $$;
 select pg_temp.add_member('dept-a', 2026, '학회장', 1), pg_temp.add_member('dept-a', 2026, '총무', 2),
        pg_temp.add_member('dept-a', 2026, '부학회장', 3), pg_temp.add_member('dept-a', 2027, '총무', 6),
        pg_temp.add_member('dept-b', 2026, '학회장', 4), pg_temp.add_member('dept-b', 2026, '총무', 5),
-       pg_temp.add_member('dept-b', 2026, '부학회장', 7);
+       pg_temp.add_member('dept-b', 2026, '부학회장', 7), pg_temp.add_member('dept-c', 2026, '총무', 5);
 -- Officers took office at the start of the year (overdue tests move stages days into the past)
 update public.memberships set created_at = '2026-01-01';
 
@@ -87,6 +88,10 @@ create function pg_temp.balance(p_slug text) returns bigint language sql securit
     select coalesce(sum(case when kind = 'expense' then -amount else amount end), 0)
     from public.ledger_entries where fiscal_year_id = pg_temp.year_id(p_slug, 2026)
 $$;
+create function pg_temp.sign(p_id bigint) returns text language sql as
+$$ select public.sign_transaction(p_id, (pg_temp.tx(p_id)).updated_at) $$;
+create function pg_temp.reject(p_id bigint, p_reason text) returns void language sql as
+$$ select public.reject_transaction(p_id, p_reason, (pg_temp.tx(p_id)).updated_at) $$;
 create table pg_temp.ids (name text primary key, id bigint);
 create function pg_temp.put(p_name text, p_id bigint) returns bigint language sql security definer as
 $$ insert into pg_temp.ids values (p_name, p_id) on conflict (name) do update set id = excluded.id returning id $$;
@@ -98,7 +103,9 @@ do $$ begin
     perform pg_temp.check(to_regprocedure('public.can_read_year(bigint)') is null, 'public.can_read_year still exists');
     perform pg_temp.check(to_regprocedure('public.is_org_member(bigint)') is null, 'public.is_org_member still exists');
     perform pg_temp.check(to_regprocedure('public.shares_org_with(uuid)') is null, 'public.shares_org_with still exists');
-    perform pg_temp.check((select count(*) from public.categories) = 24, 'default categories for two orgs');
+    perform pg_temp.check(to_regprocedure('public.sign_transaction(bigint)') is null, 'old sign overload left');
+    perform pg_temp.check(to_regprocedure('public.reject_transaction(bigint,text)') is null, 'old reject overload left');
+    perform pg_temp.check((select count(*) from public.categories) = 36, 'default categories for three orgs');
 end $$;
 
 -- 1. Normal flow: 부학회장 writes, 총무 confirms, 학회장 approves; the draft is private until submitted
@@ -121,16 +128,16 @@ begin
     perform pg_temp.check(public.submit_transaction(v) = 'confirming', 'submit -> confirming');
     perform pg_temp.check(public.allowed_actions(v) = array['cancel'], 'author actions while confirming');
     perform pg_temp.as_user(1);
-    perform pg_temp.fails(format('select public.sign_transaction(%s)', v), '%차례가 아닙니다%');
+    perform pg_temp.fails(format('select pg_temp.sign(%s)', v), '%차례가 아닙니다%');
     perform pg_temp.as_user(2);
     perform pg_temp.check(v in (select id from public.my_inbox(pg_temp.year_id('dept-a', 2026))), '총무 inbox');
     perform pg_temp.check(public.allowed_actions(v) = array['confirm', 'reject'], '총무 actions');
-    perform pg_temp.check(public.sign_transaction(v) = 'approving', 'confirm -> approving');
-    perform pg_temp.fails(format('select public.sign_transaction(%s)', v), '%차례가 아닙니다%');
+    perform pg_temp.check(pg_temp.sign(v) = 'approving', 'confirm -> approving');
+    perform pg_temp.fails(format('select pg_temp.sign(%s)', v), '%차례가 아닙니다%');
     perform pg_temp.as_user(3);
-    perform pg_temp.fails(format('select public.sign_transaction(%s)', v), '%차례가 아닙니다%');
+    perform pg_temp.fails(format('select pg_temp.sign(%s)', v), '%차례가 아닙니다%');
     perform pg_temp.as_user(1);
-    perform pg_temp.check(public.sign_transaction(v) = 'approved', 'approve -> approved');
+    perform pg_temp.check(pg_temp.sign(v) = 'approved', 'approve -> approved');
     perform pg_temp.check(pg_temp.balance('dept-a') = -30000, 'balance after first expense');
     perform pg_temp.check((select count(*) from public.transaction_signoffs where transaction_id = v) = 2, 'two sign-offs');
     perform pg_temp.check(public.allowed_actions(v) = '{}', '학회장 cannot revise another author''s row');
@@ -146,27 +153,28 @@ begin
     v := pg_temp.draft('dept-a', 'income', 50000);
     perform pg_temp.check(public.submit_transaction(v) = 'confirming', '학회장 row -> confirming');
     perform pg_temp.as_user(2);
-    perform pg_temp.check(public.sign_transaction(v) = 'approved', '학회장 row approved by 총무 confirm');
+    perform pg_temp.check(pg_temp.sign(v) = 'approved', '학회장 row approved by 총무 confirm');
 
     perform pg_temp.as_user(2);
     v := pg_temp.put('t2', pg_temp.draft('dept-a', 'expense', 10000));
     perform pg_temp.check(public.submit_transaction(v) = 'approving', '총무 row skips confirm');
-    perform pg_temp.fails(format('select public.sign_transaction(%s)', v), '%차례가 아닙니다%');
+    perform pg_temp.fails(format('select pg_temp.sign(%s)', v), '%차례가 아닙니다%');
     perform pg_temp.as_user(1);
-    perform pg_temp.check(public.sign_transaction(v) = 'approved', '총무 row approved');
+    perform pg_temp.check(pg_temp.sign(v) = 'approved', '총무 row approved');
     perform pg_temp.check(pg_temp.balance('dept-a') = 10000, 'balance -30000 + 50000 - 10000');
 end $$;
 
 -- 3. Reject needs a reason, returns to the author, and the fixed row restarts the flow
 do $$
-declare v bigint;
+declare v bigint; v_seen timestamptz;
 begin
     perform pg_temp.as_user(3);
     v := pg_temp.draft('dept-a', 'expense', 7000);
     perform public.submit_transaction(v);
     perform pg_temp.as_user(2);
-    perform pg_temp.fails(format('select public.reject_transaction(%s, %L)', v, ' '), '%반려 사유%');
-    perform public.reject_transaction(v, '영수증 금액과 다름');
+    perform pg_temp.fails(format('select pg_temp.reject(%s, %L)', v, ' '), '%반려 사유%');
+    perform pg_temp.fails(format('select pg_temp.reject(%s, %L)', v, E'\n\t'), '%반려 사유%');
+    perform pg_temp.reject(v, '영수증 금액과 다름');
     perform pg_temp.check((pg_temp.tx(v)).status = 'rejected', 'rejected');
     perform pg_temp.fails(format('select public.save_draft(%s, null, null, %L, %s, %L, 7700, %L)',
                                  v, 'expense', pg_temp.cat('dept-a', 'expense', '식비'), '2026-03-02', 'x'),
@@ -174,7 +182,19 @@ begin
     perform pg_temp.as_user(3);
     perform pg_temp.check(public.allowed_actions(v) = array['edit', 'submit', 'cancel'], 'author actions when rejected');
     perform public.save_draft(v, null, null, 'expense', pg_temp.cat('dept-a', 'expense', '식비'), '2026-03-02', 7700, '고침');
+    perform pg_temp.put('t3', v);
+end $$;
+-- A later request (new now()): the 총무's screen still shows the row as it was before the resubmit
+do $$
+declare v bigint := pg_temp.get('t3'); v_seen timestamptz := (pg_temp.tx(pg_temp.get('t3'))).updated_at;
+begin
+    perform pg_temp.as_user(3);
     perform pg_temp.check(public.submit_transaction(v) = 'confirming', 'resubmit starts again at confirm');
+    perform pg_temp.as_user(2);
+    perform pg_temp.fails(format('select public.sign_transaction(%s, %L)', v, v_seen), '%거래 내용이 변경되었습니다%');
+    perform pg_temp.fails(format('select public.reject_transaction(%s, %L, %L)', v, 'x', v_seen),
+                          '%거래 내용이 변경되었습니다%');
+    perform pg_temp.as_user(3);
     perform pg_temp.check((pg_temp.tx(v)).rejected_reason = '', 'reason cleared on resubmit');
     perform public.cancel_transaction(v);
     perform pg_temp.check((pg_temp.tx(v)).status = 'cancelled', 'author cancels');
@@ -213,17 +233,46 @@ begin
     perform pg_temp.check(public.submit_transaction(v) = 'approving', 'carryover skips 총무 confirm');
     perform pg_temp.fails($q$select pg_temp.draft('dept-b', 'carryover', 5)$q$, '%transactions_one_carryover_per_year%');
     perform pg_temp.as_user(4);
-    perform public.sign_transaction(v);
+    perform pg_temp.sign(v);
     perform pg_temp.as_user(5);
     r := pg_temp.draft('dept-b', 'carryover', 1250000, '2026-01-01', v);
     perform public.submit_transaction(r);
     perform pg_temp.as_user(4);
-    perform public.sign_transaction(r);
+    perform pg_temp.sign(r);
     perform pg_temp.check((pg_temp.tx(v)).status = 'replaced', 'old carryover replaced');
     perform pg_temp.as_user(5);
     perform pg_temp.check(public.allowed_actions(r) = array['revise'], 'carryover can be corrected, not voided');
     perform pg_temp.fails(format('select public.request_void(%s, %L)', r, 'x'), '%이월금은 취소할 수 없습니다%');
     perform pg_temp.check(pg_temp.balance('dept-b') = 1250000, 'balance uses corrected carryover');
+end $$;
+
+-- 5b. A lone officer is not offered submit; a departed 총무's rejected opening balance frees the slot
+do $$
+declare v bigint;
+begin
+    perform pg_temp.as_user(5);
+    v := pg_temp.put('c_carry', public.save_draft(null, pg_temp.year_id('dept-c', 2026), null, 'carryover', null,
+                                                  '2026-01-01', 1000, '이월금'));
+    perform pg_temp.check(public.allowed_actions(v) = array['edit', 'cancel'], 'no submit for a lone officer');
+    perform pg_temp.fails(format('select public.submit_transaction(%s)', v), '%확인할 임원이 없습니다%');
+end $$;
+select pg_temp.add_member('dept-c', 2026, '학회장', 4);
+do $$ begin
+    perform pg_temp.as_user(5);
+    perform pg_temp.check(public.submit_transaction(pg_temp.get('c_carry')) = 'approving', 'submit once a 학회장 exists');
+    perform pg_temp.as_user(4);
+    perform pg_temp.reject(pg_temp.get('c_carry'), '통장 잔액과 다름');
+end $$;
+update public.memberships m set status = 'revoked', revoked_at = now(), revoked_reason = '사직'
+from public.organizations o where o.id = m.org_id and o.slug = 'dept-c' and m.user_id = pg_temp.u(5);
+select pg_temp.add_member('dept-c', 2026, '총무', 9);
+do $$
+declare v bigint;
+begin
+    perform pg_temp.as_user(9);
+    v := public.save_draft(null, pg_temp.year_id('dept-c', 2026), null, 'carryover', null, '2026-01-01', 1200, '이월금');
+    perform pg_temp.check((pg_temp.tx(pg_temp.get('c_carry'))).status = 'cancelled', 'departed 총무''s carryover cleared');
+    perform pg_temp.check((pg_temp.tx(v)).status = 'draft', 'successor carryover created');
 end $$;
 
 -- 6. Corrections: author only (while active), one open at a time, replaced on approval
@@ -243,9 +292,9 @@ begin
     perform public.submit_transaction(r);
     perform pg_temp.check(pg_temp.balance('dept-a') = 10000, 'ledger keeps the original until approval');
     perform pg_temp.as_user(2);
-    perform public.sign_transaction(r);
+    perform pg_temp.sign(r);
     perform pg_temp.as_user(1);
-    perform public.sign_transaction(r);
+    perform pg_temp.sign(r);
     perform pg_temp.check((pg_temp.tx(v)).status = 'replaced', 'original replaced');
     perform pg_temp.check(pg_temp.balance('dept-a') = 5000, 'balance uses the correction');
     perform pg_temp.put('t1r', r);
@@ -256,14 +305,14 @@ do $$
 declare v bigint := pg_temp.get('t1r'); r bigint;
 begin
     perform pg_temp.as_user(3);
-    perform pg_temp.fails(format('select public.request_void(%s, %L)', v, ''), '%취소 사유%');
+    perform pg_temp.fails(format('select public.request_void(%s, %L)', v, E'\r\n'), '%취소 사유%');
     r := public.request_void(v, '중복 기록');
     perform pg_temp.check((pg_temp.tx(r)).status = 'confirming', 'void request submitted at once');
     perform pg_temp.check(public.allowed_actions(r) = array['cancel'], 'void row cannot be edited');
     perform pg_temp.as_user(2);
-    perform public.sign_transaction(r);
+    perform pg_temp.sign(r);
     perform pg_temp.as_user(1);
-    perform public.sign_transaction(r);
+    perform pg_temp.sign(r);
     perform pg_temp.check((pg_temp.tx(v)).status = 'voided', 'original voided');
     perform pg_temp.check((pg_temp.tx(r)).status = 'approved' and (pg_temp.tx(r)).action = 'void', 'void row approved');
     perform pg_temp.check(not exists (select 1 from public.ledger_entries where id in (v, r)), 'neither row in ledger');
@@ -278,16 +327,16 @@ begin
     v := pg_temp.draft('dept-a', 'expense', 2000);
     perform public.submit_transaction(v);
     perform pg_temp.as_user(2);
-    perform public.sign_transaction(v);
-    perform pg_temp.fails(format('select public.sign_transaction(%s)', v), '%차례가 아닙니다%');
+    perform pg_temp.sign(v);
+    perform pg_temp.fails(format('select pg_temp.sign(%s)', v), '%차례가 아닙니다%');
     reset role;
     update public.transactions set stage_entered_at = now() - interval '72 hours' where id = v;
     perform pg_temp.as_user(2);
     perform pg_temp.check(public.allowed_actions(v) = array['audit', 'reject'], '총무 may audit when overdue');
-    perform pg_temp.check(public.sign_transaction(v) = 'approving', 'first audit keeps waiting');
-    perform pg_temp.fails(format('select public.sign_transaction(%s)', v), '%차례가 아닙니다%');
+    perform pg_temp.check(pg_temp.sign(v) = 'approving', 'first audit keeps waiting');
+    perform pg_temp.fails(format('select pg_temp.sign(%s)', v), '%차례가 아닙니다%');
     perform pg_temp.as_user(3);
-    perform pg_temp.check(public.sign_transaction(v) = 'approved', 'second audit approves');
+    perform pg_temp.check(pg_temp.sign(v) = 'approved', 'second audit approves');
     perform pg_temp.check((select count(*) from public.officer_warnings where transaction_id = v) = 1, 'one warning');
     perform pg_temp.check((select m.user_id from public.officer_warnings w2 join public.memberships m on m.id = w2.membership_id
                            where w2.transaction_id = v) = pg_temp.u(1), 'warning on the 학회장');
@@ -298,9 +347,9 @@ begin
     reset role;
     update public.transactions set stage_entered_at = now() - interval '5 days' where id = w;
     perform pg_temp.as_user(3);
-    perform public.sign_transaction(w);
+    perform pg_temp.sign(w);
     perform pg_temp.as_user(1);
-    perform pg_temp.check(public.sign_transaction(w) = 'approved', '학회장 approves mid-audit');
+    perform pg_temp.check(pg_temp.sign(w) = 'approved', '학회장 approves mid-audit');
     perform pg_temp.check((select count(*) from public.officer_warnings where transaction_id = w) = 1, 'warning stays');
 end $$;
 
@@ -317,7 +366,7 @@ do $$ begin
     perform pg_temp.as_user(8);
     perform pg_temp.fails($q$select pg_temp.draft('dept-a', 'expense', 100)$q$, '%권한이 없습니다%');
     perform pg_temp.check(not exists (select 1 from public.transactions), 'outsider reads nothing');
-    perform pg_temp.fails(format('select public.sign_transaction(%s)', pg_temp.get('t2')), '%거래를 찾을 수 없습니다%');
+    perform pg_temp.fails(format('select pg_temp.sign(%s)', pg_temp.get('t2')), '%거래를 찾을 수 없습니다%');
     perform pg_temp.as_user(4);
     perform pg_temp.check(not exists (select 1 from public.transactions
                                       where fiscal_year_id = pg_temp.year_id('dept-a', 2026)), 'other org rows hidden');
@@ -355,8 +404,10 @@ do $$ begin
     perform pg_temp.put('stuck', pg_temp.draft('dept-a', 'expense', 100));
     perform public.submit_transaction(pg_temp.get('stuck'));
     perform pg_temp.as_user(2);
-    perform public.sign_transaction(pg_temp.get('stuck'));
+    perform pg_temp.sign(pg_temp.get('stuck'));
 end $$;
+select pg_temp.put('chair1', id) from public.memberships
+where user_id = pg_temp.u(1) and status = 'active' and role_id in (select id from public.org_roles where name = '학회장');
 select pg_temp.revoke_member(1, '학회장');
 do $$
 declare v bigint;
@@ -364,12 +415,12 @@ begin
     -- The 학회장 left after the 총무 confirmed a 부학회장 row: the 총무 finishes it instead of leaving it stuck
     perform pg_temp.as_user(2);
     perform pg_temp.check(public.allowed_actions(pg_temp.get('stuck')) = array['confirm', 'reject'], 'stuck row actionable');
-    perform pg_temp.check(public.sign_transaction(pg_temp.get('stuck')) = 'approved', 'stuck row finished by the 총무');
+    perform pg_temp.check(pg_temp.sign(pg_temp.get('stuck')) = 'approved', 'stuck row finished by the 총무');
     perform pg_temp.as_user(3);
     v := pg_temp.draft('dept-a', 'expense', 100);
     perform pg_temp.check(public.submit_transaction(v) = 'confirming', 'acting 학회장 row -> confirming');
     perform pg_temp.as_user(2);
-    perform pg_temp.check(public.sign_transaction(v) = 'approved', 'acting 학회장 row ends at the 총무');
+    perform pg_temp.check(pg_temp.sign(v) = 'approved', 'acting 학회장 row ends at the 총무');
 
     v := pg_temp.draft('dept-a', 'expense', 100);
     perform pg_temp.check(public.submit_transaction(v) = 'approving', '총무 row -> approving');
@@ -379,7 +430,7 @@ begin
     perform pg_temp.check(public.allowed_actions(v) = array['cancel'], 'no overdue audit while the 학회장 seat is empty');
     perform pg_temp.as_user(3);
     perform pg_temp.check(public.allowed_actions(v) = array['approve', 'reject'], '부학회장 holds the approve step');
-    perform pg_temp.check(public.sign_transaction(v) = 'approved', '부학회장 approves for the empty seat');
+    perform pg_temp.check(pg_temp.sign(v) = 'approved', '부학회장 approves for the empty seat');
 end $$;
 select pg_temp.add_member('dept-a', 2026, '학회장', 1);
 
@@ -390,7 +441,7 @@ do $$ begin
     perform pg_temp.put('t2abandoned', pg_temp.draft('dept-a', 'expense', 11000, '2026-03-02', pg_temp.get('t2')));
     perform public.submit_transaction(pg_temp.get('t2abandoned'));
     perform pg_temp.as_user(1);
-    perform public.reject_transaction(pg_temp.get('t2abandoned'), '금액 확인 필요');
+    perform pg_temp.reject(pg_temp.get('t2abandoned'), '금액 확인 필요');
 end $$;
 select pg_temp.revoke_member(2, '총무');
 do $$
@@ -400,13 +451,13 @@ begin
     v := pg_temp.draft('dept-a', 'expense', 100);
     perform pg_temp.check(public.submit_transaction(v) = 'confirming', '학회장 row -> confirming');
     perform pg_temp.as_user(3);
-    perform pg_temp.check(public.sign_transaction(v) = 'approved', '부학회장 confirms for the empty 총무 seat');
+    perform pg_temp.check(pg_temp.sign(v) = 'approved', '부학회장 confirms for the empty 총무 seat');
 
     perform pg_temp.as_user(3);
     v := pg_temp.draft('dept-a', 'expense', 100);
     perform pg_temp.check(public.submit_transaction(v) = 'approving', '부학회장 row skips the confirm it would do');
     perform pg_temp.as_user(1);
-    perform pg_temp.check(public.sign_transaction(v) = 'approved', '학회장 approves');
+    perform pg_temp.check(pg_temp.sign(v) = 'approved', '학회장 approves');
 
     perform pg_temp.check(public.allowed_actions(pg_temp.get('t2')) = array['revise', 'void'],
                           'officer may correct a row whose author left');
@@ -423,9 +474,9 @@ begin
     perform pg_temp.as_user(1);
     v := pg_temp.draft('dept-a', 'expense', 100);
     perform pg_temp.check(public.submit_transaction(v) = 'confirming', 'all steps were the author -> check');
-    perform pg_temp.fails(format('select public.sign_transaction(%s)', v), '%차례가 아닙니다%');
+    perform pg_temp.fails(format('select pg_temp.sign(%s)', v), '%차례가 아닙니다%');
     perform pg_temp.as_user(3);
-    perform pg_temp.check(public.sign_transaction(v) = 'approved', 'another officer checks it');
+    perform pg_temp.check(pg_temp.sign(v) = 'approved', 'another officer checks it');
 
 end $$;
 
@@ -438,22 +489,23 @@ begin
     v := pg_temp.put('swap', pg_temp.draft('dept-a', 'expense', 100));
     perform public.submit_transaction(v);
     perform pg_temp.as_user(2);
-    perform public.sign_transaction(v);
+    perform pg_temp.sign(v);
     reset role;
-    update public.transactions set stage_entered_at = now() - interval '72 hours' where id = v;
+    -- Deadline 28 hours ago: the chair then was u1's first appointment, revoked since and reappointed
+    update public.transactions set stage_entered_at = now() - interval '100 hours' where id = v;
     perform pg_temp.as_user(2);
-    perform pg_temp.check(public.sign_transaction(v) = 'approving', 'old 총무 audits');
+    perform pg_temp.check(pg_temp.sign(v) = 'approving', 'old 총무 audits');
 end $$;
 select pg_temp.revoke_member(2, '총무'), pg_temp.add_member('dept-a', 2026, '총무', 8);
 do $$
 declare v bigint := pg_temp.get('swap');
 begin
     perform pg_temp.as_user(8);
-    perform pg_temp.check(public.sign_transaction(v) = 'approving', 'new 총무 audit alone is not enough');
+    perform pg_temp.check(pg_temp.sign(v) = 'approving', 'new 총무 audit alone is not enough');
     perform pg_temp.as_user(3);
-    perform pg_temp.check(public.sign_transaction(v) = 'approved', '부학회장 audit completes it');
-    perform pg_temp.check((select m.user_id from public.officer_warnings w join public.memberships m on m.id = w.membership_id
-                           where w.transaction_id = v) = pg_temp.u(1), 'warning on the 학회장 at the deadline');
+    perform pg_temp.check(pg_temp.sign(v) = 'approved', '부학회장 audit completes it');
+    perform pg_temp.check((select w.membership_id from public.officer_warnings w where w.transaction_id = v)
+                          = pg_temp.get('chair1'), 'warning on the membership that held the chair at the deadline');
 end $$;
 
 select 'ledger_approval_test: all checks passed' as result;

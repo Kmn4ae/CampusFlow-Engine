@@ -838,6 +838,7 @@ begin
     end if;
     -- Overdue: with a 학회장 in the seat, the 총무 and 부학회장 (three different people) audit instead.
     -- shortcut: the user may change this rule; it lives only here and in sign_transaction.
+    -- The author may be one of the two auditors on purpose: excluding them deadlocks a three-officer council.
     select o.overdue_days into v_days from public.organizations o where o.id = p_tx.org_id;
     if v_approve is not null and v_confirm is not null and v_proxy is not null
        and v_approve <> v_confirm and v_approve <> v_proxy and v_confirm <> v_proxy
@@ -1019,6 +1020,13 @@ begin
         v_date := v_year.starts_on;
         v_correction := false;
         p_category_id := null;
+        -- A departed 총무's unsubmitted or rejected opening balance must not hold the one-per-year slot
+        if p_id is null and p_replaces_id is null then
+            update public.transactions r
+            set status = 'cancelled', decided_at = now(), updated_at = now()
+            where r.fiscal_year_id = p_fiscal_year_id and r.kind = 'carryover' and r.replaces_id is null
+              and private.is_abandoned(r);
+        end if;
     elsif p_kind in ('income', 'expense') then
         if not exists (
             select 1 from public.categories c
@@ -1097,8 +1105,13 @@ begin
 end;
 $$;
 
--- Sign the step the caller holds (confirm, approve or overdue audit) and move the row on
-create or replace function public.sign_transaction(p_id bigint)
+-- Earlier one-argument versions would skip the stale-screen check below
+drop function if exists public.sign_transaction(bigint);
+drop function if exists public.reject_transaction(bigint, text);
+
+-- Sign the step the caller holds (confirm, approve or overdue audit) and move the row on.
+-- p_expected_updated_at is the row version the screen showed: a row edited or resubmitted since then is refused.
+create or replace function public.sign_transaction(p_id bigint, p_expected_updated_at timestamptz)
 returns text
 language plpgsql
 security definer
@@ -1107,10 +1120,14 @@ as $$
 declare
     v_uid uuid := auth.uid();
     v_tx public.transactions := private.lock_transaction(p_id);
-    v_step text := private.caller_step(v_tx);
+    v_step text;
     v_approver uuid;
     v_status text;
 begin
+    if v_tx.updated_at is distinct from p_expected_updated_at then
+        raise exception '거래 내용이 변경되었습니다. 화면을 새로고침한 뒤 다시 확인해 주세요';
+    end if;
+    v_step := private.caller_step(v_tx);
     if v_step is null then
         raise exception '지금 이 거래에 서명할 차례가 아닙니다';
     end if;
@@ -1166,7 +1183,7 @@ end;
 $$;
 
 -- Send a row back to its author with a reason; whoever may sign it now may reject it
-create or replace function public.reject_transaction(p_id bigint, p_reason text)
+create or replace function public.reject_transaction(p_id bigint, p_reason text, p_expected_updated_at timestamptz)
 returns void
 language plpgsql
 security definer
@@ -1175,7 +1192,10 @@ as $$
 declare
     v_tx public.transactions := private.lock_transaction(p_id);
 begin
-    if btrim(coalesce(p_reason, '')) = '' then
+    if v_tx.updated_at is distinct from p_expected_updated_at then
+        raise exception '거래 내용이 변경되었습니다. 화면을 새로고침한 뒤 다시 확인해 주세요';
+    end if;
+    if btrim(coalesce(p_reason, ''), E' \t\r\n') = '' then
         raise exception '반려 사유를 적어 주세요';
     end if;
     if private.caller_step(v_tx) is null then
@@ -1217,7 +1237,7 @@ declare
     v_orig public.transactions;
     v_id bigint;
 begin
-    if btrim(coalesce(p_reason, '')) = '' then
+    if btrim(coalesce(p_reason, ''), E' \t\r\n') = '' then
         raise exception '취소 사유를 적어 주세요';
     end if;
     v_orig := private.lock_original(p_original);
@@ -1256,7 +1276,16 @@ begin
         return v_actions;
     end if;
     if v_tx.author_id = v_uid and v_tx.status in ('draft', 'rejected') then
-        v_actions := v_actions || case when v_tx.action = 'void' then array['submit'] else array['edit', 'submit'] end;
+        if v_tx.action = 'record' then
+            v_actions := v_actions || array['edit'];
+        end if;
+        -- Same condition as submit_transaction: someone other than the author must be able to check it
+        if exists (
+            select 1 from public.memberships m
+            where m.fiscal_year_id = v_tx.fiscal_year_id and m.status = 'active' and m.user_id <> v_tx.author_id
+        ) then
+            v_actions := v_actions || array['submit'];
+        end if;
     end if;
     if v_tx.author_id = v_uid and v_tx.status in ('draft', 'confirming', 'approving', 'rejected') then
         v_actions := v_actions || array['cancel'];
@@ -1322,8 +1351,8 @@ grant execute on function private.seed_default_categories(bigint) to service_rol
 revoke all on function public.save_draft(bigint, bigint, bigint, text, bigint, date, bigint, text, text, text, boolean)
     from public, anon;
 revoke all on function public.submit_transaction(bigint) from public, anon;
-revoke all on function public.sign_transaction(bigint) from public, anon;
-revoke all on function public.reject_transaction(bigint, text) from public, anon;
+revoke all on function public.sign_transaction(bigint, timestamptz) from public, anon;
+revoke all on function public.reject_transaction(bigint, text, timestamptz) from public, anon;
 revoke all on function public.cancel_transaction(bigint) from public, anon;
 revoke all on function public.request_void(bigint, text) from public, anon;
 revoke all on function public.allowed_actions(bigint) from public, anon;
@@ -1331,8 +1360,8 @@ revoke all on function public.my_inbox(bigint) from public, anon;
 grant execute on function public.save_draft(bigint, bigint, bigint, text, bigint, date, bigint, text, text, text, boolean)
     to authenticated;
 grant execute on function public.submit_transaction(bigint) to authenticated;
-grant execute on function public.sign_transaction(bigint) to authenticated;
-grant execute on function public.reject_transaction(bigint, text) to authenticated;
+grant execute on function public.sign_transaction(bigint, timestamptz) to authenticated;
+grant execute on function public.reject_transaction(bigint, text, timestamptz) to authenticated;
 grant execute on function public.cancel_transaction(bigint) to authenticated;
 grant execute on function public.request_void(bigint, text) to authenticated;
 grant execute on function public.allowed_actions(bigint) to authenticated;
