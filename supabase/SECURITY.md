@@ -105,3 +105,6 @@
 3. 조건마다 실패 경로 테스트를 쓰고, 그 조건을 지운 변이가 테스트를 실패시키는지 확인한다.
 4. `security_baseline §2`의 세션 없는 호출 표에 추가한다(13 → n, 검사 개수 갱신).
 5. 이 문서의 표를 갱신한다.
+
+## 새 테이블을 추가할 때
+Supabase 기본 권한(`default_acl` 행) 때문에 public의 새 테이블에는 anon·authenticated 전체 권한이 붙는다(2026-12-13 라이브 확인). 같은 마이그레이션에서 `revoke`하고, `verify/live_check.sql`의 `t` 목록에 넣는다. 목록에 없는 표는 `tables_rls_on`·`policies_one_select_each`·`table_grants`가 보지 않는다.
