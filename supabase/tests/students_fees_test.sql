@@ -9,6 +9,7 @@
 --      only once approved, frozen after submit, hidden with an unsubmitted draft
 --   6. Audit: student names never logged (only '변경됨'), history follows roster visibility, deleted links logged
 --   7. Direct writes refused, rows never deleted
+--   8. A revoked officer loses the roster
 -- Run on a fresh scratch database after the stubs and the ledger migrations through 20261216:
 --   psql -v ON_ERROR_STOP=1 -f local_supabase_stubs.sql -f ../migrations/20261211_org_year_membership.sql \
 --        -f ../migrations/20261212_ledger_approval.sql -f ../migrations/20261213_change_requests.sql \
@@ -516,6 +517,24 @@ begin
                                                         group by org_id) c), 'seeding marks one 학생회비 per organization');
     perform pg_temp.fails(format('update public.categories set student_fee = true where id = %s',
                                  pg_temp.cat('dept-a', 'income', '후원·기타')), '23505%');
+end $$;
+
+-- 8. An officer who stepped down (사직·탄핵: membership revoked) loses the roster at once
+do $$
+declare
+    q text := format('select count(*) from public.students where org_id = %s', pg_temp.org('dept-a'));
+    s bigint := pg_temp.stu('dept-a', '2023000004');
+begin
+    perform pg_temp.check(pg_temp.seen(3, q) = 4, 'setup: officer 3 reads the roster');
+    perform pg_temp.revoke_member(3, '부학회장');
+    perform pg_temp.check(pg_temp.seen(3, q) = 0, 'a revoked officer reads no students');
+    perform pg_temp.check(pg_temp.seen(3, 'select count(*) from public.student_payments') = 0, 'nor payments');
+    perform pg_temp.as_user(3);
+    perform pg_temp.fails(format('select public.update_student(%s, %L, %L, %L)', s, '최라', 'leave', (pg_temp.st(s)).updated_at),
+                          '%학생을 찾을 수 없습니다%');
+    perform pg_temp.fails($q$select pg_temp.roster('dept-a', jsonb_build_array(pg_temp.r('2021000001', '김가나')))$q$,
+                          '%학생 명단을 고칠 권한이 없습니다%');
+    reset role;
 end $$;
 
 select 'students_fees_test: all checks passed' as result;

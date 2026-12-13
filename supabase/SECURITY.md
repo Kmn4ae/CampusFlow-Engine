@@ -83,7 +83,7 @@
 - 정확한 호출 계약(인자 이름·기본값·반환형)은 `verify/live_check.sql`의 `allow` 목록이 원본이다.
 
 ## 학생 명단 읽기 범위 (3계단)
-- `students`·`student_payments`는 `can_read_roster(org)` = 그 조직 open·pending 연도의 active 임원만 읽는다. 지난 임원(닫힌 연도만 가진 사람)·다른 조직·비임원은 0행이다: `students_fees §2·§5`.
+- `students`·`student_payments`는 `can_read_roster(org)` = 그 조직 open·pending 연도의 active 임원만 읽는다. 지난 임원(닫힌 연도만 가진 사람)·물러난 임원·다른 조직·비임원은 0행이다: `students_fees §2·§5·§8`.
 - `cohort_fees`는 개인정보가 아니어서 조직 임원(`is_org_member`)이 읽는다.
 - 남의 미제출 초안에 걸린 학생 연결은 그 초안처럼 숨는다(정책이 거래를 `exists`로 다시 읽음): `students_fees §5`.
 - DB에는 학번·이름·학적 상태·입학년도만 둔다. 엑셀의 다른 열은 브라우저에서 버린다.
@@ -117,9 +117,9 @@
 | `audit_log` 정책: 제출 뒤 다른 임원에게 초안 시절 기록 숨김 | security_baseline §3 |
 | anon에 public RPC 또는 private 헬퍼 실행 권한 부여 | security_baseline §1 |
 
-3계단 PR(학생 명단·회비)의 변이 42개는 모두 테스트가 잡았다(41개는 `students_fees`, 1개는 `security_baseline §1`). 대상은 다음과 같다.
+3계단 PR(학생 명단·회비)의 변이 43개는 모두 테스트가 잡았다. `students_fees`가 42개를 잡았고, anon 실행 권한 부여 1개는 `security_baseline §1`만 잡았다. 대상은 다음과 같다.
 - `import_roster`: 권한, 빈 목록, 입학년도 범위, 학번 중복, 상태 값, 문자열이 아닌 이름, unknown 대상(졸업생 포함·제외)
-- `can_read_roster`: 닫힌 연도 포함, open만, 조직 무시
+- `can_read_roster`: 닫힌 연도 포함, open만, 조직 무시, 물러난(revoked) 임원 허용(기존 7종 테스트는 통과, §8 추가로 잡음)
 - `update_student`: 읽기·쓰기·낡은 화면
 - `set_payment_links`: 상태, 항목, 합, 중복, 조직, 인원 한도, NULL로 지우기
 - `save_draft`: 연결 삭제 누락, 종류 변경을 빠뜨린 조건
