@@ -3,19 +3,19 @@
 장부 DB의 권한 경계와, 그 경계를 지키는 테스트를 한곳에 정리한다. 새 RPC나 정책을 추가하는 PR은 이 문서, `verify/live_check.sql`의 허용 목록, 실패 경로 테스트, 변이 테스트를 함께 갱신한다.
 
 ## 원칙
-- **쓰기는 security definer RPC 13개로만 한다.** 업무 테이블에는 쓰기 grant도 쓰기 정책도 없다. 직접 쓰기는 42501로 막힌다(`ledger_approval §3·§9`, `change_requests §9`, `evidence §9`).
-- **읽기는 RLS SELECT 정책이 정한다.** 업무 테이블 13개에 SELECT 정책이 하나씩 있고, 정책은 `private` 헬퍼만 부른다(42P17 방지).
+- **쓰기는 security definer RPC 16개와 승인된 변경 요청으로만 한다.** 업무 테이블에는 쓰기 grant도 쓰기 정책도 없다. 직접 쓰기는 42501로 막힌다(`ledger_approval §3·§9`, `change_requests §9`, `evidence §9`, `students_fees §7`).
+- **읽기는 RLS SELECT 정책이 정한다.** 업무 테이블 16개에 SELECT 정책이 하나씩 있고, 정책은 `private` 헬퍼만 부른다(42P17 방지).
 - **anon은 함수 하나도 실행하지 못한다.** public·private 전체가 대상이다(`security_baseline §1`, `live_check`의 `anon_execute_none`).
-- **로그인했지만 사용자가 없는 세션**(`auth.uid()` = null)은 13개 RPC 모두에서 첫 가드에 막히고, 아무것도 쓰지 않는다(`security_baseline §2`).
-- Security Advisor `authenticated_security_definer_function_executable`(0029)에 나오는 13건은 아래 표의 의도된 RPC다. 권한을 회수하지 않는다.
-- `private` 스키마는 Data API에 노출하지 않는다. 그래도 정책과 `allowed_actions`가 호출자 권한으로 부르기 때문에 authenticated에 USAGE와 EXECUTE가 필요하다. 이렇게 열어 둔 헬퍼 11개는 아래 목록에 있다.
+- **로그인했지만 사용자가 없는 세션**(`auth.uid()` = null)은 16개 RPC 모두에서 첫 가드에 막히고, 아무것도 쓰지 않는다(`security_baseline §2`).
+- Security Advisor `authenticated_security_definer_function_executable`(0029)에 나오는 16건은 아래 표의 의도된 RPC다. 권한을 회수하지 않는다.
+- `private` 스키마는 Data API에 노출하지 않는다. 그래도 정책과 `allowed_actions`가 호출자 권한으로 부르기 때문에 authenticated에 USAGE와 EXECUTE가 필요하다. 이렇게 열어 둔 헬퍼 12개는 아래 목록에 있다.
 
 ## 확인 방법
 - 라이브: `supabase/verify/live_check.sql`. 읽기 전용이고 결과는 검사마다 1행이다. 실패했을 때의 분류 절차는 파일 머리말에 있다.
 - 로컬: `supabase/tests/*_test.sql`을 임시 클러스터에서 돌린다(Engine CLAUDE.md의 "SQL 테스트" 참고). 각 파일이 `all checks passed`로 끝나면 통과다.
 - 아래 표의 "테스트" 칸은 `파일 §절: 기대 오류`를 뜻한다. 파일 이름에서 `_test.sql`은 뺐다.
 
-## 쓰기 RPC 13개 (security definer)
+## 쓰기 RPC 16개 (security definer)
 모든 RPC에 공통으로 적용되는 검사가 두 가지 있다.
 - 세션 없는 호출 거부: `security_baseline §2`. 같은 인자를 맞는 임원이 넣으면 성공하는 것까지 대조한다.
 - anon 거부(42501): `security_baseline §1`.
@@ -28,9 +28,11 @@
 | | 이월금: 총무만, 첫 해만, 연도당 1건 | ledger_approval §5: 총무만, one_carryover / §4: 첫 해 |
 | | 날짜·항목·금액: 연도 기간, 전년도 정정, 종류에 맞는 항목, 1~1억 | ledger_approval §4 / change_requests §4: 항목을 고르세요 |
 | | 행사: 같은 연도, 숨기지 않은 것 | change_requests §8: 이 연도의 행사를 고르세요 |
+| | 고친 행이 '학생회비' 수입이 아니면 학생 연결을 지움(종류·항목 변경 모두) | students_fees §5: changing the category / kind drops the links |
 | `submit_transaction` (`submitTransaction`) | 읽을 수 있는 행 | ledger_approval §1: 거래를 찾을 수 없습니다 |
 | | **작성자이고 draft·rejected** | **security_baseline §4**: 작성자가 임시저장·반려 상태에서만 |
 | | 작성자 말고 확인할 임원이 있음 | ledger_approval §5b: 확인할 임원이 없습니다 |
+| | 학생 연결이 있으면: '학생회비' 수입이고 연결 합 ≤ 금액 | students_fees §5: 학생회비 항목의 수입 거래에만, 합이 거래 금액보다 큽니다 |
 | `sign_transaction` (`signTransaction`) | 읽을 수 있는 행 | ledger_approval §9: 거래를 찾을 수 없습니다 |
 | | 낡은 화면 거부(`updated_at`) | ledger_approval §3: 거래 내용이 변경되었습니다 |
 | | 그 단계의 차례(확인·승인·감사, 공석 대행, 견제) | ledger_approval §1·§2·§8·§10: 차례가 아닙니다 |
@@ -44,6 +46,8 @@
 | `request_change` (`requestChange`) | 열린 연도의 active 임원 | change_requests §7: 권한이 없습니다 |
 | | 대상이 같은 조직·연도 | change_requests §7: 이 조직의 항목을, 이 연도의 행사를 찾을 수 없습니다 |
 | | 내용 검증(이름 길이·중복·같은 값·일수 1~14·종류) | change_requests §4·§5·§6 |
+| | 회비 기준·학생 입학년도·과거 납부: 범위, 같은 조직 학생, 같은 값, 목록 중복·1~5000명, 근거 종류, 학생 요청은 정해진 키만(이름 등 거부) | students_fees §4 |
+| | '학생회비' 항목 숨김 거부(요청 때와 승인 때) | students_fees §4: 학생회비 항목은 숨길 수 없습니다 |
 | | 작성자 말고 확인할 임원이 있음 | change_requests §7: 작성자 외에 확인할 임원이 없습니다 |
 | `sign_request` (`signRequest`) | 읽을 수 있는 요청(`lock_request`) | change_requests §7(같은 헬퍼, `cancel_request`): 찾을 수 없습니다 |
 | | 낡은 화면 거부, 차례 | change_requests §3: 새로고침 / §1·§2·§3: 차례가 아닙니다 |
@@ -58,25 +62,41 @@
 | | 같은 증빙 거부(허용하면 의심 표시) | evidence §4: 이미 장부에 같은 증빙 |
 | | 닫힌 연도 거부 | evidence §9: 권한이 없습니다 |
 | `clear_duplicate` (`clearDuplicate`) | 작성자이고 승인 전, 낡은 화면 거부, 닫힌 연도 거부 | evidence §5: 작성자가 승인 전에만, 변경되었습니다 / §9 |
+| `import_roster` (Web 3계단 PR) | 그 조직의 열린 연도 active 임원(차기·지난 임원·다른 조직·비임원 거부) | students_fees §1: 학생 명단을 고칠 권한이 없습니다 |
+| | 1~5000행(빈 목록으로 전원 unknown 방지), 학번 숫자 4~15자리, 이름 1~50자 문자열, 상태 5종, 입학년도 2000~2100(새 학번만, 이미 있는 학생은 입학년도를 다시 읽지 않음), 학번 중복 | students_fees §1: 줄 번호가 든 오류(값은 넣지 않음) |
+| | 병합: 새 학번 추가, 이름·상태 갱신(입학년도는 요청으로만), 빠진 재학·휴학만 unknown, 아무것도 지우지 않음, 같은 파일 재반영 무변경 | students_fees §1 |
+| | 조직 단위 잠금(동시 반영은 마지막 파일 기준), 권한 확인은 잠금 뒤 | 수동 동시성 확인(PR 설명) |
+| `update_student` (Web 3계단 PR) | 명단을 읽을 수 있는 학생(`can_read_roster`), 열린 연도 임원, 낡은 화면 거부, 이름·상태 검증 | students_fees §3: 학생을 찾을 수 없습니다, 권한이 없습니다, 바뀌었습니다 |
+| `set_payment_links` (Web 3계단 PR) | 읽을 수 있는 행(`lock_transaction`), 작성자이고 draft·rejected | students_fees §5: 거래를 찾을 수 없습니다, 작성자가 제출 전 |
+| | '학생회비' 수입의 기록 행만(취소 요청 행 거부, 제출 때도 재검사), 같은 조직 학생, 학생 중복 없음, 금액 1~1억 정수, 100명까지, 합 ≤ 거래 금액, `[]`는 지움·NULL 거부 | students_fees §5 |
 
-**굵게** 표시한 칸은 이 기준선 작업(2.5계단)에서 처음 테스트한 경계다. 각 조건을 지운 변이를 넣었을 때 기존 테스트는 모두 통과했고, `security_baseline_test`만 실패했다(아래 "변이 기록").
+**굵게** 표시한 칸은 이 기준선 작업(2.5계단)에서 처음 테스트한 경계다. 3계단 RPC(`import_roster`·`update_student`·`set_payment_links`)와 추가 조건은 처음부터 `students_fees_test`와 변이 테스트를 함께 둔다. 각 조건을 지운 변이를 넣었을 때 기존 테스트는 모두 통과했고, `security_baseline_test`만 실패했다(아래 "변이 기록").
 
 ### NULL 비교 주의
 `submit_transaction`·`cancel_transaction`·`attach_evidence` 등은 본문에서 `author_id <> auth.uid()`로 작성자를 확인한다. 세션이 없으면 이 비교가 NULL이 되어 거부하지 못한다. 지금은 모든 RPC가 이 비교 전에 `lock_transaction`·`lock_request`·`can_write_year`·`can_revise`를 거치고, 세션이 없으면 이 헬퍼들이 거부하기 때문에 안전하다. 이 순서는 `security_baseline §2`가 고정한다. 새 RPC도 행을 읽는 헬퍼나 쓰기 권한 헬퍼를 먼저 부른다.
 
 ## 읽기 RPC와 헬퍼 (authenticated 실행)
 - public invoker 6개: `allowed_actions`·`my_inbox`·`request_actions`·`my_request_inbox`(호출자의 RLS로 읽음)와 영수증 RPC `save_receipt_with_items`·`update_receipt_with_items`(소유자 RLS).
-- private 헬퍼 11개(정책·Storage 정책·`allowed_actions`가 부름): `is_org_member`·`can_read_year`·`shares_org_with`·`can_write_year`·`flow_step`·`caller_step`·`can_revise`·`has_open_revision`·`sign_outcome`·`can_read_evidence`·`is_attached_evidence`.
+- private 헬퍼 12개(정책·Storage 정책·`allowed_actions`가 부름): `is_org_member`·`can_read_year`·`shares_org_with`·`can_write_year`·`flow_step`·`caller_step`·`can_revise`·`has_open_revision`·`sign_outcome`·`can_read_evidence`·`is_attached_evidence`·`can_read_roster`.
   - 모두 결과는 boolean이나 단계 이름뿐이다. 호출자 자신의 권한만 판정하며, 행 내용을 돌려주지 않는다.
-- 운영자용·내부용 private 함수 12개는 authenticated도 실행하지 못한다. `seed_default_categories`, 잠금·적용 헬퍼, 트리거 함수 등이 여기에 해당한다.
+- 운영자용·내부용 private 함수 14개는 authenticated도 실행하지 못한다. `seed_default_categories`, 잠금·적용 헬퍼, 트리거 함수 등이 여기에 해당한다.
 - 정확한 호출 계약(인자 이름·기본값·반환형)은 `verify/live_check.sql`의 `allow` 목록이 원본이다.
 
+## 학생 명단 읽기 범위 (3계단)
+- `students`·`student_payments`는 `can_read_roster(org)` = 그 조직 open·pending 연도의 active 임원만 읽는다. 지난 임원(닫힌 연도만 가진 사람)·물러난 임원·다른 조직·비임원은 0행이다: `students_fees §2·§5·§8`.
+- `cohort_fees`는 개인정보가 아니어서 조직 임원(`is_org_member`)이 읽는다.
+- 남의 미제출 초안에 걸린 학생 연결은 그 초안처럼 숨는다(정책이 거래를 `exists`로 다시 읽음): `students_fees §5`.
+- DB에는 학번·이름·학적 상태·입학년도만 둔다. 엑셀의 다른 열은 브라우저에서 버린다.
+- 명단 오류 메시지에는 줄 번호만 넣는다(값이 서버 로그에 남지 않게).
+- 변경 요청(`change_requests`)은 연도 단위 읽기(`can_read_year`)다. 다만 학생 관련 요청(`student_cohort`·`legacy_payments`)은 명단 열람(`can_read_roster`)도 만족해야 읽는다. 그래서 연도가 닫히면 지난 임원은 이 요청과 그 서명·반려 사유(`request_signoffs`는 요청 `exists`로 따라감)를 못 본다: `students_fees §9`. 그래도 요청 내용에는 **내부 번호(`student_id`)·금액·근거만** 넣고 학번·이름은 넣지 않는다. `check_request`가 세 kind(`cohort_fee` 포함) 모두 정해진 키 밖의 값을 거부하고, 메모는 문자열만 받는다. 명단을 못 읽는 사람에게 내부 번호는 누구인지 알 수 없는 값이다(Web은 `학생 #id`로 표시). 과거 납부 요청의 메모(`note`)에도 학생 이름을 적지 않도록 화면에서 안내한다.
+
 ## 감사 로그(`audit_log`) 읽기 범위
-- 정책은 원본 행을 `exists`로 다시 읽는다. 그래서 원본 표의 RLS를 그대로 따른다(`transactions`·`categories`·`events`, 그 밖은 false).
+- 정책은 원본 행을 `exists`로 다시 읽는다. 그래서 원본 표의 RLS를 그대로 따른다(`transactions`·`categories`·`events`·`students`·`cohort_fees`, 그 밖은 false).
+  - `student_payments`는 초안 연결이 지워질 수 있어서, 기록된 행 자체의 조직·거래로 판정한다(`can_read_roster` + 거래 `exists`).
   - 다른 조직과 멤버십이 없는 사용자는 세 표 모두 0행이다: `security_baseline §3`.
 - 남의 미제출 초안 기록은 0행이다: `ledger_approval §1`, `security_baseline §3`.
-- **의도된 동작: 거래를 제출하면, 그 연도를 읽는 임원은 초안 시절 기록(`old_row` 포함)까지 본다.** 승인자가 거래가 어떻게 만들어졌는지 확인할 수 있게 하기 위해서다. `security_baseline §3`이 이 동작을 고정한다. 학생 개인정보가 들어오는 3계단 학생 표는 남길 열을 최소화한다(계획의 3계단 결정).
-- 수정·삭제·직접 쓰기는 거부된다: `ledger_approval §9`(수정하거나 삭제할 수 없습니다, 42501).
+- **의도된 동작: 거래를 제출하면, 그 연도를 읽는 임원은 초안 시절 기록(`old_row` 포함)까지 본다.** 승인자가 거래가 어떻게 만들어졌는지 확인할 수 있게 하기 위해서다. `security_baseline §3`이 이 동작을 고정한다. - **학생 이름은 기록하지 않는다.** `students` 로그는 `name`을 빼고, 바뀌었을 때만 `"name": "변경됨"`을 남긴다: `students_fees §6`.
+- 수정·삭제·직접 쓰기는 거부된다: `ledger_approval §9`(수정하거나 삭제할 수 없습니다, 42501). 초안 학생 연결의 삭제는 `op = 'DELETE'`로 남는다.
 
 ## 변이 기록
 변이는 해당 PR 설명에 기록한다(#22 21개, #23 30개, #24 5개, #25 23개, 모두 테스트가 잡음; #23의 1개는 동등 변이). 이 기준선 PR에서 확인한 변이는 다음과 같다.
@@ -97,13 +117,26 @@
 | `audit_log` 정책: 제출 뒤 다른 임원에게 초안 시절 기록 숨김 | security_baseline §3 |
 | anon에 public RPC 또는 private 헬퍼 실행 권한 부여 | security_baseline §1 |
 
-`live_check.sql` 변이(로컬, 모두 해당 행이 false): anon 권한 부여, PUBLIC 권한 부여, ACL NULL인 새 함수, 기본 권한으로 생긴 새 public 함수, definer의 search_path 변경·제거, authenticated 권한 회수, 오버로드 추가, 인자 기본값 변경, 테이블 권한 PUBLIC 경유 부여(TRUNCATE)·뷰 anon 조회, 열 하나만 anon 조회 부여, Storage 정책 식 NULL·조건 부정 뒤집기·대상 역할에 anon 추가, 목록 밖 Storage 정책 추가, 한 표의 정책을 지우고 다른 표에 정책 추가, 업무 테이블에 쓰기 정책 추가, authenticated의 SELECT 회수, storage.objects RLS 끄기. 확장 함수는 `ext=<이름>`으로 분류되어 나온다.
+3계단 PR(학생 명단·회비)의 변이 49개는 모두 테스트가 잡았다. `students_fees`가 48개를 잡았고, anon 실행 권한 부여 1개는 `security_baseline §1`만 잡았다. 대상은 다음과 같다.
+- `import_roster`: 권한, 빈 목록, 입학년도 범위, 이미 있는 학번에도 범위 검사, 학번 중복, 상태 값, 문자열이 아닌 이름, unknown 대상(졸업생 포함·제외)
+- `can_read_roster`: 닫힌 연도 포함, open만, 조직 무시, 물러난(revoked) 임원 허용(기존 7종 테스트는 통과, §8 추가로 잡음)
+- `update_student`: 읽기·쓰기·낡은 화면
+- `set_payment_links`: 상태, 항목, 취소 요청 행, 합, 중복, 조직, 인원 한도, NULL로 지우기
+- `save_draft`: 연결 삭제 누락, 종류 변경을 빠뜨린 조건
+- `submit_transaction`: 항목·합·취소 요청 행 재검사
+- 변경 요청: 학생회비 숨김, 같은 회비, 다른 조직 학생(과거 납부·입학년도), 0원 과거 납부, 요청 내용의 허용 밖 키(세 kind 최상위·행), 문자열이 아닌 메모
+- 감사: 이름 기록, 삭제 미기록
+- 연결 보호 트리거, 정책 4종(학생 요청 읽기 포함), 테이블 쓰기 grant, anon 실행 grant
+
+조직 단위 잠금은 두 세션으로 따로 확인했다. 잠금을 빼면 두 번째 반영이 첫 반영으로 추가된 학생을 보지 못해 unknown 처리가 빠진다.
+
+`live_check.sql` 변이(로컬, 모두 해당 행이 false): anon 권한 부여, PUBLIC 권한 부여, ACL NULL인 새 함수, 기본 권한으로 생긴 새 public 함수, definer의 search_path 변경·제거, authenticated 권한 회수, 오버로드 추가, 인자 기본값 변경, 테이블 권한 PUBLIC 경유 부여(TRUNCATE)·뷰 anon 조회, 열 하나만 anon 조회 부여, Storage 정책 식 NULL·조건 부정 뒤집기·대상 역할에 anon 추가, 목록 밖 Storage 정책 추가, 한 표의 정책을 지우고 다른 표에 정책 추가, 업무 테이블에 쓰기 정책 추가, authenticated의 SELECT 회수, storage.objects RLS 끄기, 학생회비 항목 숨김·표시 해제. 확장 함수는 `ext=<이름>`으로 분류되어 나온다.
 
 ## 새 RPC를 추가할 때
 1. 행을 읽는 헬퍼(`lock_*`)나 `can_write_year`를 먼저 부르고, `revoke all ... from public, anon` 뒤 `grant execute ... to authenticated`를 둔다. definer는 `set search_path = ''`.
 2. `verify/live_check.sql`의 `allow` 목록에 호출 계약 문자열을 넣는다.
 3. 조건마다 실패 경로 테스트를 쓰고, 그 조건을 지운 변이가 테스트를 실패시키는지 확인한다.
-4. `security_baseline §2`의 세션 없는 호출 표에 추가한다(13 → n, 검사 개수 갱신).
+4. `security_baseline §2`의 세션 없는 호출 표에 추가한다(지금 16개, 검사 개수 갱신).
 5. 이 문서의 표를 갱신한다.
 
 ## 새 테이블을 추가할 때
