@@ -40,7 +40,7 @@
 | `cancel_transaction` (`cancelTransaction`) | 읽을 수 있는 행(`lock_transaction`, 위와 같은 헬퍼) | ledger_approval §1 |
 | | **작성자이고 승인 전** | **security_baseline §4**: 작성자가 승인 전에만 (남의 건, 승인된 내 건) |
 | `request_void` (`requestVoid`) | 사유 필수, 이월금 불가 | ledger_approval §7: 취소 사유 / §5: 이월금은 취소할 수 없습니다 |
-| | 원본 승인 건의 작성자(물러났으면 그 연도 임원), 쓰기 가능 연도(`can_revise`) | **security_baseline §4**, ledger_approval §6(같은 헬퍼, `save_draft` 수정본 경로) |
+| | 원본 승인 건의 작성자(물러났으면 그 연도 임원), 쓰기 가능 연도(`can_revise`) | ledger_approval §6(같은 헬퍼, `save_draft` 수정본 경로), security_baseline §4 |
 | `request_change` (`requestChange`) | 열린 연도의 active 임원 | change_requests §7: 권한이 없습니다 |
 | | 대상이 같은 조직·연도 | change_requests §7: 이 조직의 항목을, 이 연도의 행사를 찾을 수 없습니다 |
 | | 내용 검증(이름 길이·중복·같은 값·일수 1~14·종류) | change_requests §4·§5·§6 |
@@ -84,6 +84,7 @@
 | 변이 | 잡은 테스트 |
 |---|---|
 | `cancel_transaction` 작성자 조건 제거 | security_baseline §4 (기존 테스트는 통과) |
+| `cancel_transaction` 승인 전 조건 제거 | security_baseline §4 (기존 통과) |
 | `submit_transaction` 작성자 조건 제거 | security_baseline §4 (기존 통과) |
 | `reject_transaction` 차례 검사 제거 | security_baseline §4 (기존 통과) |
 | `reject_request` 차례 검사 제거 | security_baseline §4 (기존 통과) |
