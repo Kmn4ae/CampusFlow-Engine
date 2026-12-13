@@ -14,9 +14,9 @@
 --   같은 뜻인데 표기만 다르면 storage_ok를 그 표기로 고치는 PR을, 뜻이 다르면 정책을 고치는 마이그레이션을 연다.
 --   라이브 보안 확인 완료 = 이 파일 통과, 또는 실패 행이 모두 위 절차로 분류·처리됨.
 --
--- 측정 기준(2026-12-13, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
---   public·private 함수 42개(public 19, private 23), security definer 35개, authenticated 실행 30개, anon 실행 0개,
---   PUBLIC 실행 0개. 숫자는 function_counts 행이 매번 다시 센다.
+-- 측정 기준(20261216 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
+--   public·private 함수 48개(public 22, private 26), security definer 40개, authenticated 실행 34개, anon 실행 0개,
+--   PUBLIC 실행 0개. 숫자는 function_counts 행이 매번 다시 센다. (20261215까지: 42·35·30, 라이브 2026-12-13 일치)
 -- 새 함수를 추가하면 같은 PR에서 이 목록 + 실패 경로 테스트 + 변이 테스트를 함께 갱신한다(supabase/SECURITY.md).
 
 -- 함수 서명을 스키마까지 적힌 형태로 고정한다(경로에 있는 스키마는 생략되어 비교가 흔들린다)
@@ -24,13 +24,15 @@ set search_path = '';
 
 with t(name) as (values ('organizations'),('org_roles'),('fiscal_years'),('memberships'),('profiles'),
                         ('categories'),('transactions'),('transaction_signoffs'),('officer_warnings'),('audit_log'),
-                        ('events'),('change_requests'),('request_signoffs')),
+                        ('events'),('change_requests'),('request_signoffs'),
+                        ('students'),('cohort_fees'),('student_payments')),
 -- authenticated가 실행해도 되는 함수 전체 = 호출 계약(인자 이름·기본값·반환형 포함).
--- public: 쓰기 RPC(definer) 13개 + 읽기 RPC(invoker) 4개 + 영수증 RPC(invoker) 2개.
--- private: RLS·Storage 정책과 allowed_actions(invoker)가 호출자 권한으로 부르는 헬퍼 11개(Data API 비노출 스키마).
+-- public: 쓰기 RPC(definer) 16개 + 읽기 RPC(invoker) 4개 + 영수증 RPC(invoker) 2개.
+-- private: RLS·Storage 정책과 allowed_actions(invoker)가 호출자 권한으로 부르는 헬퍼 12개(Data API 비노출 스키마).
 allow(sig) as (values
   ('private.caller_step(p_tx public.transactions) returns text'),
   ('private.can_read_evidence(p_name text) returns boolean'),
+  ('private.can_read_roster(p_org bigint) returns boolean'),
   ('private.can_read_year(p_year bigint) returns boolean'),
   ('private.can_revise(p_tx public.transactions) returns boolean'),
   ('private.can_write_year(p_year bigint) returns boolean'),
@@ -45,6 +47,7 @@ allow(sig) as (values
   ('public.cancel_request(p_id bigint) returns void'),
   ('public.cancel_transaction(p_id bigint) returns void'),
   ('public.clear_duplicate(p_id bigint, p_expected_updated_at timestamp with time zone) returns void'),
+  ('public.import_roster(p_org bigint, p_rows jsonb, p_cohort_digits integer) returns jsonb'),
   ('public.my_inbox(p_fiscal_year_id bigint) returns SETOF public.transactions'),
   ('public.my_request_inbox(p_fiscal_year_id bigint) returns SETOF public.change_requests'),
   ('public.reject_request(p_id bigint, p_reason text, p_expected_updated_at timestamp with time zone) returns void'),
@@ -55,10 +58,12 @@ allow(sig) as (values
   ('public.request_void(p_original bigint, p_reason text) returns bigint'),
   ('public.save_draft(p_id bigint, p_fiscal_year_id bigint, p_replaces_id bigint, p_kind text, p_category_id bigint, p_occurred_on date, p_amount bigint, p_summary text, p_counterparty text DEFAULT ''''::text, p_memo text DEFAULT ''''::text, p_prior_year_correction boolean DEFAULT false, p_event_id bigint DEFAULT NULL::bigint) returns bigint'),
   ('public.save_receipt_with_items(p_receipt jsonb, p_items jsonb) returns bigint'),
+  ('public.set_payment_links(p_id bigint, p_links jsonb) returns void'),
   ('public.sign_request(p_id bigint, p_expected_updated_at timestamp with time zone) returns text'),
   ('public.sign_transaction(p_id bigint, p_expected_updated_at timestamp with time zone) returns text'),
   ('public.submit_transaction(p_id bigint) returns text'),
-  ('public.update_receipt_with_items(p_receipt_id bigint, p_patch jsonb, p_items jsonb, p_arithmetic_warnings jsonb DEFAULT NULL::jsonb) returns bigint')),
+  ('public.update_receipt_with_items(p_receipt_id bigint, p_patch jsonb, p_items jsonb, p_arithmetic_warnings jsonb DEFAULT NULL::jsonb) returns bigint'),
+  ('public.update_student(p_id bigint, p_name text, p_status text, p_expected_updated_at timestamp with time zone) returns void')),
 -- anon이 실행해도 되는 함수: 없음. 필요해지면 서명과 이유를 적어 여기에 넣는다.
 anon_ok(sig) as (select null::text where false),
 -- storage.objects에 있어도 되는 정책: 영수증 사진 4개, 서버가 저장한 식 그대로(pg_policies 표기, 대상 authenticated).
@@ -131,10 +136,10 @@ select 'default_acl', null,
                                  d.defaclacl::text), E'\n' order by 1)
         from pg_catalog.pg_default_acl d left join pg_catalog.pg_namespace n on n.oid = d.defaclnamespace)
 union all
--- 6. 업무 테이블 13개 모두 RLS 켜짐
+-- 6. 업무 테이블(t 목록) 모두 있고 RLS 켜짐
 select 'tables_rls_on',
        (select count(*) from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
-        where n.nspname = 'public' and c.relrowsecurity and c.relname in (select name from t)) = 13, null
+        where n.nspname = 'public' and c.relrowsecurity and c.relname in (select name from t)) = (select count(*) from t), null
 union all
 -- 7. 업무 테이블마다 정책이 정확히 1개: authenticated SELECT (쓰기는 RPC로만; 표마다 세므로 한 표의 누락을 다른 표의 추가가 가리지 못함)
 select 'policies_one_select_each', detail is null, detail
@@ -203,6 +208,12 @@ union all
 select 'overdue_days', not exists (select 1 from public.organizations where overdue_days not between 1 and 14), null
 union all
 -- 12. 기본 항목: 조직마다 12개 이상
+-- 기본 항목 12개 이상, 학생 납부를 연결할 '학생회비' 항목이 정확히 1개이고 숨기지 않음(숨기면 연결할 거래를 못 만듦)
 select 'categories_seeded',
        not exists (select 1 from public.organizations o
-                   where (select count(*) from public.categories c where c.org_id = o.id) < 12), null;
+                   where (select count(*) from public.categories c where c.org_id = o.id) < 12
+                      or (select count(*) from public.categories c
+                          where c.org_id = o.id and c.student_fee and not c.hidden
+                            and c.kind = 'income' and c.name = '학생회비') <> 1
+                      or exists (select 1 from public.categories c
+                                 where c.org_id = o.id and c.student_fee and c.name <> '학생회비')), null;
