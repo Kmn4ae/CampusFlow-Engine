@@ -10,6 +10,7 @@
 --   6. Audit: student names never logged (only '변경됨'), history follows roster visibility, deleted links logged
 --   7. Direct writes refused, rows never deleted
 --   8. A revoked officer loses the roster
+--   9. Requests about students follow the roster once their year closes
 -- Run on a fresh scratch database after the stubs and the ledger migrations through 20261216:
 --   psql -v ON_ERROR_STOP=1 -f local_supabase_stubs.sql -f ../migrations/20261211_org_year_membership.sql \
 --        -f ../migrations/20261212_ledger_approval.sql -f ../migrations/20261213_change_requests.sql \
@@ -191,6 +192,9 @@ begin
     perform pg_temp.as_user(4);
     v := pg_temp.roster('dept-b', jsonb_build_array(pg_temp.r('24000001', '정마')), 2);
     perform pg_temp.check((pg_temp.st(pg_temp.stu('dept-b', '24000001'))).cohort = 2024, 'cohort from 2 digits');
+    v := pg_temp.roster('dept-b', jsonb_build_array(pg_temp.r('24000001', '정마')), 4);
+    perform pg_temp.check((pg_temp.st(pg_temp.stu('dept-b', '24000001'))).cohort = 2024,
+                          'a known 학번 is not read for a cohort again (2400 would be out of range)');
 
     perform pg_temp.as_user(2);
     perform pg_temp.fails($q$select pg_temp.roster('dept-a', '[]')$q$, '%명단은 1~5000명이어야 합니다%');
@@ -298,6 +302,8 @@ begin
     perform pg_temp.fails($q$select pg_temp.req('dept-a', 'cohort_fee', '{"cohort": 2021, "amount": 0}')$q$, '%회비는 1원 이상%');
     perform pg_temp.fails($q$select pg_temp.req('dept-a', 'cohort_fee', '{"cohort": 2021, "amount": "3만"}')$q$, '%회비는 1원 이상%');
     perform pg_temp.fails($q$select pg_temp.req('dept-a', 'cohort_fee', '{"cohort": 1999, "amount": 1}')$q$, '%입학년도는 2000~2100%');
+    perform pg_temp.fails($q$select pg_temp.req('dept-a', 'cohort_fee', '{"cohort": 2022, "amount": 1, "memo": "김가"}')$q$,
+                          '%필요 없는 값%');
 
     r1 := pg_temp.req('dept-a', 'student_cohort', jsonb_build_object('student_id', a, 'cohort', 2020));
     perform pg_temp.as_user(1);
@@ -338,6 +344,9 @@ begin
             jsonb_build_object('student_id', a, 'amount', 1, 'basis', 'bank', 'name', '김가')))), '%금액(0이 아닌 정수, 1억 원 이하)과 근거%');
     perform pg_temp.fails(format($q$select pg_temp.req('dept-a', 'student_cohort', '{"student_id": %s, "cohort": 2022, "name": "김가"}')$q$, a),
                           '%필요 없는 값%');
+    perform pg_temp.fails(format('select pg_temp.req(''dept-a'', ''legacy_payments'', %L)',
+        jsonb_build_object('note', jsonb_build_object('name', '김가'), 'rows', jsonb_build_array(
+            jsonb_build_object('student_id', a, 'amount', 1, 'basis', 'bank')))), '%메모는 200자%');
     perform pg_temp.fails(format('select pg_temp.req(''dept-a'', ''legacy_payments'', %L)',
         jsonb_build_object('note', repeat('메', 201), 'rows', jsonb_build_array(
             jsonb_build_object('student_id', a, 'amount', 1, 'basis', 'bank')))), '%메모는 200자%');
@@ -429,6 +438,8 @@ begin
     perform pg_temp.check(pg_temp.n_links(g) = 1, 'a smaller amount keeps the links on save');
     perform pg_temp.fails(format('select public.submit_transaction(%s)', g), '%합이 거래 금액보다 큽니다%');
     perform pg_temp.save(g, 'income', fee, 1000);
+    perform pg_temp.links(g, '[]');
+    perform pg_temp.check(pg_temp.n_links(g) = 0, '[] removes the links');
     -- Submit checks the category too (a link that got there another way)
     x := pg_temp.draft('dept-a', 'expense', 5000);
     reset role;
@@ -472,6 +483,21 @@ begin
     perform pg_temp.as_user(1);
     perform pg_temp.sign(rev);
     perform pg_temp.check(pg_temp.paid(a) = 900000 and pg_temp.paid(d) = -1000, 'the replaced deposit''s links stop counting');
+
+    -- A 취소 요청 (void row) keeps the 학생회비 category of its original, yet takes no links, even once rejected
+    perform pg_temp.as_user(2);
+    x := public.request_void(rev, '중복 입금');
+    perform pg_temp.as_user(1);
+    perform pg_temp.reject(x, '취소하지 않음');
+    perform pg_temp.check((pg_temp.tx(x)).status = 'rejected' and (pg_temp.tx(x)).category_id = fee, 'setup: rejected void row');
+    perform pg_temp.as_user(2);
+    perform pg_temp.fails(format('select pg_temp.links(%s, %L)', x, jsonb_build_array(pg_temp.link('dept-a', '2021000001', 1))),
+                          '%학생회비 항목의 수입 거래에만%');
+    reset role;
+    insert into public.student_payments (org_id, student_id, source, transaction_id, amount)
+    values (pg_temp.org('dept-a'), a, 'ledger', x, 1);
+    perform pg_temp.as_user(2);
+    perform pg_temp.fails(format('select public.submit_transaction(%s)', x), '%학생회비 항목의 수입 거래에만%');
     reset role;
 end $$;
 
@@ -485,8 +511,16 @@ begin
         select 1 from public.audit_log where table_name = 'students'
           and (old_row ? 'name' or coalesce(new_row->>'name', '변경됨') <> '변경됨')), 'no student name in the log');
     perform pg_temp.check(exists (
-        select 1 from public.audit_log where table_name = 'students' and op = 'UPDATE' and new_row->>'name' = '변경됨'),
-        'a rename is logged as 변경됨');
+        select 1 from public.audit_log where table_name = 'students' and op = 'UPDATE'
+          and row_id = pg_temp.stu('dept-a', '2021000001') and new_row->>'name' = '변경됨'
+          and new_row->>'status' = old_row->>'status'), 'a rename is logged as 변경됨');
+    perform pg_temp.check(exists (
+        select 1 from public.audit_log where table_name = 'students' and op = 'UPDATE'
+          and row_id = pg_temp.stu('dept-a', '2022000002') and new_row->>'status' = 'unknown'), 'setup: a status-only update');
+    perform pg_temp.check(not exists (
+        select 1 from public.audit_log where table_name = 'students' and op = 'UPDATE'
+          and row_id = pg_temp.stu('dept-a', '2022000002') and new_row->>'status' = 'unknown' and new_row ? 'name'),
+        'a status-only update has no name key at all');
     perform pg_temp.check(not exists (
         select 1 from public.audit_log a, public.students s
         where a.table_name in ('students', 'student_payments', 'cohort_fees')
@@ -535,6 +569,24 @@ begin
     perform pg_temp.fails($q$select pg_temp.roster('dept-a', jsonb_build_array(pg_temp.r('2021000001', '김가나')))$q$,
                           '%학생 명단을 고칠 권한이 없습니다%');
     reset role;
+end $$;
+
+-- 9. Requests about students follow the roster: once 2026 closes, its officers keep reading 2026's other requests
+--    but not student_cohort / legacy_payments (nor their sign-offs); 2027's officers (now open) read them
+do $$
+declare
+    q text := 'select count(*) from public.change_requests where kind in (''student_cohort'', ''legacy_payments'')';
+    sq text := 'select count(*) from public.request_signoffs s join public.change_requests r on r.id = s.request_id
+                where r.kind in (''student_cohort'', ''legacy_payments'')';
+begin
+    perform pg_temp.check(pg_temp.seen(1, q) = 2 and pg_temp.seen(1, sq) > 0, 'setup: 2026 officer reads student requests');
+    update public.fiscal_years set status = 'closed', closed_at = now() where id = pg_temp.year_id('dept-a', 2026);
+    update public.fiscal_years set status = 'open' where id = pg_temp.year_id('dept-a', 2027);
+    perform pg_temp.check(pg_temp.seen(1, q) = 0, 'a closed year''s officer no longer reads student requests');
+    perform pg_temp.check(pg_temp.seen(1, sq) = 0, 'nor their sign-offs');
+    perform pg_temp.check(pg_temp.seen(1, 'select count(*) from public.change_requests where kind = ''cohort_fee''') > 0,
+                          'other requests of that year stay readable');
+    perform pg_temp.check(pg_temp.seen(6, q) = 2, 'the now-open year''s officer reads them');
 end $$;
 
 select 'students_fees_test: all checks passed' as result;

@@ -243,6 +243,8 @@ begin
     end if;
     select e.n into v_line from jsonb_array_elements(p_rows) with ordinality e(r, n)
     where p_cohort_digits = 4 and left(btrim(e.r->>'student_no'), 4)::int not between 2000 and 2100
+      -- only new 학번 take a cohort from the file; known students keep theirs
+      and not exists (select 1 from public.students s where s.org_id = p_org and s.student_no = btrim(e.r->>'student_no'))
     order by e.n limit 1;
     if found then
         raise exception '%번째 줄의 학번에서 입학년도(2000~2100)를 읽을 수 없습니다', v_line;
@@ -332,7 +334,8 @@ begin
         raise exception '연결할 학생은 100명까지입니다';
     end if;
     if jsonb_array_length(v_links) > 0 then
-        if v_tx.kind <> 'income' or not exists (
+        -- a void row (취소 요청) keeps its original's 학생회비 category: links belong to record rows only
+        if v_tx.kind <> 'income' or v_tx.action <> 'record' or not exists (
             select 1 from public.categories c where c.id = v_tx.category_id and c.student_fee
         ) then
             raise exception '학생회비 항목의 수입 거래에만 학생을 연결할 수 있습니다';
@@ -517,7 +520,8 @@ begin
     select sum(sp.amount) into v_linked from public.student_payments sp
     where sp.transaction_id = p_id and sp.source = 'ledger';
     if v_linked is not null then
-        if v_tx.kind <> 'income' or not exists (
+        -- a void row (취소 요청) keeps its original's 학생회비 category: links belong to record rows only
+        if v_tx.kind <> 'income' or v_tx.action <> 'record' or not exists (
             select 1 from public.categories c where c.id = v_tx.category_id and c.student_fee
         ) then
             raise exception '학생회비 항목의 수입 거래에만 학생을 연결할 수 있습니다';
@@ -617,6 +621,9 @@ begin
             raise exception '지금과 같은 값입니다';
         end if;
     when 'cohort_fee' then
+        if exists (select 1 from jsonb_object_keys(v_p) k where k not in ('cohort', 'amount')) then
+            raise exception '변경 요청에 필요 없는 값이 들어 있습니다';
+        end if;
         if v_cohort is null or v_cohort not between 2000 and 2100 then
             raise exception '입학년도는 2000~2100 사이로 적어 주세요';
         end if;
@@ -649,8 +656,8 @@ begin
         if jsonb_typeof(v_p->'rows') is distinct from 'array' or jsonb_array_length(v_p->'rows') not between 1 and 5000 then
             raise exception '과거 납부 목록은 1~5000명이어야 합니다';
         end if;
-        if char_length(coalesce(v_p->>'note', '')) > 200 then
-            raise exception '메모는 200자까지 적을 수 있습니다';
+        if (v_p ? 'note' and jsonb_typeof(v_p->'note') <> 'string') or char_length(coalesce(v_p->>'note', '')) > 200 then
+            raise exception '메모는 200자까지의 문자열로 적어 주세요';
         end if;
         if exists (
             select 1 from jsonb_array_elements(v_p->'rows') e
@@ -758,6 +765,14 @@ create policy "roster_readers_read_student_payments"
     on public.student_payments for select to authenticated
     using ((select private.can_read_roster(org_id))
            and (transaction_id is null or exists (select 1 from public.transactions t where t.id = transaction_id)));
+
+-- Requests about students (their payload and reasons may concern a student) follow the roster: officers of a
+-- closed year still read that year's other requests, not these. request_signoffs follows through its exists check.
+drop policy if exists "readers_read_change_requests" on public.change_requests;
+create policy "readers_read_change_requests"
+    on public.change_requests for select to authenticated
+    using ((select private.can_read_year(fiscal_year_id))
+           and (kind not in ('student_cohort', 'legacy_payments') or (select private.can_read_roster(org_id))));
 
 -- History follows the row it describes; deleted draft links are judged from the logged row itself
 drop policy if exists "readers_read_audit_log" on public.audit_log;

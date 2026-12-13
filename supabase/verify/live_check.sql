@@ -212,8 +212,7 @@ union all
 select 'categories_seeded',
        not exists (select 1 from public.organizations o
                    where (select count(*) from public.categories c where c.org_id = o.id) < 12
+                      or (select count(*) from public.categories c where c.org_id = o.id and c.student_fee) <> 1
                       or (select count(*) from public.categories c
                           where c.org_id = o.id and c.student_fee and not c.hidden
-                            and c.kind = 'income' and c.name = '학생회비') <> 1
-                      or exists (select 1 from public.categories c
-                                 where c.org_id = o.id and c.student_fee and c.name <> '학생회비')), null;
+                            and c.kind = 'income' and c.name = '학생회비') <> 1), null;
