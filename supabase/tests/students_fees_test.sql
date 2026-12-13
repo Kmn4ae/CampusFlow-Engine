@@ -493,6 +493,7 @@ begin
     perform pg_temp.as_user(2);
     perform pg_temp.fails(format('select pg_temp.links(%s, %L)', x, jsonb_build_array(pg_temp.link('dept-a', '2021000001', 1))),
                           '%학생회비 항목의 수입 거래에만%');
+    perform pg_temp.links(x, '[]');  -- clearing stays allowed on any row
     reset role;
     insert into public.student_payments (org_id, student_id, source, transaction_id, amount)
     values (pg_temp.org('dept-a'), a, 'ledger', x, 1);
