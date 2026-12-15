@@ -156,6 +156,13 @@ class ParsePages(unittest.TestCase):
             parse_pages(pdf_pages((R1, R2, bad, R4, R5)))
         self.assertEqual((cm.exception.code, cm.exception.line), ("chain", 3))
 
+    def test_a_page_with_more_dates_than_the_row_limit_is_refused_early(self) -> None:
+        pages = pdf_pages()
+        pages[0] += [cell(CENTRES[0], 300.0 - i * 0.01, "2026.03.0410:00:00") for i in range(bank_pdf.MAX_ROWS + 1)]
+        with self.assertRaises(BankPdfError) as cm:
+            parse_pages(pages)
+        self.assertEqual(cm.exception.code, "too_many_rows")
+
     def test_a_leading_space_glyph(self) -> None:
         g = [(" ", 100, 500, 105, 508), ("9", 105, 500, 110, 508)]
         self.assertEqual([c.text for c in bank_pdf._cells_of_page(FakeTextPage(g))], ["9"])

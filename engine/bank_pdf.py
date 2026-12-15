@@ -13,6 +13,7 @@ carry a code and a line number (in PDF order, newest first), never a value.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -172,9 +173,13 @@ def _page_rows(cells: list[Cell], first_line: int) -> list[BankRow]:
     anchors = sorted(dates, key=lambda c: -c.mid_y)
     if not anchors:
         return []
+    if len(anchors) > MAX_ROWS:  # before the per-cell work, which a page crafted with thousands of dates would inflate
+        raise BankPdfError("too_many_rows")
+    tops = [-a.mid_y for a in anchors]  # ascending, for bisect
     columns: list[list[list[Cell]]] = [[[] for _ in HEADERS] for _ in anchors]
     for c in below:
-        k = min(range(len(anchors)), key=lambda j: abs(anchors[j].mid_y - c.mid_y))
+        i = bisect_left(tops, -c.mid_y)  # the nearest anchor is just above or just below; a tie goes to the upper one
+        k = min(range(max(i - 1, 0), min(i + 1, len(anchors))), key=lambda j: abs(anchors[j].mid_y - c.mid_y))
         if abs(anchors[k].mid_y - c.mid_y) > ROW_REACH_PT:
             continue
         columns[k][column(c)].append(c)
