@@ -15,6 +15,7 @@ from engine import EngineConfig, ReceiptOcrEngine
 from engine.supabase_store import load_dotenv
 
 from .auth import ApiSettings
+from .bank import router as bank_router
 from .routes import router
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,7 @@ if _origins:
         expose_headers=["Content-Disposition"],  # so a browser can read the Excel file name
     )
 app.include_router(router)
+app.include_router(bank_router)
 
 
 @app.exception_handler(httpx.HTTPStatusError)
