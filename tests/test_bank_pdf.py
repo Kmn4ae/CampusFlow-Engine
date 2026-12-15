@@ -13,7 +13,8 @@ try:
 except ImportError:
     raise unittest.SkipTest("needs the [api] extra")
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from starlette.datastructures import Headers
 from fastapi.testclient import TestClient
 
 from api import bank
@@ -163,6 +164,22 @@ class ParsePages(unittest.TestCase):
             parse_pages(pages)
         self.assertEqual(cm.exception.code, "too_many_rows")
 
+    def test_the_newest_or_oldest_row_with_an_unreadable_date_is_not_dropped(self) -> None:
+        for page, rowdata in ((0, R5), (1, R1)):  # the first row and the last row of the statement: the chain survives
+            with self.subTest(row=rowdata[0]):
+                pages = pdf_pages()
+                pages[page] = [c for c in pages[page] if c.text != rowdata[0]]
+                with self.assertRaises(BankPdfError) as cm:
+                    parse_pages(pages)
+                self.assertEqual(cm.exception.code, "layout")
+
+    def test_a_page_whose_dates_are_all_unreadable(self) -> None:
+        pages = pdf_pages()
+        pages[1] = [c for c in pages[1] if not c.text.startswith("2026.")]
+        with self.assertRaises(BankPdfError) as cm:
+            parse_pages(pages)
+        self.assertEqual(cm.exception.code, "layout")
+
     def test_a_leading_space_glyph(self) -> None:
         g = [(" ", 100, 500, 105, 508), ("9", 105, 500, 110, 508)]
         self.assertEqual([c.text for c in bank_pdf._cells_of_page(FakeTextPage(g))], ["9"])
@@ -293,6 +310,15 @@ class ReadCells(unittest.TestCase):
         for exc in (bank_pdf.pdfium.PdfiumError("format", 3), RuntimeError("secret detail")):
             self.assertEqual(self.raises(mock.Mock(side_effect=exc)), "unreadable")
 
+    def test_a_glyph_bomb_is_refused_before_it_is_read(self) -> None:
+        doc = mock.MagicMock()
+        doc.__len__.return_value = 2
+        doc.__getitem__.return_value.get_textpage.return_value.count_chars.return_value = bank_pdf.MAX_CHARS // 2 + 1
+        with mock.patch.object(bank_pdf, "_cells_of_page", return_value=[]) as cells:
+            self.assertEqual(self.raises(mock.Mock(return_value=doc)), "too_large")
+        self.assertEqual(cells.call_count, 1)  # the second page was counted, not read
+        doc.close.assert_called_once()
+
     def test_page_limit(self) -> None:
         doc = mock.MagicMock()
         doc.__len__.return_value = bank_pdf.MAX_PAGES + 1
@@ -324,6 +350,30 @@ class Endpoint(unittest.TestCase):
              mock.patch("tempfile.SpooledTemporaryFile.rollover", side_effect=AssertionError("spilled to disk")):
             self.assertEqual(self.post(big).status_code, 200)
         self.assertEqual(seen, [len(big)])
+
+    def test_the_body_is_cut_off_at_the_limit_whatever_content_length_said(self) -> None:
+        async def body():
+            yield b"--b\r\n"  # the start of a multipart body, exactly at the limit
+            yield b"x" * 4
+
+        async def drain(stream):
+            return [c async for c in stream]
+
+        with mock.patch.object(bank, "MAX_UPLOAD_BYTES", 5), mock.patch.object(bank, "_FORM_OVERHEAD", 0):
+            with self.assertRaises(HTTPException) as cm:
+                asyncio.run(drain(bank._bounded(body())))
+            self.assertEqual(cm.exception.status_code, 413)
+            parser = bank._MemoryForm(Headers({"content-type": "multipart/form-data; boundary=b"}), bank._bounded(body()))
+            with self.assertRaises(HTTPException) as cm:  # the parser passes it on instead of calling it a bad request
+                asyncio.run(parser.parse())
+            self.assertEqual(cm.exception.status_code, 413)
+        self.assertEqual(bank._MemoryForm.max_file_size, bank._MemoryForm.spool_max_size)
+
+    def test_the_form_is_read_through_the_byte_counter(self) -> None:
+        with mock.patch.object(bank, "parse_kb_pdf", return_value=[]), \
+             mock.patch.object(bank, "_bounded", wraps=bank._bounded) as bounded:
+            self.assertEqual(self.post(b"%PDF-1.7 x").status_code, 200)
+        bounded.assert_called_once()
 
     def test_a_body_without_a_file(self) -> None:
         r = self.client.post("/api/v1/bank/parse-kb-pdf", data={"password": "x"})

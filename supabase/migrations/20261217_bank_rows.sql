@@ -5,6 +5,9 @@
 -- The import checks that the balances chain in time order, so a mis-parsed file is refused whole, and the unique key
 -- (time, amounts, balance, seq) makes importing an overlapping file again harmless. seq counts identical rows of one
 -- file (deposit 100, withdrawal 100, deposit 100 in one second leaves two equal rows), so none is dropped as a repeat.
+-- shortcut: seq assumes a second's equal rows arrive together in one file. KB statements are cut by date, so two
+-- files never split one second; a file cut inside such a second would drop its equal rows as repeats. Upgrade only if
+-- statements ever come in finer pieces (compare the whole second's rows before skipping).
 -- Readers = those who read the roster (names are personal data). Apply after 20261216_students_fees.sql. Safe to rerun.
 begin;
 

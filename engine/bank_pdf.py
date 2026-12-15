@@ -23,6 +23,7 @@ import pypdfium2.raw as pdfium_c
 HEADERS = ("거래일시", "적요", "보낸분/받는분", "출금액", "입금액", "잔액", "송금메모", "거래점")
 MAX_PAGES = 60
 MAX_ROWS = 5000
+MAX_CHARS = 1_000_000  # a full 5000-row statement is ~0.5M; the real 6-page one has ~10k
 GAP_PT = 6.0  # a wider gap between glyphs starts a new cell (column gaps are 15 pt+; "." and "," sit ~3 pt away)
 ROW_REACH_PT = 10.0  # a cell belongs to the anchor within this vertical distance (rows are ~22.7 pt apart)
 HEADER_Y_TOL_PT = 3.0
@@ -113,11 +114,15 @@ def read_cells(data: bytes, password: str | None = None) -> list[list[Cell]]:
         if len(doc) > MAX_PAGES:
             raise BankPdfError("too_many_pages")
         pages = []
+        chars = 0
         for i in range(len(doc)):
             page = doc[i]
             try:
                 tp = page.get_textpage()
                 try:
+                    chars += tp.count_chars()
+                    if chars > MAX_CHARS:  # before the per-glyph work, which runs while the caller holds ocr_lock
+                        raise BankPdfError("too_large")
                     pages.append(_cells_of_page(tp))
                 finally:
                     tp.close()
@@ -171,18 +176,21 @@ def _page_rows(cells: list[Cell], first_line: int) -> list[BankRow]:
     if any(not _WHEN.match(c.text) for c in dates):
         raise BankPdfError("layout")
     anchors = sorted(dates, key=lambda c: -c.mid_y)
-    if not anchors:
-        return []
     if len(anchors) > MAX_ROWS:  # before the per-cell work, which a page crafted with thousands of dates would inflate
         raise BankPdfError("too_many_rows")
     tops = [-a.mid_y for a in anchors]  # ascending, for bisect
     columns: list[list[list[Cell]]] = [[[] for _ in HEADERS] for _ in anchors]
     for c in below:
-        i = bisect_left(tops, -c.mid_y)  # the nearest anchor is just above or just below; a tie goes to the upper one
-        k = min(range(max(i - 1, 0), min(i + 1, len(anchors))), key=lambda j: abs(anchors[j].mid_y - c.mid_y))
-        if abs(anchors[k].mid_y - c.mid_y) > ROW_REACH_PT:
-            continue
-        columns[k][column(c)].append(c)
+        k = None
+        if anchors:
+            i = bisect_left(tops, -c.mid_y)  # the nearest anchor is just above or just below; a tie goes to the upper one
+            k = min(range(max(i - 1, 0), min(i + 1, len(anchors))), key=lambda j: abs(anchors[j].mid_y - c.mid_y))
+        if k is not None and abs(anchors[k].mid_y - c.mid_y) <= ROW_REACH_PT:
+            columns[k][column(c)].append(c)
+        elif _amount(c.text) is not None:
+            # An amount no date claims is a row whose date is unreadable. The first or last row of the statement can
+            # go missing without breaking the balance chain, so refuse it here. Footer text is never a bare amount.
+            raise BankPdfError("layout")
     rows = []
     for k, cols in enumerate(columns):
         line = first_line + k

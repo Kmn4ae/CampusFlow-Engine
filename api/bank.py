@@ -3,6 +3,7 @@ stored or logged (no file name, no row text, no exception text), and the account
 
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import asdict
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -39,7 +40,17 @@ class _MemoryForm(MultiPartParser):
     """Keeps the uploaded statement in memory: the default spools a file over 1 MB to a temp file on disk. The limit
     covers the whole body that _read_form lets through, so no accepted file reaches it."""
 
-    spool_max_size = MAX_UPLOAD_BYTES + _FORM_OVERHEAD + 1
+    spool_max_size = max_file_size = MAX_UPLOAD_BYTES + _FORM_OVERHEAD + 1  # max_file_size: the name before Starlette 0.43
+
+
+async def _bounded(stream: AsyncIterator[bytes]) -> AsyncGenerator[bytes, None]:
+    """The body as it arrives, refused once it passes the limit whatever Content-Length said."""
+    seen = 0
+    async for chunk in stream:
+        seen += len(chunk)
+        if seen > MAX_UPLOAD_BYTES + _FORM_OVERHEAD:
+            raise HTTPException(413, f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
+        yield chunk
 
 
 async def _read_form(request: Request) -> tuple[bytes, str | None]:
@@ -51,7 +62,7 @@ async def _read_form(request: Request) -> tuple[bytes, str | None]:
     if length > MAX_UPLOAD_BYTES + _FORM_OVERHEAD:
         raise HTTPException(413, f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
     try:
-        form = await _MemoryForm(request.headers, request.stream(), max_files=1, max_fields=2).parse()
+        form = await _MemoryForm(request.headers, _bounded(request.stream()), max_files=1, max_fields=2).parse()
     except MultiPartException:
         raise HTTPException(400, {"code": "bad_request", "line": None}) from None
     try:
@@ -72,7 +83,7 @@ async def parse_kb_statement(
 ) -> BankParseOut:
     """multipart: `file` (the PDF) and optional `password`, a body field, never the URL or a header.
     400 with detail {code, line}: password_required, password_wrong, bad_request, not_pdf, unreadable,
-    too_many_pages, too_many_rows, layout, no_rows, row (a cell that is not a date or an amount), chain (balances
+    too_many_pages, too_large, too_many_rows, layout, no_rows, row (a cell that is not a date or an amount), chain (balances
     do not follow)."""
     data, password = await _read_form(request)
     if len(data) > MAX_UPLOAD_BYTES:
