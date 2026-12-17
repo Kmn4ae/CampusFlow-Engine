@@ -973,3 +973,137 @@ class TestReceiptFormatGate(unittest.TestCase):
         # An explicit 총할인금액 0 is not overridden by a lower-priority 제휴할인 500
         r = self._parse(H + ["사과 1 5,000", "합계 5,000", "총할인금액 0", "제휴할인 500"] + tail)
         self.assertEqual(r.discount_amount, 0)
+
+    def test_loyalty_point_lines_do_not_hijack_total(self) -> None:
+        H = ["샘플서점", "220-81-62517", "2026-12-07 15:20:00", "상품명 수량 금액"]
+        tail = ["승인번호 30012345"]
+
+        # Point summary line containing "합계" must not override the real payment total;
+        # "신용카드 28,000" must work as a secondary total, and footer "수 량 1" must stop item parsing
+        r = self._parse(
+            H
+            + [
+                "전공서적 1 28,000",
+                "수 량 1",
+                "총정할합결 계 액 28,000",
+                "부가세 과세합계금액 28,000",
+                "부 가 세 2,545",
+                "신 용 카 드 28.000",
+                "합계통합포인트 280",
+                "마일리지합계 500",
+            ]
+            + tail
+        )
+        self.assertEqual(r.total_amount, 28000)
+        self.assertEqual([it.amount for it in r.items], [28000])
+        assert r.validation is not None
+        self.assertTrue(r.validation.is_balanced)
+
+        # "적립대상결제금액" is a payment total (not points) and must still work
+        r_elig = self._parse(H + ["전공서적 1 12,000", "적립대상결제금액 12,000", "포인트적립 120"] + tail)
+        self.assertEqual(r_elig.total_amount, 12000)
+
+    def test_misread_total_vat_protection_and_five_digit_year(self) -> None:
+        # "총합제" (OCR misread of "총합계") still populates total_amount
+        r_mis = self._parse(["샘플상점", "220-81-62517", "판매금액 143,273 원", "부가세 14,327 원", "총합제 157,600 원", "승인번호 10002820"])
+        self.assertEqual(r_mis.total_amount, 157600)
+
+        # Post-policy VAT-inclusive summary ("과세물품가먹 3,120") must not overwrite VAT-consistent subtotal (2,836)
+        r_vat = self._parse(
+            [
+                "샘플잡화",
+                "220-81-62517",
+                "21025-10-03 16:59:48",
+                "물티슈 3,900 1 3,900",
+                "할인액 -780",
+                "과세클품가액 2,836",
+                "부가세 284",
+                "교환/환불은 구매 후 7일 이내에 가능합니다.",
+                "과세물품가먹 3,120",
+                "승인번호 30012345",
+            ]
+        )
+        self.assertEqual(r_vat.transaction_date, "2025-10-03 16:59:48")
+        self.assertEqual((r_vat.subtotal, r_vat.tax, r_vat.total_amount), (2836, 284, 3120))
+        assert r_vat.validation is not None
+        self.assertTrue(r_vat.validation.is_balanced)
+
+    def test_thermal_clipped_approval_numbers_and_guards(self) -> None:
+        base = ["샘플상점", "220-81-62517", "2026-12-06 10:00:00", "커피 1 5,000", "합계 5,000"]
+        cases = [
+            (["승민 번호:0013 0591"], "00130591"),
+            (["인번:45036910"], "45036910"),
+            (["인 [kicc] 00942425"], "00942425"),
+            (["0 드 호 KOVAN 71544525 235,000"], "71544525"),
+            (["인시:2026-12-06 00:09:12 번:07211200"], "07211200"),
+            (["개월: 번호: [일시불]", "[270079401"], "270079401"),
+        ]
+        for tail, expected in cases:
+            with self.subTest(tail=tail):
+                r = self._parse(base + tail)
+                self.assertEqual(r.approval_number, expected)
+                assert r.validation is not None
+                self.assertEqual(r.validation.format_status, "pass")
+
+        # Anti-false-positive guards: names, member/order/phone/masked-card numbers never become approval numbers
+        negatives = [
+            ["대표자 김승민 12345678"],
+            ["개인번: 12345678"],
+            ["회원번호: 12345678"],
+            ["주문번호: 12345678"],
+            ["인 [kicc] 02-1234-5678"],
+            ["인 [kicc] 540912******"],
+        ]
+        for tail in negatives:
+            with self.subTest(neg=tail):
+                r = self._parse(base + tail)
+                self.assertEqual(r.approval_number, "")
+
+    def test_merchant_name_cleanup_and_fallbacks(self) -> None:
+        tail = ["220-81-62517", "커피 1 5,000", "합계 5,000", "승인번호 30012345"]
+
+        # Trailing T.phone stripped from store name
+        self.assertEqual(
+            self._parse(["(주)샘플유통 중앙점 T.02-1588-1234"] + tail).merchant_name,
+            "(주)샘플유통 중앙점",
+        )
+        # Pickup / buzzer noise lines skipped
+        self.assertEqual(
+            self._parse(["픽업번호 :4", "[진동별 번호 :3] 상호", "샘플카페 역삼점"] + tail).merchant_name,
+            "샘플카페 역삼점",
+        )
+        # Store name before trailing "사업자" label preserved
+        self.assertEqual(
+            self._parse(["샘플마트 사업자"] + tail).merchant_name,
+            "샘플마트",
+        )
+        # Delivery receipt with "주문매장:" below the item table
+        r_deliv = self._parse(
+            ["2B25EX", "[수저포크X]", "메뉴 수량 금액", "분식세트 1 14,000", "결제금액 14,000", "주문매장:샘플분식강남점"]
+        )
+        self.assertEqual(r_deliv.merchant_name, "샘플분식강남점")
+        # Single-line compact header combining brand, biz_no, CEO, store name, and phone
+        r_single = self._parse(
+            [
+                "samplemart 220-81-62517 홍길동 샘플마트 중앙점 (043)841-1234",
+                "충북 청주시 중앙대로 100",
+                "교환/환불 불가",
+                "상품명 수량 금액",
+                "생수 1 1,000",
+                "합계 1,000",
+            ]
+        )
+        self.assertEqual(r_single.merchant_name, "샘플마트 중앙점")
+        # Receipt with genuinely no merchant name stays empty
+        r_none = self._parse(
+            [
+                "[영수증]",
+                "서울특별시 중구 세종대로 100",
+                "02-1234-5678",
+                "2026-12-06 10:00:00",
+                "상품명 수량 금액",
+                "커피 1 5,000",
+                "합계 5,000",
+            ]
+        )
+        self.assertEqual(r_none.merchant_name, "")

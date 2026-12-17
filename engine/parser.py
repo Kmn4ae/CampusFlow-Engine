@@ -16,7 +16,7 @@ _BIZ_NO_RE = re.compile(r"(\d{3})\s*[-–—−]\s*(\d{2})\s*[-–—−]\s*(\d{
 _BIZ_NO_COMPACT_RE = re.compile(r"(?<!\d)(\d{3})(\d{2})(\d{5})(?!\d)")
 _BARCODE_RE = re.compile(r"(?<!\d)(\d{8,14})(?!\d)")
 _FIVE_DIGIT_YEAR_RE = re.compile(
-    r"(?<!\d)(?P<y>20\d{3})(?P<sep>[-/.])(?P<m>\d{1,2})(?P=sep)(?P<d>\d{1,2})"
+    r"(?<!\d)(?P<y>2\d{4})(?P<sep>[-/.])(?P<m>\d{1,2})(?P=sep)(?P<d>\d{1,2})"
     r"(?P<dow>\s*\([월화수목금토일]\))?"
     r"(?:[\s_]*(?P<ampm>오전|오후|AM|PM))?"
     r"(?:[\s_]*(?P<time>\d{1,2}\s*:\s*\d{2}(?:\s*:\s*\d{2})?))?",
@@ -58,6 +58,7 @@ _AMOUNT_RE = re.compile(r"(-?\d{1,3}(?:,\d{3})+|-?\d+)")
 
 # Compact (whitespace-stripped) lowercase keywords
 _MERCHANT_LABEL_PREFIXES = ("가맹점명", "가맹점", "매장명", "점포명", "상호명", "상호", "업소명")
+_DELIVERY_MERCHANT_LABELS = ("주문매장",)
 _ADDRESS_HINTS = ("광역시", "특별시", "자치시", "경기도", "강원", "충청", "전라", "경상", "제주", "대로", "로 ", "길 ")
 _HEADER_SKIP_KEYWORDS = (
     "영수증",
@@ -67,13 +68,17 @@ _HEADER_SKIP_KEYWORDS = (
     "가맹점용",
     "매장용",
     "보관용",
-    "신용카드",
     "현금영수증",
     "소득공제",
     "지출증빙",
     "주문번호",
     "대기번호",
+    "픽업번호",
+    "호출번호",
     "진동벨",
+    "진동별",
+    "교환권",
+    "수저포크",
     "포스",
     "pos",
     "receipt",
@@ -101,6 +106,8 @@ _GENERIC_SUBTOTAL_KEYS = ("소계", "subtotal")
 _SUBTOTAL_KEYS = _TAXABLE_SUBTOTAL_KEYS + _GENERIC_SUBTOTAL_KEYS + _EXEMPT_SUBTOTAL_KEYS
 _TAX_KEYS = ("부가가치세", "부가세", "세액", "vat", "tax")
 _FUZZY_TAX_RE = re.compile(r"부.{0,2}가.{0,2}세")
+_FUZZY_TAXABLE_SUB_RE = re.compile(r"과세.{1,2}품가액")
+_POINT_SKIP_KEYS = ("포인트", "point", "마일리지", "스탬프", "적립금")
 _DISCOUNT_TOTAL_KEYS = ("총할인금액", "총할인액", "총할인", "할인금액", "할인합계", "할인총액", "할인액")
 _DISCOUNT_SECONDARY_KEYS = ("제휴할인", "행사할인", "즉시할인", "쿠폰할인")
 # Words that mark an item line as a discount (할긴/말인 are thermal-OCR misreads of 할인)
@@ -118,6 +125,7 @@ _PRIMARY_TOTAL_KEYS = (
     "판매합계",
     "매출합계",
     "총합계",
+    "총합제",
     "합계금액",
     "총결제금액",
     "결제할금액",
@@ -258,15 +266,17 @@ def is_valid_korean_biz_number(biz_no: str) -> bool:
 
 
 def _repair_five_digit_year(raw_year: str) -> str | None:
-    """Recover a 4-digit year from a 5-digit OCR insertion typo (e.g. '20326' -> '2026')."""
-    if len(raw_year) != 5 or not raw_year.startswith("20"):
+    """Recover a 4-digit year from a 5-digit OCR insertion typo (e.g. '20326' -> '2026', '21025' -> '2025')."""
+    if len(raw_year) != 5 or raw_year[0] != "2":
         return None
     max_year = date.today().year + 1
     candidates: list[int] = []
-    # Remove one inserted digit among the last 3 digits
-    tail = raw_year[2:]
-    for drop_idx in range(3):
-        cand = int("20" + tail[:drop_idx] + tail[drop_idx + 1 :])
+    # Remove one inserted digit among the last 4 digits
+    for drop_idx in range(1, 5):
+        cand_str = raw_year[:drop_idx] + raw_year[drop_idx + 1 :]
+        if not cand_str.startswith("20"):
+            continue
+        cand = int(cand_str)
         if 2000 <= cand <= max_year:
             candidates.append(cand)
     if not candidates:
@@ -440,9 +450,14 @@ def _label_amount_re(label: str) -> re.Pattern[str]:
 
 
 def _strip_trailing_phone(text: str) -> str:
-    """Remove a trailing phone number or TID glued to a store name (e.g. 'OO점 0313321182')."""
+    """Remove a trailing phone number or TID glued to a store name (e.g. 'OO점 T.02-1588-1234')."""
     cleaned = re.sub(r"\s+TID(?:\s*[:：]\s*|\s+)\S+\s*$", "", text, flags=re.IGNORECASE)
-    return re.sub(r"\s+(?:0\d{8,10}|0\d{1,2}[-)]\d{3,4}-\d{4})\s*$", "", cleaned).strip()
+    return re.sub(
+        r"\s+(?:(?:T\.?|TEL\.?|전화|☎)\s*[:：]?\s*)?(?:0\d{8,10}|0\d{1,2}[-).]\d{3,4}-\d{4}|1[568]\d{2}-\d{4})\s*$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    ).strip()
 
 
 # Thermal/dot-matrix digit confusions (both directions listed explicitly)
@@ -556,7 +571,21 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
                     and not _is_separator_line(candidate)
                     and not any(h in candidate for h in _ADDRESS_HINTS)
                 ):
-                    return candidate, line.avg_confidence
+                    return _strip_trailing_phone(candidate), line.avg_confidence
+
+    # 1b. Delivery receipts often print the store name below the item table ("주문매장:OO점")
+    for line in lines:
+        text = line.text.strip()
+        for prefix in _DELIVERY_MERCHANT_LABELS:
+            m = _merchant_label_re(prefix).match(text)
+            if m:
+                candidate = m.group(1).strip()
+                if (
+                    candidate
+                    and not _is_separator_line(candidate)
+                    and not any(h in candidate for h in _ADDRESS_HINTS)
+                ):
+                    return _strip_trailing_phone(candidate), line.avg_confidence
 
     # 2. Prefer formal store/company lines over quoted brand slogans
     candidates: list[tuple[str, float]] = []
@@ -567,13 +596,19 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
             continue
         if _BIZ_NO_RE.search(text) or _extract_date(text) or re.search(r"\b\d{1,2}:\d{2}:\d{2}\b", text):
             continue
-        # Card-sale slip headers name no store, but stay out of is_title_like so "카드매출 합계" still totals
-        if any(k in comp for k in _HEADER_SKIP_KEYWORDS + ("신용매출", "현금매출", "카드매출")):
+        # Card-sale slip headers name no store, but stay out of is_title_like so "신용카드 28,000" still totals
+        if any(k in comp for k in _HEADER_SKIP_KEYWORDS + ("신용카드", "신용매출", "현금매출", "카드매출")):
             continue
         if any(k in comp for k in _POLICY_SKIP_KEYWORDS):
             continue
-        if any(k in comp for k in ("사업자", "대표", "전화", "tel", "주소", "본사", "매장:")):
+        if any(k in comp for k in ("대표", "전화", "tel", "주소", "본사", "매장:")):
             continue
+        if "사업자" in comp:
+            # Keep a store name printed before a trailing label ("S마트 사업자")
+            stripped = re.sub(r"\s+사업자(?:등록)?(?:번호)?.*$", "", text).strip()
+            if not stripped or "사업자" in _compact(stripped):
+                continue
+            text = stripped
         if any(h in text for h in _ADDRESS_HINTS):
             continue
         if re.fullmatch(r"[\d\-./:\s()]+", text):
@@ -590,7 +625,33 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
         if not _is_quoted_slogan(cand):
             return _strip_trailing_phone(cand), conf
 
-    return candidates[0] if candidates else ("", 1.0)
+    if candidates:
+        return candidates[0]
+
+    # 3. Last resort: compact single-line header containing store name + business number + phone
+    #    (e.g., "emart 208-86-50913 홍길동 이마트 충주점 (043)841-1234")
+    for line in top_lines[:3]:
+        text = line.text.strip()
+        bm = _BIZ_NO_RE.search(text)
+        if not bm:
+            continue
+        after = re.sub(r"\(?\d{2,4}\)?[-.)\s]?\d{3,4}-\d{4}", "", text[bm.end() :]).strip()
+        sm = re.search(
+            r"([가-힣A-Za-z0-9()]+(?:\s+[가-힣A-Za-z0-9()]+)?(?:호점|지점|점|마트|스토어|카페|편의점))\s*$",
+            after,
+        )
+        if sm and not any(h in sm.group(1) for h in _ADDRESS_HINTS):
+            return sm.group(1).strip(), line.avg_confidence
+        before = text[: bm.start()].strip()
+        if (
+            before
+            and len(before) >= 2
+            and not any(k in _compact(before) for k in ("사업자", "등록번호", "번호"))
+            and not any(h in before for h in _ADDRESS_HINTS)
+        ):
+            return before, line.avg_confidence
+
+    return "", 1.0
 
 
 # 승인번호 / 승인No / 승인 alone, with common OCR misreads (숭인, 빈호, 번효) and a short bracketed note
@@ -602,8 +663,8 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
 # new label form can never be swallowed by an earlier 승인금액 / 승인일시 on the same line.
 _APPROVAL_LABEL = (
     r"[승숭]\s*인\s*(?P<num>[번빈]\s*[호효]|[Nn]\s*[Oo0])?"
-    r"|[증송즘]\s*인\s*(?P<num_misread>[번빈]\s*[호효])"
-    r"|(?:^|(?<=[\[【(]))\s*인\s*(?P<num_dropped>[번빈]\s*[호효])"
+    r"|[승숭증송즘]\s*[인민]\s*(?P<num_misread>[번빈]\s*[호효])"
+    r"|(?:^|(?<=[\[【(]))\s*인\s*(?P<num_dropped>[번빈]\s*[호효]|[번빈](?=\s*[:：\]\)】>]))"
 )
 _APPROVAL_RE = re.compile(
     "(?:" + _APPROVAL_LABEL + ")"
@@ -685,10 +746,10 @@ def _approval_digits(
         if not number_like:
             if groups:
                 break
-            # Some VAN slips print a short VAN code between the label and number ("[승인번호] KIS 70152251")
+            # Some VAN slips print a short VAN code between the label and number ("[승인번호] [KICC] 70152251")
             if (
                 allow_van_prefix
-                and word.upper() in _VAN_PREFIXES
+                and word.strip("[]()【】>").upper() in _VAN_PREFIXES
                 and i + 1 < len(words)
                 and re.match(r"\d", words[i + 1])
             ):
@@ -804,6 +865,20 @@ def _is_next_row(label_line: OcrLine, value_line: OcrLine) -> bool:
     return vb.y1 > lb.y1 and vb.y1 - lb.y2 <= 1.5 * height
 
 
+_VAN_APPROVAL_FALLBACK_RE = re.compile(
+    r"(?:(?:[승숭증송즘]?\s*인|번\s*호|호)\s+[\[(【]?|[\[(【])"
+    r"(?:KIS|NICE|KOCES|KSNET|KICC|JTNET|KCP|SMARTRO|DAOU|KOVAN|FDIK)"
+    r"[\])】]?\s+(?P<field>.*)",
+    re.IGNORECASE,
+)
+_DATETIME_APPROVAL_FALLBACK_RE = re.compile(
+    r"(?:승\s*)?인\s*(?:일\s*)?시\s*[:：].*?\s+번\s*[호효]?\s*[:：]\s*(?P<field>.*)"
+)
+_INSTALLMENT_APPROVAL_FALLBACK_RE = re.compile(
+    r"(?:할\s*부\s*)?개\s*월\s*[:：].*?\s+번\s*[호효]\s*[:：]?(?P<field>.*)"
+)
+
+
 def _extract_approval_number(lines: list[OcrLine]) -> str:
     """Card / cash-receipt approval number (승인번호), label on the same line or value on the next."""
     for idx, line in enumerate(lines):
@@ -822,6 +897,31 @@ def _extract_approval_number(lines: list[OcrLine]) -> str:
             ):
                 cell, is_table = _approval_cell_below(line, m.start(), m.start("field"), lines[idx + 1])
                 digits = _approval_digits(cell, skip_spill=is_table, allow_van_prefix=has_num_label)
+            if 6 <= len(digits) <= 12:
+                return digits
+
+    # Fallback for severely thermal-clipped approval lines (only when no standard label matched):
+    # 1) VAN-prefixed approval ("인 [kicc] 00942425", "호 KOVAN 71544525 235,000")
+    # 2) Same-line clipped timestamp + number ("인시:2026-12-06 00:09:12 번:07211200")
+    # 3) Clipped installment + number header with value on next row ("개월: 번호: [일시불]" / "[270079401")
+    for idx, line in enumerate(lines):
+        for pat in (_VAN_APPROVAL_FALLBACK_RE, _DATETIME_APPROVAL_FALLBACK_RE):
+            m = pat.search(line.text)
+            if m:
+                digits = _approval_digits(m.group("field"))
+                if 6 <= len(digits) <= 12:
+                    return digits
+        m_inst = _INSTALLMENT_APPROVAL_FALLBACK_RE.search(line.text)
+        if m_inst:
+            field = m_inst.group("field")
+            digits = _approval_digits(field)
+            if (
+                not digits
+                and not re.search(r"\d", field)
+                and idx + 1 < len(lines)
+                and _is_next_row(line, lines[idx + 1])
+            ):
+                digits = _approval_digits(lines[idx + 1].text)
             if 6 <= len(digits) <= 12:
                 return digits
     return ""
@@ -1375,15 +1475,23 @@ class ReceiptParser:
             is_title_like = any(k in comp for k in _HEADER_SKIP_KEYWORDS) or any(
                 k in comp for k in _POLICY_SKIP_KEYWORDS
             )
+            is_point_line = any(k in comp for k in _POINT_SKIP_KEYS)
+            if is_point_line and (data.items or primary_totals or in_footer):
+                in_footer = True
+                pending_name_line = None
+                i += 1
+                continue
             has_exempt_sub = _matches_exempt_subtotal(comp)
             # Strip exempt phrases before checking taxable keys so "면세물품가액" does not match "물품가액"
             comp_no_exempt = comp
             for ek in _EXEMPT_SUBTOTAL_KEYS:
                 comp_no_exempt = comp_no_exempt.replace(ek, "")
-            has_taxable_sub = any(k in comp_no_exempt for k in _TAXABLE_SUBTOTAL_KEYS)
+            has_taxable_sub = any(k in comp_no_exempt for k in _TAXABLE_SUBTOTAL_KEYS) or bool(
+                _FUZZY_TAXABLE_SUB_RE.search(comp_no_exempt)
+            )
             has_generic_sub = any(k in comp_no_exempt for k in _GENERIC_SUBTOTAL_KEYS)
-            has_sub = has_exempt_sub or has_taxable_sub or has_generic_sub
-            has_tax = any(k in comp for k in _TAX_KEYS) or bool(_FUZZY_TAX_RE.search(comp))
+            has_sub = not is_point_line and (has_exempt_sub or has_taxable_sub or has_generic_sub)
+            has_tax = not is_point_line and (any(k in comp for k in _TAX_KEYS) or bool(_FUZZY_TAX_RE.search(comp)))
             # 할인합계 / 할인총액 contain 합계 / 총액: strip discount labels before checking total keys
             # so "할인합계 1,000" is not a total, while "합계 4,500 할인금액" still extracts total 4,500
             comp_no_discount = comp
@@ -1445,15 +1553,25 @@ class ReceiptParser:
                 pending_name_line = None
                 amt, conf, i = _grab_summary_amount(i, text)
                 if amt is not None:
-                    if has_exempt_sub:
-                        exempt_subtotal = amt
-                    elif has_taxable_sub:
-                        taxable_subtotal = amt
-                    if exempt_subtotal is not None and taxable_subtotal is not None:
-                        data.subtotal = exempt_subtotal + taxable_subtotal
-                    else:
-                        data.subtotal = amt
-                    field_confidences.append(conf)
+                    # Do not let a post-policy VAT-inclusive summary overwrite an already VAT-consistent subtotal
+                    keep_existing_taxable = (
+                        has_taxable_sub
+                        and taxable_subtotal is not None
+                        and data.tax is not None
+                        and data.tax > 0
+                        and abs(taxable_subtotal - data.tax * 10) <= max(20, taxable_subtotal // 50)
+                        and abs(amt - data.tax * 10) > max(20, amt // 50)
+                    )
+                    if not keep_existing_taxable:
+                        if has_exempt_sub:
+                            exempt_subtotal = amt
+                        elif has_taxable_sub:
+                            taxable_subtotal = amt
+                        if exempt_subtotal is not None and taxable_subtotal is not None:
+                            data.subtotal = exempt_subtotal + taxable_subtotal
+                        else:
+                            data.subtotal = amt
+                        field_confidences.append(conf)
                     footer_amounts.append(amt)
                     in_footer = True
                 elif i >= 4 or data.items:
@@ -1474,7 +1592,7 @@ class ReceiptParser:
                 i += 1
                 continue
 
-            if not is_title_like and any(k in comp_no_discount for k in _SECONDARY_TOTAL_KEYS):
+            if not is_title_like and not is_point_line and any(k in comp_no_discount for k in _SECONDARY_TOTAL_KEYS):
                 pending_name_line = None
                 amt, conf, i = _grab_total_amount(_SECONDARY_TOTAL_KEYS)
                 if amt is not None and abs(amt) >= 100:
@@ -1486,7 +1604,7 @@ class ReceiptParser:
                 i += 1
                 continue
 
-            if not is_title_like and any(k in comp_no_discount for k in _PRIMARY_TOTAL_KEYS):
+            if not is_title_like and not is_point_line and any(k in comp_no_discount for k in _PRIMARY_TOTAL_KEYS):
                 pending_name_line = None
                 amt, conf, i = _grab_total_amount(_PRIMARY_TOTAL_KEYS)
                 if amt is not None:
@@ -1520,7 +1638,11 @@ class ReceiptParser:
                 continue
             if (
                 not is_title_like
-                and (_is_footer_line(text) or is_discount_label)
+                and (
+                    _is_footer_line(text)
+                    or is_discount_label
+                    or bool(re.fullmatch(r"수\s*량\s*[:：]?\s*\d+", text.strip()))
+                )
                 and (data.items or primary_totals)
             ):
                 in_footer = True
