@@ -3,11 +3,11 @@
 장부 DB의 권한 경계와, 그 경계를 지키는 테스트를 한곳에 정리한다. 새 RPC나 정책을 추가하는 PR은 이 문서, `verify/live_check.sql`의 허용 목록, 실패 경로 테스트, 변이 테스트를 함께 갱신한다.
 
 ## 원칙
-- **쓰기는 security definer RPC 19개와 승인된 변경 요청으로만 한다.** 업무 테이블에는 쓰기 grant도 쓰기 정책도 없다. 직접 쓰기는 42501로 막힌다(`ledger_approval §3·§9`, `change_requests §9`, `evidence §9`, `students_fees §7`, `bank_rows §4`).
-- **읽기는 RLS SELECT 정책이 정한다.** 업무 테이블 17개에 SELECT 정책이 하나씩 있고, 정책은 `private` 헬퍼만 부른다(42P17 방지).
+- **쓰기는 security definer RPC 22개와 승인된 변경 요청으로만 한다.** 업무 테이블에는 쓰기 grant도 쓰기 정책도 없다. 직접 쓰기는 42501로 막힌다(`ledger_approval §3·§9`, `change_requests §9`, `evidence §9`, `students_fees §7`, `bank_rows §4`, `event_fees §3·§8`).
+- **읽기는 RLS SELECT 정책이 정한다.** 업무 테이블 20개에 SELECT 정책이 하나씩 있고, 정책은 `private` 헬퍼만 부른다(42P17 방지).
 - **anon은 함수 하나도 실행하지 못한다.** public·private 전체가 대상이다(`security_baseline §1`, `live_check`의 `anon_execute_none`).
-- **로그인했지만 사용자가 없는 세션**(`auth.uid()` = null)은 19개 RPC 모두에서 첫 가드에 막히고, 아무것도 쓰지 않는다(`security_baseline §2`).
-- Security Advisor `authenticated_security_definer_function_executable`(0029)에 나오는 19건은 아래 표의 의도된 RPC다. 권한을 회수하지 않는다.
+- **로그인했지만 사용자가 없는 세션**(`auth.uid()` = null)은 22개 RPC 모두에서 첫 가드에 막히고, 아무것도 쓰지 않는다(`security_baseline §2`).
+- Security Advisor `authenticated_security_definer_function_executable`(0029)에 나오는 22건은 아래 표의 의도된 RPC다. 권한을 회수하지 않는다.
 - `private` 스키마는 Data API에 노출하지 않는다. 그래도 정책과 `allowed_actions`가 호출자 권한으로 부르기 때문에 authenticated에 USAGE와 EXECUTE가 필요하다. 이렇게 열어 둔 헬퍼 12개는 아래 목록에 있다.
 
 ## 확인 방법
@@ -15,7 +15,7 @@
 - 로컬: `supabase/tests/*_test.sql`을 임시 클러스터에서 돌린다(Engine CLAUDE.md의 "SQL 테스트" 참고). 각 파일이 `all checks passed`로 끝나면 통과다.
 - 아래 표의 "테스트" 칸은 `파일 §절: 기대 오류`를 뜻한다. 파일 이름에서 `_test.sql`은 뺐다.
 
-## 쓰기 RPC 19개 (security definer)
+## 쓰기 RPC 22개 (security definer)
 모든 RPC에 공통으로 적용되는 검사가 두 가지 있다.
 - 세션 없는 호출 거부: `security_baseline §2`. 같은 인자를 맞는 임원이 넣으면 성공하는 것까지 대조한다.
 - anon 거부(42501): `security_baseline §1`.
@@ -78,6 +78,12 @@
 | | 제출된 기록 행만(초안·반려·취소·대체·취소 요청 행 거부), 출금 = 지출·입금 = 수입, 금액 같음 | bank_rows §5: 제출된 거래만, 방향과 금액이 같은 거래만 |
 | | 거래 하나에 은행 행 하나(unique), 다시 연결하면 앞의 짝을 바꿈 | bank_rows §5: 이미 다른 은행 내역과 연결 |
 | `unlink_bank_row` (Web 4-1 PR) | 은행 행을 읽을 수 있고 그 조직의 열린 연도 임원, 이미 비어 있으면 그대로 | bank_rows §5: 고칠 권한이 없습니다 / 찾을 수 없습니다 |
+| `add_event_participants` (Web 5-1 PR) | 행사 연도의 열린 연도 active 임원(`can_write_year`, 없는 행사도 같은 오류), 숨긴 행사 거부 | event_fees §2: 참가자를 고칠 권한이 없습니다, 숨긴 행사 |
+| | 1~500명, 구분 3종, 학생은 같은 조직 명단에서·그 밖은 1~50자 이름, 오류는 줄 번호만, 이미 있는 사람(같은 학생, 같은 구분·이름)은 건너뜀 | event_fees §2: 1~500명, 번째 줄 |
+| `remove_event_participant` (Web 5-1 PR) | 열린 연도 임원, 취소되지 않은 거래에 연결이 있으면 거부(대체·무효 거래 포함), 행 잠금으로 동시 연결과 직렬화 | event_fees §6: 권한이 없습니다, 납부가 연결된 |
+| `set_event_payments` (Web 5-1 PR) | 읽을 수 있는 행(`lock_transaction`), 작성자이고 draft·rejected(`[]`로 지울 때도), 배열이 아니거나 NULL이면 거부, 100명까지 | event_fees §4: 거래를 찾을 수 없습니다, 작성자가 제출 전, 100명 |
+| | '행사 참가비' 수입의 기록 행만, 참가자마다 1원~1억 원 정수·중복 없음, **전원**이 그 거래 행사의 참가자(같은 조직, share 잠금), 합 ≤ 거래 금액 | event_fees §4·§5: 참가자별 금액, 두 번, 등록된 참가자, 합이 거래 금액 |
+| | `save_draft`는 종류·항목·행사가 어긋나면 연결을 지우고, `submit_transaction`은 모든 연결과 합을 다시 검사. 제출 뒤에는 연결·금액이 바뀌지 않아 승인 단계는 따로 검사하지 않음 | event_fees §4: 합이 거래 금액, 그 행사의 참가자, 고칠 수 있습니다 |
 
 **굵게** 표시한 칸은 이 기준선 작업(2.5계단)에서 처음 테스트한 경계다. 3계단 RPC(`import_roster`·`update_student`·`set_payment_links`)와 추가 조건은 처음부터 `students_fees_test`와 변이 테스트를 함께 둔다. 각 조건을 지운 변이를 넣었을 때 기존 테스트는 모두 통과했고, `security_baseline_test`만 실패했다(아래 "변이 기록").
 
@@ -88,7 +94,7 @@
 - public invoker 6개: `allowed_actions`·`my_inbox`·`request_actions`·`my_request_inbox`(호출자의 RLS로 읽음)와 영수증 RPC `save_receipt_with_items`·`update_receipt_with_items`(소유자 RLS).
 - private 헬퍼 12개(정책·Storage 정책·`allowed_actions`가 부름): `is_org_member`·`can_read_year`·`shares_org_with`·`can_write_year`·`flow_step`·`caller_step`·`can_revise`·`has_open_revision`·`sign_outcome`·`can_read_evidence`·`is_attached_evidence`·`can_read_roster`.
   - 모두 결과는 boolean이나 단계 이름뿐이다. 호출자 자신의 권한만 판정하며, 행 내용을 돌려주지 않는다.
-- 운영자용·내부용 private 함수 14개는 authenticated도 실행하지 못한다. `seed_default_categories`, 잠금·적용 헬퍼, 트리거 함수 등이 여기에 해당한다.
+- 운영자용·내부용 private 함수 17개는 authenticated도 실행하지 못한다. `seed_default_categories`, 잠금·적용 헬퍼, 트리거 함수 등이 여기에 해당한다.
 - 정확한 호출 계약(인자 이름·기본값·반환형)은 `verify/live_check.sql`의 `allow` 목록이 원본이다.
 
 ## 학생 명단 읽기 범위 (3계단)
@@ -105,9 +111,16 @@
 - 행은 지우거나 고치지 않는다(삭제·truncate 트리거). 바뀌는 것은 거래 연결(`transaction_id`)뿐이고, 그 변경만 `audit_log`에 남는다. 이때 보낸분·송금메모는 로그에 넣지 않는다: `bank_rows §6`.
 - 가져오기는 행마다 로그를 남기지 않는다(`imported_by`·`imported_at`이 행에 있음).
 
+## 행사 참가비 (5-1)
+- `event_participants`·`event_payments`는 명단과 같은 범위(`can_read_roster`)만 읽는다. 남의 미제출 초안에 걸린 연결은 초안처럼 숨는다: `event_fees §3·§4`.
+- 참가비 구분은 학생(학생회비 납부)·학생(미납)·교수·외부 4종이다. 어느 학생이 납부했는지는 여기 저장하지 않고 화면이 회비 기록으로 판단한다. `event_payments`는 거래×참가자별 금액이다(1건 송금으로 여러 명 납부).
+- `event_fees`(행사별 참가비)는 개인정보가 아니어서 조직 임원(`is_org_member`)이 읽고, 승인된 변경 요청 `event_fee`로만 바뀐다. 요청 내용은 행사 번호·구분·금액뿐이다: `event_fees §1`.
+- **참가자 이름은 감사 로그에 남기지 않는다**(`name` 열을 뺀다). 참가자 오류 메시지에는 줄 번호만 넣는다: `event_fees §2·§7`.
+
 ## 감사 로그(`audit_log`) 읽기 범위
-- 정책은 원본 행을 `exists`로 다시 읽는다. 그래서 원본 표의 RLS를 그대로 따른다(`transactions`·`categories`·`events`·`students`·`cohort_fees`, `bank_rows`는 명단 열람 범위, 그 밖은 false).
+- 정책은 원본 행을 `exists`로 다시 읽는다. 그래서 원본 표의 RLS를 그대로 따른다(`transactions`·`categories`·`events`·`students`·`cohort_fees`·`event_fees`, `bank_rows`는 명단 열람 범위, 그 밖은 false).
   - `student_payments`는 초안 연결이 지워질 수 있어서, 기록된 행 자체의 조직·거래로 판정한다(`can_read_roster` + 거래 `exists`).
+  - `event_payments`도 같다. `event_participants`는 뺀 참가자의 기록이 남도록 기록된 행의 조직으로만 판정한다(`can_read_roster`): `event_fees §7·§9`.
   - 다른 조직과 멤버십이 없는 사용자는 세 표 모두 0행이다: `security_baseline §3`.
 - 남의 미제출 초안 기록은 0행이다: `ledger_approval §1`, `security_baseline §3`.
 - **의도된 동작: 거래를 제출하면, 그 연도를 읽는 임원은 초안 시절 기록(`old_row` 포함)까지 본다.** 승인자가 거래가 어떻게 만들어졌는지 확인할 수 있게 하기 위해서다. `security_baseline §3`이 이 동작을 고정한다. - **학생 이름은 기록하지 않는다.** `students` 로그는 `name`을 빼고, 바뀌었을 때만 `"name": "변경됨"`을 남긴다: `students_fees §6`.
@@ -145,6 +158,8 @@
 
 4-1 PR(은행 거래내역)의 변이 37개는 모두 테스트(`bank_rows`·`security_baseline`)가 잡았다. 대상: 잔액 연쇄·시간 순서, 허용 키·거래일시 형식·금액 규칙·길이·1~5000건·객체 검사, 이어짐 검사(없음·앞쪽·뒤쪽), 가져오기 권한, 시간대(읽기·저장), 중복 키, 연결의 방향·금액·상태·취소 요청 행·조직·연도·명단 열람, 거래당 1행, 파일 안 순번, 없는 날짜, NULL 허용, 연결 해제 권한, 같은 짝 재연결은 로그 없음, 감사(이름·메모 마스크, 가져오기 미기록, 정책 분기), 읽기 정책, 삭제 금지 트리거, 쓰기 grant.
 
+5-1 PR(행사 참가비)의 변이 64개는 모두 테스트가 잡았다. `event_fees`가 63개를 잡았고, anon 실행 권한 부여 1개는 `security_baseline §1`만 잡았다. 대상: 시드 표시·숨김 거부, 참가비 요청 검사(구분 4종)와 덮어쓰기, 참가자 추가·삭제, 납부 연결(작성자·상태·항목·금액·중복·전원 소속·합), `save_draft`·`submit_transaction` 재검사(하나만 맞아도 통과하는 변이 포함), 거래×참가자 unique, 감사 이름 제외, 읽기 정책·감사 분기, 보호 트리거, 쓰기 grant.
+
 조직 단위 잠금은 두 세션으로 따로 확인했다. 잠금을 빼면 두 번째 반영이 첫 반영으로 추가된 학생을 보지 못해 unknown 처리가 빠진다.
 
 `live_check.sql` 변이(로컬, 모두 해당 행이 false): anon 권한 부여, PUBLIC 권한 부여, ACL NULL인 새 함수, 기본 권한으로 생긴 새 public 함수, definer의 search_path 변경·제거, authenticated 권한 회수, 오버로드 추가, 인자 기본값 변경, 테이블 권한 PUBLIC 경유 부여(TRUNCATE)·뷰 anon 조회, 열 하나만 anon 조회 부여, Storage 정책 식 NULL·조건 부정 뒤집기·대상 역할에 anon 추가, 목록 밖 Storage 정책 추가, 한 표의 정책을 지우고 다른 표에 정책 추가, 업무 테이블에 쓰기 정책 추가, authenticated의 SELECT 회수, storage.objects RLS 끄기, 학생회비 항목 숨김·표시 해제. 확장 함수는 `ext=<이름>`으로 분류되어 나온다.
@@ -153,7 +168,7 @@
 1. 행을 읽는 헬퍼(`lock_*`)나 `can_write_year`를 먼저 부르고, `revoke all ... from public, anon` 뒤 `grant execute ... to authenticated`를 둔다. definer는 `set search_path = ''`.
 2. `verify/live_check.sql`의 `allow` 목록에 호출 계약 문자열을 넣는다.
 3. 조건마다 실패 경로 테스트를 쓰고, 그 조건을 지운 변이가 테스트를 실패시키는지 확인한다.
-4. `security_baseline §2`의 세션 없는 호출 표에 추가한다(지금 19개, 검사 개수 갱신).
+4. `security_baseline §2`의 세션 없는 호출 표에 추가한다(지금 22개, 검사 개수 갱신).
 5. 이 문서의 표를 갱신한다.
 
 ## 새 테이블을 추가할 때
