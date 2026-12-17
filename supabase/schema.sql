@@ -601,6 +601,7 @@ create table if not exists public.categories (
     hidden boolean not null default false,
     created_at timestamptz not null default now(),
     student_fee boolean not null default false,  -- the one income category student payments link to (step 3)
+    event_fee boolean not null default false,  -- the one income category event participants link to (step 5-1)
     unique (org_id, kind, name),
     unique (org_id, id)
 );
@@ -693,8 +694,8 @@ language sql
 security definer
 set search_path = ''
 as $$
-    insert into public.categories (org_id, kind, name, sort_order, student_fee)
-    select p_org, d.kind, d.name, d.sort_order, d.kind = 'income' and d.name = '학생회비'
+    insert into public.categories (org_id, kind, name, sort_order, student_fee, event_fee)
+    select p_org, d.kind, d.name, d.sort_order, d.kind = 'income' and d.name = '학생회비', d.kind = 'income' and d.name = '행사 참가비'
     from (values
         ('income', '학생회비', 1), ('income', '학교·학과 지원금', 2), ('income', '행사 참가비', 3),
         ('income', '후원·기타', 4),
@@ -1154,6 +1155,13 @@ begin
         )) then
             delete from public.student_payments where transaction_id = p_id and source = 'ledger';
         end if;
+        -- An event-fee link lasts only while the row stays a 참가비 deposit of the participant's event
+        delete from public.event_payments ep
+        where ep.transaction_id = p_id
+          and not (p_kind = 'income'
+                   and exists (select 1 from public.categories c where c.id = p_category_id and c.event_fee)
+                   and exists (select 1 from public.event_participants p
+                               where p.id = ep.participant_id and p.event_id = p_event_id));
     end if;
     return p_id;
 end;
@@ -1170,6 +1178,7 @@ declare
     v_tx public.transactions := private.lock_transaction(p_id);
     v_status text;
     v_linked bigint;
+    v_event_linked bigint;
 begin
     if v_tx.author_id <> auth.uid() or v_tx.status not in ('draft', 'rejected') then
         raise exception '작성자가 임시저장·반려 상태에서만 제출할 수 있습니다';
@@ -1185,6 +1194,22 @@ begin
         end if;
         if v_linked > v_tx.amount then
             raise exception '학생별 연결 금액의 합이 거래 금액보다 큽니다';
+        end if;
+    end if;
+    -- Links and amount are frozen from here to approval, so this check covers approval too
+    select sum(ep.amount) into v_event_linked from public.event_payments ep where ep.transaction_id = p_id;
+    if v_event_linked is not null then
+        if v_tx.kind <> 'income' or v_tx.action <> 'record' or not exists (
+            select 1 from public.categories c where c.id = v_tx.category_id and c.event_fee
+        ) or exists (
+            select 1 from public.event_payments ep
+            join public.event_participants p on p.id = ep.participant_id
+            where ep.transaction_id = p_id and p.event_id is distinct from v_tx.event_id
+        ) then
+            raise exception '행사 참가비 항목의 수입 거래에만, 그 행사의 참가자를 연결할 수 있습니다';
+        end if;
+        if v_event_linked > v_tx.amount then
+            raise exception '참가자별 연결 금액의 합이 거래 금액보다 큽니다';
         end if;
     end if;
     v_status := private.first_status(v_tx.fiscal_year_id, v_tx.author_id);
@@ -1567,7 +1592,8 @@ create table if not exists public.change_requests (
     fiscal_year_id bigint not null,
     kind text not null check (kind in ('category_add', 'category_hide', 'category_show', 'event_add', 'event_hide',
                                        'event_show', 'org_name', 'overdue_days', 'cabinet_name', 'cohort_fee',
-                                       'student_cohort', 'legacy_payments')),
+                                       'student_cohort', 'legacy_payments',
+                                         'event_fee')),
     payload jsonb not null default '{}',
     status text not null check (status in ('confirming', 'approving', 'approved', 'rejected', 'cancelled')),
     author_id uuid not null references auth.users(id),
@@ -1649,6 +1675,9 @@ begin
         -- Student payments can only be linked to deposits of this category
         if p_req.kind = 'category_hide' and v_fee then
             raise exception '학생회비 항목은 숨길 수 없습니다';
+        end if;
+        if p_req.kind = 'category_hide' and exists (select 1 from public.categories c where c.id = v_id and c.event_fee) then
+            raise exception '행사 참가비 항목은 숨길 수 없습니다';
         end if;
     when 'event_add' then
         if v_name = '' or char_length(v_name) > 30 then
@@ -1748,6 +1777,30 @@ begin
            <> jsonb_array_length(v_p->'rows') then
             raise exception '같은 학생이 목록에 두 번 있습니다';
         end if;
+    when 'event_fee' then
+        if exists (select 1 from jsonb_object_keys(v_p) k where k not in ('event_id', 'kind', 'amount')) then
+            raise exception '변경 요청에 필요 없는 값이 들어 있습니다';
+        end if;
+        if not exists (
+            select 1 from public.events e
+            where e.id = case when v_p->>'event_id' ~ '^[0-9]{1,18}$' then (v_p->>'event_id')::bigint end
+              and e.fiscal_year_id = p_req.fiscal_year_id and not e.hidden
+        ) then
+            raise exception '이 연도의 행사를 고르세요';
+        end if;
+        if coalesce(v_p->>'kind', '') not in ('student_paid', 'student_unpaid', 'faculty', 'external') then
+            raise exception '참가 대상(학생 납부·학생 미납·교수·외부)을 고르세요';
+        end if;
+        -- 0 = 면제
+        if not coalesce(case when v_p->>'amount' ~ '^[0-9]{1,9}$'
+                             then (v_p->>'amount')::bigint between 0 and 100000000 end, false) then
+            raise exception '참가비는 0원 이상 1억 원 이하의 정수로 적어 주세요';
+        end if;
+        if exists (select 1 from public.event_fees f
+                   where f.event_id = (v_p->>'event_id')::bigint and f.participant_kind = v_p->>'kind'
+                     and f.amount = (v_p->>'amount')::bigint) then
+            raise exception '지금과 같은 값입니다';
+        end if;
     else
         raise exception '알 수 없는 변경 요청입니다';
     end case;
@@ -1805,6 +1858,10 @@ begin
         insert into public.student_payments (org_id, student_id, source, amount, basis, request_id)
         select p_req.org_id, (e->>'student_id')::bigint, 'legacy', (e->>'amount')::bigint, e->>'basis', p_req.id
         from jsonb_array_elements(v_p->'rows') e;
+    when 'event_fee' then
+        insert into public.event_fees (org_id, fiscal_year_id, event_id, participant_kind, amount)
+        values (p_req.org_id, p_req.fiscal_year_id, (v_p->>'event_id')::bigint, v_p->>'kind', (v_p->>'amount')::bigint)
+        on conflict (event_id, participant_kind) do update set amount = excluded.amount, updated_at = now();
     end case;
 end;
 $$;
@@ -2904,3 +2961,311 @@ create policy "receipt_images_owner_delete"
         and (storage.foldername(name))[1] = (select auth.uid())::text
         and not private.is_attached_evidence(name)
     );
+
+-- Step 5-1: event participation fees (participants and whose fee a deposit is). Existing projects: run
+-- supabase/migrations/20261218_event_fees.sql once. Tests (local scratch cluster only): supabase/tests/event_fees_test.sql
+
+create unique index if not exists categories_one_event_fee on public.categories (org_id) where event_fee;
+
+create table if not exists public.event_fees (
+    id bigint generated always as identity primary key,
+    org_id bigint not null,
+    fiscal_year_id bigint not null,
+    event_id bigint not null,
+    participant_kind text not null check (participant_kind in ('student_paid', 'student_unpaid', 'faculty', 'external')),
+    amount bigint not null check (amount between 0 and 100000000),
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now(),
+    foreign key (org_id, fiscal_year_id) references public.fiscal_years(org_id, id),
+    foreign key (fiscal_year_id, event_id) references public.events(fiscal_year_id, id),
+    unique (event_id, participant_kind)
+);
+
+-- A student is picked from the roster (the name stays there); faculty and outsiders are known by name only
+create table if not exists public.event_participants (
+    id bigint generated always as identity primary key,
+    org_id bigint not null,
+    fiscal_year_id bigint not null,
+    event_id bigint not null,
+    kind text not null check (kind in ('student', 'faculty', 'external')),
+    student_id bigint,
+    name text check (btrim(name) <> '' and char_length(name) <= 50),
+    created_at timestamptz not null default now(),
+    foreign key (org_id, fiscal_year_id) references public.fiscal_years(org_id, id),
+    foreign key (fiscal_year_id, event_id) references public.events(fiscal_year_id, id),
+    foreign key (org_id, student_id) references public.students(org_id, id),
+    check (case when kind = 'student' then student_id is not null and name is null
+                else student_id is null and name is not null end),
+    unique (event_id, student_id)
+);
+create unique index if not exists event_participants_one_name
+    on public.event_participants (event_id, kind, name) where name is not null;
+
+-- Whose 참가비 a deposit is, and how much of it for each. The sum may not exceed the transaction's amount.
+create table if not exists public.event_payments (
+    id bigint generated always as identity primary key,
+    org_id bigint not null references public.organizations(id),
+    participant_id bigint not null references public.event_participants(id),
+    transaction_id bigint not null references public.transactions(id),
+    amount bigint not null check (amount between 1 and 100000000),
+    created_at timestamptz not null default now(),
+    unique (transaction_id, participant_id)
+);
+create index if not exists event_payments_participant on public.event_payments (participant_id);
+
+-- Participant names are personal data: the log never holds one
+create or replace function private.write_participant_audit()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+    if tg_op = 'DELETE' then
+        insert into public.audit_log (table_name, row_id, op, old_row, new_row, actor)
+        values (tg_table_name, old.id, tg_op, to_jsonb(old) - 'name', null, auth.uid());
+    else
+        insert into public.audit_log (table_name, row_id, op, old_row, new_row, actor)
+        values (tg_table_name, new.id, tg_op, null, to_jsonb(new) - 'name', auth.uid());
+    end if;
+    return null;
+end;
+$$;
+
+-- Participants and links are never changed, only removed; a link only while its transaction is not submitted
+create or replace function private.guard_event_payment()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+    if tg_op = 'UPDATE' or not exists (
+        select 1 from public.transactions t
+        where t.id = old.transaction_id and t.status in ('draft', 'rejected', 'cancelled')
+    ) then
+        raise exception '% 기록은 수정하거나 삭제할 수 없습니다', tg_table_name;
+    end if;
+    return old;
+end;
+$$;
+
+drop trigger if exists event_fees_audit on public.event_fees;
+create trigger event_fees_audit after insert or update on public.event_fees
+    for each row execute function private.write_audit_log();
+drop trigger if exists event_participants_audit on public.event_participants;
+create trigger event_participants_audit after insert or delete on public.event_participants
+    for each row execute function private.write_participant_audit();
+drop trigger if exists event_payments_audit on public.event_payments;
+create trigger event_payments_audit after insert or delete on public.event_payments
+    for each row execute function private.write_audit_log();
+drop trigger if exists event_fees_no_delete on public.event_fees;
+create trigger event_fees_no_delete before delete on public.event_fees
+    for each row execute function private.forbid_change();
+drop trigger if exists event_fees_no_truncate on public.event_fees;
+create trigger event_fees_no_truncate before truncate on public.event_fees
+    for each statement execute function private.forbid_change();
+drop trigger if exists event_participants_no_update on public.event_participants;
+create trigger event_participants_no_update before update on public.event_participants
+    for each row execute function private.forbid_change();
+drop trigger if exists event_participants_no_truncate on public.event_participants;
+create trigger event_participants_no_truncate before truncate on public.event_participants
+    for each statement execute function private.forbid_change();
+drop trigger if exists event_payments_guard on public.event_payments;
+create trigger event_payments_guard before update or delete on public.event_payments
+    for each row execute function private.guard_event_payment();
+drop trigger if exists event_payments_no_truncate on public.event_payments;
+create trigger event_payments_no_truncate before truncate on public.event_payments
+    for each statement execute function private.forbid_change();
+
+-- Register participants of an event (any officer of its open year). p_rows: [{kind: 'student', student_id} |
+-- {kind: 'faculty' | 'external', name}]. Someone already registered is skipped. Returns how many were added.
+create or replace function public.add_event_participants(p_event_id bigint, p_rows jsonb)
+returns integer
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_event public.events;
+    v_line bigint;
+    v_added integer;
+begin
+    select * into v_event from public.events e where e.id = p_event_id;
+    if not found or not private.can_write_year(v_event.fiscal_year_id) then
+        raise exception '행사 참가자를 고칠 권한이 없습니다';
+    end if;
+    if v_event.hidden then
+        raise exception '숨긴 행사에는 참가자를 넣을 수 없습니다';
+    end if;
+    if jsonb_typeof(p_rows) is distinct from 'array' or jsonb_array_length(p_rows) not between 1 and 500 then
+        raise exception '참가자는 한 번에 1~500명까지 넣을 수 있습니다';
+    end if;
+    -- Messages name the line, not the value: error text may reach server logs
+    select e.n into v_line from jsonb_array_elements(p_rows) with ordinality e(r, n)
+    where jsonb_typeof(e.r) <> 'object'
+       or coalesce(e.r->>'kind', '') not in ('student', 'faculty', 'external')
+       or case when e.r->>'kind' = 'student'
+               then not exists (
+                        select 1 from public.students s
+                        where s.id = case when e.r->>'student_id' ~ '^[0-9]{1,18}$' then (e.r->>'student_id')::bigint end
+                          and s.org_id = v_event.org_id)
+               else jsonb_typeof(e.r->'name') is distinct from 'string'
+                    or btrim(e.r->>'name', E' \t\r\n') = ''
+                    or char_length(btrim(e.r->>'name', E' \t\r\n')) > 50 end
+    order by e.n limit 1;
+    if found then
+        raise exception '%번째 줄의 참가자가 올바르지 않습니다(학생은 명단에서, 교수·외부는 1~50자 이름)', v_line;
+    end if;
+    insert into public.event_participants (org_id, fiscal_year_id, event_id, kind, student_id, name)
+    select v_event.org_id, v_event.fiscal_year_id, v_event.id, e.r->>'kind',
+           case when e.r->>'kind' = 'student' then (e.r->>'student_id')::bigint end,
+           case when e.r->>'kind' <> 'student' then btrim(e.r->>'name', E' \t\r\n') end
+    from jsonb_array_elements(p_rows) e(r)
+    on conflict do nothing;
+    get diagnostics v_added = row_count;
+    return v_added;
+end;
+$$;
+
+-- Remove a participant registered by mistake. Refused once a payment of theirs is linked to a live transaction.
+create or replace function public.remove_event_participant(p_id bigint)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_p public.event_participants;
+begin
+    -- The lock makes a concurrent set_event_payments (which share-locks the row) wait
+    select * into v_p from public.event_participants p where p.id = p_id for update;
+    if not found or not private.can_write_year(v_p.fiscal_year_id) then
+        raise exception '행사 참가자를 고칠 권한이 없습니다';
+    end if;
+    if exists (
+        select 1 from public.event_payments ep join public.transactions t on t.id = ep.transaction_id
+        where ep.participant_id = p_id and t.status <> 'cancelled'
+    ) then
+        raise exception '납부가 연결된 참가자는 뺄 수 없습니다';
+    end if;
+    delete from public.event_payments where participant_id = p_id;
+    delete from public.event_participants where id = p_id;
+end;
+$$;
+
+-- Split the caller's draft or rejected deposit among participants of its event: [{participant_id, amount}].
+-- Replaces the whole list; [] removes it. Same rules as set_payment_links.
+create or replace function public.set_event_payments(p_transaction_id bigint, p_links jsonb)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_tx public.transactions := private.lock_transaction(p_transaction_id);
+    v_links jsonb := p_links;
+    v_found bigint;
+begin
+    if v_tx.author_id is distinct from auth.uid() or v_tx.status not in ('draft', 'rejected') then
+        raise exception '작성자가 제출 전(임시저장·반려) 거래에만 참가자를 연결할 수 있습니다';
+    end if;
+    -- [] clears on purpose; a missing list never does
+    if jsonb_typeof(v_links) is distinct from 'array' or jsonb_array_length(v_links) > 100 then
+        raise exception '연결할 참가자는 100명까지입니다';
+    end if;
+    if jsonb_array_length(v_links) > 0 then
+        if v_tx.kind <> 'income' or v_tx.action <> 'record' or not exists (
+            select 1 from public.categories c where c.id = v_tx.category_id and c.event_fee
+        ) then
+            raise exception '행사 참가비 항목의 수입 거래에만 참가자를 연결할 수 있습니다';
+        end if;
+        if exists (
+            select 1 from jsonb_array_elements(v_links) e
+            where coalesce(e->>'participant_id', '') !~ '^[0-9]{1,18}$'
+               or not coalesce(case when e->>'amount' ~ '^[0-9]{1,9}$'
+                                    then (e->>'amount')::bigint between 1 and 100000000 end, false)
+        ) then
+            raise exception '참가자별 금액은 1원 이상 1억 원 이하의 정수로 적어 주세요';
+        end if;
+        if (select count(distinct (e->>'participant_id')::bigint) from jsonb_array_elements(v_links) e)
+           <> jsonb_array_length(v_links) then
+            raise exception '같은 참가자를 두 번 연결할 수 없습니다';
+        end if;
+        -- The share lock makes a concurrent remove_event_participant wait
+        perform 1 from public.event_participants p
+        where p.id in (select (e->>'participant_id')::bigint from jsonb_array_elements(v_links) e)
+          and p.org_id = v_tx.org_id and p.event_id = v_tx.event_id
+        for share;
+        get diagnostics v_found = row_count;
+        if v_found <> jsonb_array_length(v_links) then
+            raise exception '이 거래의 행사에 등록된 참가자를 고르세요';
+        end if;
+        if (select sum((e->>'amount')::bigint) from jsonb_array_elements(v_links) e) > v_tx.amount then
+            raise exception '참가자별 연결 금액의 합이 거래 금액보다 큽니다';
+        end if;
+    end if;
+    delete from public.event_payments where transaction_id = p_transaction_id;
+    insert into public.event_payments (org_id, participant_id, transaction_id, amount)
+    select v_tx.org_id, (e->>'participant_id')::bigint, p_transaction_id, (e->>'amount')::bigint
+    from jsonb_array_elements(v_links) e;
+end;
+$$;
+
+-- Tables: signed-in users only read; writes happen inside the RPCs above and approved change requests
+alter table public.event_fees enable row level security;
+alter table public.event_participants enable row level security;
+alter table public.event_payments enable row level security;
+
+revoke all on public.event_fees, public.event_participants, public.event_payments from anon;
+revoke insert, update, delete, truncate, references, trigger
+    on public.event_fees, public.event_participants, public.event_payments from authenticated;
+grant select on public.event_fees, public.event_participants, public.event_payments to authenticated;
+
+drop policy if exists "members_read_event_fees" on public.event_fees;
+create policy "members_read_event_fees"
+    on public.event_fees for select to authenticated
+    using ((select private.is_org_member(org_id)));
+drop policy if exists "roster_readers_read_event_participants" on public.event_participants;
+create policy "roster_readers_read_event_participants"
+    on public.event_participants for select to authenticated
+    using ((select private.can_read_roster(org_id)));
+-- A link of someone's unsubmitted draft stays hidden with that draft
+drop policy if exists "roster_readers_read_event_payments" on public.event_payments;
+create policy "roster_readers_read_event_payments"
+    on public.event_payments for select to authenticated
+    using ((select private.can_read_roster(org_id))
+           and exists (select 1 from public.transactions t where t.id = transaction_id));
+
+-- History follows the row it describes; removed participants and links are judged from the logged row itself
+drop policy if exists "readers_read_audit_log" on public.audit_log;
+create policy "readers_read_audit_log"
+    on public.audit_log for select to authenticated
+    using (case table_name
+               when 'transactions' then exists (select 1 from public.transactions t where t.id = row_id)
+               when 'categories' then exists (select 1 from public.categories c where c.id = row_id)
+               when 'events' then exists (select 1 from public.events e where e.id = row_id)
+               when 'students' then exists (select 1 from public.students s where s.id = row_id)
+               when 'cohort_fees' then exists (select 1 from public.cohort_fees f where f.id = row_id)
+               when 'student_payments' then
+                   private.can_read_roster((coalesce(new_row, old_row)->>'org_id')::bigint)
+                   and (coalesce(new_row, old_row)->>'transaction_id' is null
+                        or exists (select 1 from public.transactions t
+                                   where t.id = (coalesce(new_row, old_row)->>'transaction_id')::bigint))
+               when 'bank_rows' then private.can_read_roster((coalesce(new_row, old_row)->>'org_id')::bigint)
+               when 'event_fees' then exists (select 1 from public.event_fees f where f.id = row_id)
+               when 'event_participants' then private.can_read_roster((coalesce(new_row, old_row)->>'org_id')::bigint)
+               when 'event_payments' then
+                   private.can_read_roster((coalesce(new_row, old_row)->>'org_id')::bigint)
+                   and exists (select 1 from public.transactions t
+                               where t.id = (coalesce(new_row, old_row)->>'transaction_id')::bigint)
+               else false
+           end);
+
+revoke all on function private.write_participant_audit() from public, anon, authenticated;
+revoke all on function private.guard_event_payment() from public, anon, authenticated;
+revoke all on function public.add_event_participants(bigint, jsonb) from public, anon;
+revoke all on function public.remove_event_participant(bigint) from public, anon;
+revoke all on function public.set_event_payments(bigint, jsonb) from public, anon;
+grant execute on function public.add_event_participants(bigint, jsonb) to authenticated;
+grant execute on function public.remove_event_participant(bigint) to authenticated;
+grant execute on function public.set_event_payments(bigint, jsonb) to authenticated;
