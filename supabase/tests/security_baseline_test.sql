@@ -1,16 +1,16 @@
 -- Security baseline (step 2.5): what the per-RPC tests leave implicit.
 --   1. anon cannot run any function in public or private (actually invoked, not only the catalog check)
---   2. A signed-in role with no user (auth.uid() null) is refused by every write RPC (22), with arguments that would succeed
+--   2. A signed-in role with no user (auth.uid() null) is refused by every write RPC (25), with arguments that would succeed
 --      for the right officer, and nothing is written
 --   3. audit_log follows the source row: other organizations see none of it (transactions, categories, events), a
 --      draft's history stays the author's until submitted, then the year's officers read all of it (intended)
--- Run on a fresh scratch database after the stubs and the ledger migrations through 20261218, or after
+-- Run on a fresh scratch database after the stubs and the ledger migrations through 20261219, or after
 -- the stubs + schema.sql + 20261215_evidence_storage.sql:
 --   psql -v ON_ERROR_STOP=1 -f local_supabase_stubs.sql -f ../migrations/20261211_org_year_membership.sql \
 --        -f ../migrations/20261212_ledger_approval.sql -f ../migrations/20261213_change_requests.sql \
 --        -f ../migrations/20261214_category_reorder.sql -f ../migrations/20261215_evidence.sql \
 --        -f ../migrations/20261215_evidence_storage.sql -f ../migrations/20261216_students_fees.sql \
---        -f ../migrations/20261217_bank_rows.sql -f ../migrations/20261218_event_fees.sql -f security_baseline_test.sql
+--        -f ../migrations/20261217_bank_rows.sql -f ../migrations/20261218_event_fees.sql -f ../migrations/20261219_refund_engine.sql -f security_baseline_test.sql
 -- Same fixture as evidence_test.sql (dept-a 2026 open: 1 학회장, 2 총무, 3 부학회장; dept-b 2026 open: 4, 5, 7;
 -- 8 has no membership).
 \set ON_ERROR_STOP 1
@@ -155,7 +155,10 @@ create function pg_temp.footprint() returns text language sql security definer a
         (select string_agg(x::text, ',' order by x.id) from public.bank_rows x),
         (select string_agg(x::text, ',' order by x.id) from public.event_fees x),
         (select string_agg(x::text, ',' order by x.id) from public.event_participants x),
-        (select string_agg(x::text, ',' order by x.id) from public.event_payments x)))
+        (select string_agg(x::text, ',' order by x.id) from public.event_payments x),
+        (select string_agg(x::text, ',' order by x.id) from public.fee_policies x),
+        (select string_agg(x::text, ',' order by x.id) from public.student_refunds x),
+        (select string_agg(x::text, ',' order by x.id) from public.transaction_evidences x)))
 $$;
 
 -- 1. anon: every function in public and private is refused by the privilege check (trigger functions cannot be
@@ -180,7 +183,7 @@ begin
     perform pg_temp.check(n >= 42, format('anon tried every function (%s; 42 = the ledger migrations alone)', n));
 end $$;
 
--- 2. Signed-in role, no user: the 22 write RPCs, each with arguments that work for the right officer
+-- 2. Signed-in role, no user: the 25 write RPCs, each with arguments that work for the right officer
 do $$
 declare
     d bigint;
@@ -217,7 +220,16 @@ begin
     perform pg_temp.as_user(2);
     perform pg_temp.put('fee_deposit', public.save_draft(null, pg_temp.year_id('dept-a', 2026), null, 'income',
         pg_temp.cat('dept-a', 'income', '행사 참가비'), '2026-03-02', 1000, 's', '', '', false, pg_temp.get('event')));
+    -- a 환불 draft of 총무's with one extra document, for a student who has paid 5,000 in the past
+    perform pg_temp.put('refund', public.save_draft(null, pg_temp.year_id('dept-a', 2026), null, 'expense',
+        pg_temp.cat('dept-a', 'expense', '환불'), '2026-03-02', 1000, 's'));
     reset role;
+    insert into public.student_payments (org_id, student_id, source, amount, basis, request_id)
+    select org_id, pg_temp.get('student'), 'legacy', 5000, 'none', pg_temp.get('request')
+    from public.fiscal_years where id = pg_temp.year_id('dept-a', 2026);
+    insert into public.transaction_evidences (org_id, transaction_id, path, file_hash)
+    select org_id, id, pg_temp.path(2, 'extra.pdf'), 'h' from public.transactions where id = pg_temp.get('refund');
+    perform pg_temp.put('extra', (select max(id) from public.transaction_evidences));
 end $$;
 create temp table calls (who int, sql text, refused text);
 insert into calls
@@ -225,7 +237,8 @@ select v.who, v.sql, v.refused
 from (select pg_temp.year_id('dept-a', 2026) as y, pg_temp.cat('dept-a', 'expense', '식비') as food,
              pg_temp.get('draft') as d, pg_temp.get('waiting') as w, pg_temp.get('approved') as a,
              pg_temp.get('request') as r, pg_temp.get('deposit') as f, pg_temp.get('student') as st, pg_temp.get('bankrow') as br,
-             pg_temp.get('event') as ev, pg_temp.get('participant') as pt, pg_temp.get('fee_deposit') as ed) k
+             pg_temp.get('event') as ev, pg_temp.get('participant') as pt, pg_temp.get('fee_deposit') as ed,
+             pg_temp.get('refund') as rf, pg_temp.get('extra') as ex) k
 cross join lateral (values
     (2, format('select public.save_draft(null, %s, null, ''expense'', %s, ''2026-03-02'', 1, ''s'')', k.y, k.food),
         '이 연도 장부에 기록할 권한이 없습니다'),
@@ -267,15 +280,20 @@ cross join lateral (values
         '행사 참가자를 고칠 권한이 없습니다'),
     (3, format('select public.remove_event_participant(%s)', k.pt), '행사 참가자를 고칠 권한이 없습니다'),
     (2, format('select public.set_event_payments(%s, %L)', k.ed,
-               jsonb_build_array(jsonb_build_object('participant_id', k.pt, 'amount', 1000))), '거래를 찾을 수 없습니다')
+               jsonb_build_array(jsonb_build_object('participant_id', k.pt, 'amount', 1000))), '거래를 찾을 수 없습니다'),
+    (2, format('select public.set_refund_link(%s, %L)', k.rf, jsonb_build_object('student_id', k.st, 'reason', 'withdrawn',
+               'consumed_semesters', 1, 'deducted_items', '[]'::jsonb, 'applied_rate', 0.7, 'calculated_amount', 1000,
+               'applied_rule_snapshot', '{}'::jsonb)), '거래를 찾을 수 없습니다'),
+    (2, format('select public.add_transaction_evidence(%s, %L, ''h2'')', k.rf, pg_temp.path(2, 'more.pdf')), '거래를 찾을 수 없습니다'),
+    (2, format('select public.remove_transaction_evidence(%s)', k.ex), '거래를 찾을 수 없습니다')
 ) v(who, sql, refused);
 do $$
 declare
     c record;
     before text := pg_temp.footprint();
 begin
-    perform pg_temp.check((select count(distinct substring(sql from 'public\.([a-z_]+)\(')) from calls) = 22,
-                          'all 22 write RPCs are called');
+    perform pg_temp.check((select count(distinct substring(sql from 'public\.([a-z_]+)\(')) from calls) = 25,
+                          'all 25 write RPCs are called');
     for c in select * from calls loop
         perform pg_temp.no_session();
         perform pg_temp.fails(c.sql, 'P0001: ' || c.refused);
