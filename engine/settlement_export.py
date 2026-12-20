@@ -234,7 +234,7 @@ def build_settlement_report(
         event_summary=_event_summary(tx_rows),
         student_rows=students,
         cohort_summary=cohorts,
-        refund_rows=_refund_rows(roster, date_from, date_to) if internal and roster is not None else [],
+        refund_rows=_refund_rows(roster, {e["id"] for e in period}) if internal and roster is not None else [],
     )
 
 
@@ -337,7 +337,9 @@ def _items_text(items: Any) -> str:
     return ", ".join(parts)
 
 
-def _refund_rows(r: RosterInput, date_from: date, date_to: date) -> list[RefundRow]:
+def _refund_rows(r: RosterInput, period_ids: set[int]) -> list[RefundRow]:
+    """`period_ids`: the ledger rows of the period. A refund is in the period when its row is, not when its date is:
+    the refunds are read for the whole organisation, and a prior-year correction is counted as of the first day of the year."""
     who = {s["id"]: s for s in r.students}
     tx = {e["id"]: e for e in r.refund_entries}
     out: list[RefundRow] = []
@@ -361,7 +363,7 @@ def _refund_rows(r: RosterInput, date_from: date, date_to: date) -> list[RefundR
                 calculated_amount=f["calculated_amount"],
                 refunded_amount=t["amount"],
                 adjustment_reason=str(snap.get("reason") or "") if isinstance(snap, dict) else "",
-                in_period=date_from <= occurred <= date_to,
+                in_period=t["id"] in period_ids,
             )
         )
     return sorted(out, key=lambda x: (x.occurred_on, x.student_no))

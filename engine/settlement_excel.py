@@ -140,12 +140,13 @@ def _summary(book: xlsxwriter.Workbook, rep: SettlementReport, f: dict[str, Any]
         s.number(r, 4, sum(c.paid_up for c in priced) / target if target else None, f["pct"])
         for col, field in ((5, "paid_gross"), (6, "refunded"), (7, "net_paid"), (8, "outstanding")):
             s.number(r, col, sum(getattr(c, field) for c in rows), f["money"])
-        s.text(r, 9, "", f["text"])
+        unknown, owed = sum(c.unknown_count for c in rows), sum(c.unknown_outstanding for c in rows)
+        s.text(r, 9, f"{unknown}명 · {owed:,}원" if unknown else "", f["text"])
     s.ws.freeze_panes(1, 0)
 
 
 def _aggregate(book: xlsxwriter.Workbook, rep: SettlementReport, f: dict[str, Any]) -> None:
-    s = _Sheet(book, AGGREGATE, [24, 10, 16, 12, 4, 24, 16, 16, 16, 10])
+    s = _Sheet(book, AGGREGATE, [24, 10, 16, 16, 16])
     r = 0
     for kind in KIND_LABELS:
         s.text(r, 0, f"{KIND_LABELS[kind]} 항목별", f["section"])
@@ -165,14 +166,14 @@ def _aggregate(book: xlsxwriter.Workbook, rep: SettlementReport, f: dict[str, An
         r += 1
     s.text(r, 0, "행사별", f["section"])
     r += 1
-    _header(s, f, r, ["행사", "건수", "수입", "지출", "", "순액"])
+    _header(s, f, r, ["행사", "건수", "수입", "지출", "순액"])
     r += 1
     for e in rep.event_summary:
         s.text(r, 0, e.name, f["text"])
         s.number(r, 1, e.count, f["int"])
         s.number(r, 2, e.income, f["money"])
         s.number(r, 3, e.expense, f["money"])
-        s.number(r, 5, e.net, f["money"])
+        s.number(r, 4, e.net, f["money"])
         r += 1
     if not rep.event_summary:
         s.text(r, 0, "행사에 연결된 거래가 없습니다.", f["note"])

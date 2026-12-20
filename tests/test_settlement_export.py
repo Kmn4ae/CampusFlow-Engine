@@ -4,6 +4,7 @@ import itertools
 import re
 import unittest
 import zipfile
+import dataclasses
 from datetime import date
 from io import BytesIO
 from typing import Any
@@ -278,6 +279,21 @@ class FeeRulesTest(unittest.TestCase):
         self.assertEqual((x.items, x.adjustment_reason, x.in_period), ("과잠×1(50,000원)", "조정사유텍스트", False))
         self.assertTrue(build().refund_rows[0].in_period)
 
+    def test_a_refund_booked_as_a_prior_year_correction_is_in_the_period_it_is_counted_in(self) -> None:
+        # dated 2025-12-20 but counted as of the first day of 2026, like every other row of the period
+        fix = _e(17, "expense", 5000, "2025-12-20", 4, prior_year_correction=True, summary="정정 환불")
+        refund = {**ROSTER.refunds[0], "transaction_id": 17}
+        roster = dataclasses.replace(ROSTER, refunds=[refund], refund_entries=[{"id": 17, "amount": 5000, "occurred_on": "2025-12-20"}])
+        row = build(entries=[*ENTRIES, fix], roster=roster).refund_rows[0]
+        self.assertEqual((row.occurred_on, row.in_period), (date(2025, 12, 20), True))
+        self.assertFalse(build("internal", "2026-02-01", "2026-12-31", entries=[*ENTRIES, fix], roster=roster).refund_rows[0].in_period)
+
+    def test_a_refund_that_is_not_in_this_years_ledger_is_never_in_the_period(self) -> None:
+        # the refund rows are read for the whole organisation: another year's refund must not pass for this period by its date
+        refund = {**ROSTER.refunds[0], "transaction_id": 27}
+        roster = dataclasses.replace(ROSTER, refunds=[refund], refund_entries=[{"id": 27, "amount": 5000, "occurred_on": "2026-04-01"}])
+        self.assertFalse(build(roster=roster).refund_rows[0].in_period)
+
 
 class ExcelFileTest(unittest.TestCase):
     def test_the_renderer_writes_text_only_with_write_string(self) -> None:
@@ -306,6 +322,22 @@ class ExcelFileTest(unittest.TestCase):
         values = re.findall(r"<v>([^<]*)</v>", total)
         # 대상 2명(홍길동, 이영희) · 완납 1명 · 비율은 회비가 있는 2024 학번만(1/1) · 입금 300,000×2 + 레거시 1,000 · 환불 100,000 · 미수금 0
         self.assertEqual(values[:7], ["2", "1", "1", "601000", "100000", "501000", "0"])
+
+    def test_the_total_row_also_totals_the_unknown_status_column(self) -> None:
+        p = parts(render_settlement_excel(build("internal", "2026-01-01", "2026-02-28")))
+        strings = re.findall(r"<si><t[^>]*>([^<]*)</t></si>", p["xl/sharedStrings.xml"])
+        idx = strings.index("1명 · 300,000원")  # 박학생: status unknown, a 300,000 fee unpaid
+        total = re.search(rf't="s"><v>{strings.index("합계")}</v></c>(.*?)</row>', p["xl/worksheets/sheet1.xml"]).group(1)  # type: ignore[union-attr]
+        self.assertRegex(total, rf'r="J\d+"[^>]*t="s"><v>{idx}</v>')
+
+    def test_the_event_table_has_no_empty_column(self) -> None:
+        p = parts(render_settlement_excel(build()))
+        sheet = p["xl/worksheets/sheet2.xml"]
+        strings = re.findall(r"<si><t[^>]*>([^<]*)</t></si>", p["xl/sharedStrings.xml"])
+        self.assertRegex(sheet, rf'r="E\d+"[^>]*t="s"><v>{strings.index("순액")}</v>')  # 행사 · 건수 · 수입 · 지출 · 순액
+        self.assertRegex(sheet, r'r="E\d+"[^>]*><v>-30000</v>')  # MT: 30,000 spent
+        self.assertNotRegex(sheet, r'r="[F-J]\d+"')
+        self.assertEqual(max(int(m) for m in re.findall(r'<col [^>]*max="(\d+)"', sheet)), 5)  # widths for the five columns in use only
 
     def test_student_numbers_are_text_so_a_leading_zero_survives(self) -> None:
         p = parts(render_settlement_excel(build()))
