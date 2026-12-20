@@ -133,6 +133,22 @@ class BalanceTest(unittest.TestCase):
             balance += t.income - t.expense
             self.assertEqual(t.balance, balance)
 
+    def test_on_one_day_income_comes_before_expense_so_the_running_balance_does_not_dip(self) -> None:
+        # the expense (id 20) was entered first and is larger than the opening balance; the day's income (id 21) pays for it
+        day = [
+            _e(10, "carryover", 1000, "2026-01-01", None),
+            _e(20, "expense", 5000, "2026-04-02", 3),
+            _e(21, "income", 9000, "2026-04-02", 2),
+            _e(22, "expense", 100, "2026-04-02", 3),
+        ]
+        r = build("public", "2026-04-01", "2026-04-30", entries=day)
+        self.assertEqual([(t.id, t.balance) for t in r.transactions], [(21, 10000), (20, 5000), (22, 4900)])
+        self.assertEqual(r.closing_balance, 4900)  # only the order changed, not the sums
+
+    def test_rows_of_one_day_and_kind_are_ordered_by_id_whatever_order_they_arrive_in(self) -> None:
+        r = build("public", "2026-04-01", "2026-04-30", entries=[_e(1, "carryover", 1000, "2026-01-01", None), _e(9, "expense", 10, "2026-04-02", 3), _e(7, "expense", 20, "2026-04-02", 3)])
+        self.assertEqual([t.id for t in r.transactions], [7, 9])
+
     def test_a_period_outside_the_year_is_refused(self) -> None:
         with self.assertRaises(ValueError):
             build("public", "2025-12-31", "2026-02-01")
