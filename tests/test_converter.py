@@ -1,5 +1,6 @@
 from io import BytesIO
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -27,6 +28,32 @@ class TestConverter(unittest.TestCase):
         self.assertGreater(r, 200)
         self.assertLess(g, 60)
         self.assertLess(b, 60)
+
+    def test_pdf_bitmap_and_page_are_closed_even_when_the_copy_fails(self) -> None:
+        import pypdfium2 as pdfium
+
+        buf = BytesIO()
+        Image.new("RGB", (100, 100), color="white").save(buf, format="PDF")
+        closed: list[str] = []
+        real_bitmap_close, real_page_close = pdfium.PdfBitmap.close, pdfium.PdfPage.close
+
+        def bitmap_close(self):  # type: ignore[no-untyped-def]
+            closed.append("bitmap")
+            return real_bitmap_close(self)
+
+        def page_close(self):  # type: ignore[no-untyped-def]
+            closed.append("page")
+            return real_page_close(self)
+
+        with (
+            patch.object(pdfium.PdfBitmap, "close", bitmap_close),
+            patch.object(pdfium.PdfPage, "close", page_close),
+            patch("engine.converter._pil_to_bgr_array", side_effect=RuntimeError("boom")),
+        ):
+            with self.assertRaises(RuntimeError):
+                load_images(buf.getvalue())
+        self.assertIn("bitmap", closed)
+        self.assertIn("page", closed)
 
 
 if __name__ == "__main__":
