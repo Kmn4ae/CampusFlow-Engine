@@ -4,13 +4,16 @@
 --      for the right officer, and nothing is written
 --   3. audit_log follows the source row: other organizations see none of it (transactions, categories, events), a
 --      draft's history stays the author's until submitted, then the year's officers read all of it (intended)
+--   9. the set helpers behind the RLS policies (20261221) equal the scalar helpers for every user, and the guarded tables
+--      show the same rows as the old rules
 -- Run on a fresh scratch database after the stubs and the ledger migrations through 20261219, or after
 -- the stubs + schema.sql + 20261215_evidence_storage.sql:
 --   psql -v ON_ERROR_STOP=1 -f local_supabase_stubs.sql -f ../migrations/20261211_org_year_membership.sql \
 --        -f ../migrations/20261212_ledger_approval.sql -f ../migrations/20261213_change_requests.sql \
 --        -f ../migrations/20261214_category_reorder.sql -f ../migrations/20261215_evidence.sql \
 --        -f ../migrations/20261215_evidence_storage.sql -f ../migrations/20261216_students_fees.sql \
---        -f ../migrations/20261217_bank_rows.sql -f ../migrations/20261218_event_fees.sql -f ../migrations/20261219_refund_engine.sql -f security_baseline_test.sql
+--        -f ../migrations/20261217_bank_rows.sql -f ../migrations/20261218_event_fees.sql -f ../migrations/20261219_refund_engine.sql \
+--        -f ../migrations/20261220_pre_step6_hardening.sql -f ../migrations/20261221_rls_initplan_and_indexes.sql -f security_baseline_test.sql
 -- Same fixture as evidence_test.sql (dept-a 2026 open: 1 학회장, 2 총무, 3 부학회장; dept-b 2026 open: 4, 5, 7;
 -- 8 has no membership).
 \set ON_ERROR_STOP 1
@@ -405,6 +408,191 @@ begin
     perform pg_temp.fails(format('select public.cancel_transaction(%s)', pg_temp.get('approved')),
                           '%작성자가 승인 전에만 취소할 수 있습니다%');
     reset role;
+end $$;
+
+-- 9. 20261221: the argument-free set helpers behind the RLS policies are the SET form of the scalar helpers, and
+--    the policies that use them show the same rows as the scalar rule. Run last: it changes memberships and years.
+--    9a. anon is refused; a signed-in role without a user gets empty sets
+do $$
+declare
+    f text;
+begin
+    foreach f in array array['my_org_ids', 'my_readable_year_ids', 'my_roster_org_ids'] loop
+        reset role;
+        set local role anon;
+        perform pg_temp.fails(format('select * from private.%I()', f), '42501%');
+        perform pg_temp.no_session();
+        perform pg_temp.check((select count(*) from private.my_org_ids()) = 0, 'no session: my_org_ids is empty');
+        perform pg_temp.check((select count(*) from private.my_readable_year_ids()) = 0, 'no session: my_readable_year_ids is empty');
+        perform pg_temp.check((select count(*) from private.my_roster_org_ids()) = 0, 'no session: my_roster_org_ids is empty');
+    end loop;
+    reset role;
+end $$;
+
+--    9b. For every user (and nobody) each set equals {id : scalar helper(id)}; the scalar helpers are the oracle.
+--    Rows the policies guard are compared with the old rule written out again, per table.
+create function pg_temp.set_of(p_fn text) returns bigint[] language plpgsql as $$
+declare r bigint[];
+begin
+    execute format('select coalesce(array_agg(x order by x), ''{}'') from private.%I() x', p_fn) into r;
+    return r;
+end $$;
+create function pg_temp.truth(p_what text) returns bigint[] language plpgsql security definer as $$
+declare r bigint[];
+begin
+    execute case p_what
+        when 'orgs' then 'select coalesce(array_agg(o.id order by o.id), ''{}'') from public.organizations o where private.is_org_member(o.id)'
+        when 'years' then 'select coalesce(array_agg(y.id order by y.id), ''{}'') from public.fiscal_years y where private.can_read_year(y.id)'
+        when 'roster' then 'select coalesce(array_agg(o.id order by o.id), ''{}'') from public.organizations o where private.can_read_roster(o.id)'
+    end into r;
+    return r;
+end $$;
+-- the old policy rules, evaluated as the owner for the current JWT subject; one row per id they let through
+create function pg_temp.old_rule(p_table text) returns bigint[] language plpgsql security definer as $$
+declare r bigint[];
+begin
+    execute format('select coalesce(array_agg(id order by id), ''{}'') from %s', case p_table
+        when 'organizations' then 'public.organizations where private.is_org_member(id)'
+        when 'org_roles' then 'public.org_roles where private.is_org_member(org_id)'
+        when 'fiscal_years' then 'public.fiscal_years where private.can_read_year(id)'
+        when 'memberships' then 'public.memberships where private.can_read_year(fiscal_year_id)'
+        when 'categories' then 'public.categories where private.is_org_member(org_id)'
+        when 'transactions' then 'public.transactions where private.can_read_year(fiscal_year_id) and (submitted_at is not null or author_id = auth.uid())'
+        when 'events' then 'public.events where private.can_read_year(fiscal_year_id)'
+        when 'change_requests' then 'public.change_requests where private.can_read_year(fiscal_year_id) and (kind not in (''student_cohort'', ''legacy_payments'', ''student_entry_type'') or private.can_read_roster(org_id))'
+        when 'students' then 'public.students where private.can_read_roster(org_id)'
+        when 'cohort_fees' then 'public.cohort_fees where private.is_org_member(org_id)'
+    end) into r;
+    return r;
+end $$;
+create function pg_temp.visible(p_table text) returns bigint[] language plpgsql as $$
+declare r bigint[];
+begin
+    execute format('select coalesce(array_agg(id order by id), ''{}'') from public.%I', p_table) into r;
+    return r;
+end $$;
+
+-- rows in the tables the roster rules guard (owner insert; the write RPCs are tested elsewhere)
+insert into public.students (org_id, student_no, name, status, cohort)
+select o.id, '2026000001', '가나다', 'enrolled', 2026 from public.organizations o
+on conflict (org_id, student_no) do nothing;
+insert into public.cohort_fees (org_id, cohort, amount) select o.id, 2026, 100000 from public.organizations o
+on conflict (org_id, cohort) do nothing;
+
+create function pg_temp.compare_all(p_label text) returns void language plpgsql as $$
+declare
+    n int;
+    t text;
+begin
+    for n in 0..9 loop
+        if n = 0 then perform pg_temp.no_session(); else perform pg_temp.as_user(n); end if;
+        perform pg_temp.check(pg_temp.set_of('my_org_ids') = pg_temp.truth('orgs'), format('%s: my_org_ids = is_org_member (user %s)', p_label, n));
+        perform pg_temp.check(pg_temp.set_of('my_readable_year_ids') = pg_temp.truth('years'), format('%s: my_readable_year_ids = can_read_year (user %s)', p_label, n));
+        perform pg_temp.check(pg_temp.set_of('my_roster_org_ids') = pg_temp.truth('roster'), format('%s: my_roster_org_ids = can_read_roster (user %s)', p_label, n));
+        foreach t in array array['organizations', 'org_roles', 'fiscal_years', 'memberships', 'categories', 'transactions',
+                                 'events', 'change_requests', 'students', 'cohort_fees'] loop
+            perform pg_temp.check(pg_temp.visible(t) = pg_temp.old_rule(t), format('%s: %s shows what the old rule showed (user %s)', p_label, t, n));
+        end loop;
+    end loop;
+    reset role;
+end $$;
+select pg_temp.compare_all('fixture');
+
+-- Known answers, so the comparison cannot pass by both sides being empty
+do $$
+begin
+    perform pg_temp.as_user(6); -- 2027 (pending) officer of dept-a: reads 2025, 2026 and 2027, and the roster
+    perform pg_temp.check(cardinality(pg_temp.set_of('my_readable_year_ids')) = 3, '2027 officer reads three years');
+    perform pg_temp.check(cardinality(pg_temp.set_of('my_roster_org_ids')) = 1, '2027 (pending) officer reads the roster');
+    perform pg_temp.as_user(1); -- 2026 officer: not the pending 2027 year
+    perform pg_temp.check(cardinality(pg_temp.set_of('my_readable_year_ids')) = 2, '2026 officer reads 2025 and 2026 only');
+    perform pg_temp.as_user(8); -- no membership
+    perform pg_temp.check(cardinality(pg_temp.set_of('my_org_ids')) = 0, 'no membership: no organization');
+    reset role;
+end $$;
+
+-- A revoked officer, an officer of a closed year only, and an organization whose year was closed
+select pg_temp.revoke_member(6, '총무');
+select pg_temp.add_member('dept-a', 2025, '총무', 9);
+update public.fiscal_years set status = 'closed', closed_at = now()
+where org_id = (select id from public.organizations where slug = 'dept-c') and year = 2026;
+select pg_temp.compare_all('after changes');
+do $$
+begin
+    perform pg_temp.as_user(6); -- revoked: nothing
+    perform pg_temp.check(cardinality(pg_temp.set_of('my_org_ids')) = 0 and cardinality(pg_temp.set_of('my_readable_year_ids')) = 0,
+                          'a revoked officer reads nothing');
+    perform pg_temp.as_user(9); -- closed 2025 only: the organization and that year, no roster
+    perform pg_temp.check(cardinality(pg_temp.set_of('my_org_ids')) = 1 and cardinality(pg_temp.set_of('my_readable_year_ids')) = 1
+                          and cardinality(pg_temp.set_of('my_roster_org_ids')) = 0, 'closed-year officer: year yes, roster no');
+    perform pg_temp.as_user(5); -- dept-b open, dept-c closed: roster of dept-b only
+    perform pg_temp.check(cardinality(pg_temp.set_of('my_roster_org_ids')) = 1, 'closed organization drops out of the roster set');
+    reset role;
+end $$;
+
+--    9c. audit_log.transaction_id is set for the four link tables only, from the new row or else the old row
+do $$
+declare
+    first_id bigint := (select coalesce(max(id), 0) from public.audit_log);
+    r record;
+begin
+    begin
+        insert into public.audit_log (table_name, row_id, op, old_row, new_row) values
+            ('student_payments', 1, 'INSERT', null, '{"org_id": 1, "transaction_id": 41}'),
+            ('event_payments', 2, 'DELETE', '{"org_id": 1, "transaction_id": 42}', null),
+            ('student_refunds', 3, 'UPDATE', '{"transaction_id": 43}', '{"transaction_id": 44}'),
+            ('transaction_evidences', 4, 'INSERT', null, '{"transaction_id": 45}'),
+            ('student_payments', 5, 'INSERT', null, '{"org_id": 1}'),
+            ('transactions', 6, 'UPDATE', null, '{"transaction_id": 46}'),
+            ('bank_rows', 7, 'INSERT', null, '{"transaction_id": 47}');
+        for r in select row_id, transaction_id from public.audit_log where id > first_id loop
+            perform pg_temp.check(r.transaction_id is not distinct from case r.row_id when 1 then 41 when 2 then 42 when 3 then 44 when 4 then 45 end,
+                                  format('audit_log.transaction_id of row %s is %s', r.row_id, r.transaction_id));
+        end loop;
+        perform pg_temp.check((select count(*) from public.audit_log where id > first_id) = 7, 'seven rows were logged');
+        raise exception 'undo';
+    exception when others then
+        if sqlerrm <> 'undo' then raise; end if;
+    end;
+end $$;
+
+--    9d. The four link tables' history follows the transaction it hangs on: a roster officer who is not the author does not
+--        read the history of an unsubmitted draft's links, and reads it once the draft is submitted (as for the transaction)
+do $$
+declare
+    first_id bigint := (select coalesce(max(id), 0) from public.audit_log);
+    org bigint := (select id from public.organizations where slug = 'dept-a');
+    draft bigint := pg_temp.get('draft');       -- user 2's draft, never submitted
+    sent bigint := pg_temp.get('waiting');      -- submitted
+    tn text;
+    n int;
+begin
+    begin
+        foreach tn in array array['student_payments', 'event_payments', 'student_refunds', 'transaction_evidences'] loop
+            insert into public.audit_log (table_name, row_id, op, new_row)
+            values (tn, 900, 'INSERT', jsonb_build_object('org_id', org, 'transaction_id', draft)),
+                   (tn, 901, 'INSERT', jsonb_build_object('org_id', org, 'transaction_id', sent));
+        end loop;
+        perform pg_temp.as_user(3); -- roster officer of the year, not the author
+        n := (select count(*) from public.audit_log where id > first_id and row_id = 900);
+        perform pg_temp.check(n = 0, format('another officer reads %s link logs of an unsubmitted draft', n));
+        n := (select count(*) from public.audit_log where id > first_id and row_id = 901);
+        perform pg_temp.check(n = 4, format('a submitted transaction''s link logs are read (%s of 4)', n));
+        perform pg_temp.as_user(2); -- the author
+        n := (select count(*) from public.audit_log where id > first_id and row_id = 900);
+        perform pg_temp.check(n = 4, format('the author reads the logs of their own draft (%s of 4)', n));
+        perform pg_temp.as_user(4); -- another organization
+        n := (select count(*) from public.audit_log where id > first_id and row_id in (900, 901));
+        perform pg_temp.check(n = 0, 'another organization reads none of them');
+        perform pg_temp.as_user(9); -- closed-year officer: not on the roster
+        n := (select count(*) from public.audit_log where id > first_id and row_id in (900, 901));
+        perform pg_temp.check(n = 0, 'an officer of a closed year only does not read the link logs');
+        reset role;
+        raise exception 'undo';
+    exception when others then
+        if sqlerrm <> 'undo' then raise; end if;
+        reset role;
+    end;
 end $$;
 
 select 'security_baseline_test: all checks passed' as result;

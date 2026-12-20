@@ -14,8 +14,8 @@
 --   같은 뜻인데 표기만 다르면 storage_ok를 그 표기로 고치는 PR을, 뜻이 다르면 정책을 고치는 마이그레이션을 연다.
 --   라이브 보안 확인 완료 = 이 파일 통과, 또는 실패 행이 모두 위 절차로 분류·처리됨.
 --
--- 측정 기준(20261220 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
---   public·private 함수 71개(public 31, private 40), security definer 58개, authenticated 실행 43개, anon 실행 0개,
+-- 측정 기준(20261221 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
+--   public·private 함수 74개(public 31, private 43), security definer 61개, authenticated 실행 46개, anon 실행 0개,
 --   PUBLIC 실행 0개. 숫자는 function_counts 행이 매번 다시 센다. (20261215까지: 42·35·30, 라이브 2026-12-13 일치)
 -- 새 함수를 추가하면 같은 PR에서 이 목록 + 실패 경로 테스트 + 변이 테스트를 함께 갱신한다(supabase/SECURITY.md).
 
@@ -30,7 +30,8 @@ with t(name) as (values ('organizations'),('org_roles'),('fiscal_years'),('membe
                         ('fee_policies'),('student_refunds'),('transaction_evidences')),
 -- authenticated가 실행해도 되는 함수 전체 = 호출 계약(인자 이름·기본값·반환형 포함).
 -- public: 쓰기 RPC(definer) 25개 + 읽기 RPC(invoker) 4개 + 영수증 RPC(invoker) 2개.
--- private: RLS·Storage 정책과 allowed_actions(invoker)가 호출자 권한으로 부르는 헬퍼 12개(Data API 비노출 스키마).
+-- private: RLS·Storage 정책과 allowed_actions(invoker)가 호출자 권한으로 부르는 헬퍼 15개(Data API 비노출 스키마).
+--   그중 `my_*_ids()` 3개는 인자 없는 집합 헬퍼다(RLS가 `col in (select ...)`로 한 번만 평가).
 allow(sig) as (values
   ('private.caller_step(p_tx public.transactions) returns text'),
   ('private.can_read_evidence(p_name text) returns boolean'),
@@ -42,6 +43,9 @@ allow(sig) as (values
   ('private.has_open_revision(p_id bigint) returns boolean'),
   ('private.is_attached_evidence(p_name text) returns boolean'),
   ('private.is_org_member(p_org bigint) returns boolean'),
+  ('private.my_org_ids() returns SETOF bigint'),
+  ('private.my_readable_year_ids() returns SETOF bigint'),
+  ('private.my_roster_org_ids() returns SETOF bigint'),
   ('private.shares_org_with(p_user uuid) returns boolean'),
   ('private.sign_outcome(p_tx public.transactions, p_step text) returns text'),
   ('public.add_event_participants(p_event_id bigint, p_rows jsonb) returns integer'),

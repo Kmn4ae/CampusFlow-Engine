@@ -99,9 +99,10 @@
 
 ## 읽기 RPC와 헬퍼 (authenticated 실행)
 - public invoker 6개: `allowed_actions`·`my_inbox`·`request_actions`·`my_request_inbox`(호출자의 RLS로 읽음)와 영수증 RPC `save_receipt_with_items`·`update_receipt_with_items`(소유자 RLS).
-- private 헬퍼 12개(정책·Storage 정책·`allowed_actions`가 부름): `is_org_member`·`can_read_year`·`shares_org_with`·`can_write_year`·`flow_step`·`caller_step`·`can_revise`·`has_open_revision`·`sign_outcome`·`can_read_evidence`·`is_attached_evidence`·`can_read_roster`.
-  - 모두 결과는 boolean이나 단계 이름뿐이다. 호출자 자신의 권한만 판정하며, 행 내용을 돌려주지 않는다.
-- 운영자용·내부용 private 함수 26개는 authenticated도 실행하지 못한다. `seed_default_categories`, 잠금·적용 헬퍼, 트리거 함수 등이 여기에 해당한다.
+- private 헬퍼 15개(정책·Storage 정책·`allowed_actions`가 부름): `is_org_member`·`can_read_year`·`shares_org_with`·`can_write_year`·`flow_step`·`caller_step`·`can_revise`·`has_open_revision`·`sign_outcome`·`can_read_evidence`·`is_attached_evidence`·`can_read_roster`와 인자 없는 집합 헬퍼 `my_org_ids`·`my_readable_year_ids`·`my_roster_org_ids`(20261221).
+  - 결과는 boolean·단계 이름, 또는 호출자 자신이 읽을 수 있는 조직·연도 번호 집합뿐이다. 호출자 자신의 권한만 판정하며, 행 내용을 돌려주지 않는다.
+  - **집합 헬퍼 3개는 정책 전용이다.** 정책이 `col in (select private.my_*_ids())`로 쓰면 행마다 `security definer` 함수를 부르지 않고 문장당 한 번만 계산한다(InitPlan). 각각 같은 이름의 스칼라 헬퍼의 집합 형태이고(`my_org_ids` = `is_org_member`, `my_readable_year_ids` = `can_read_year`, `my_roster_org_ids` = `can_read_roster`) 접근 범위는 같다: `security_baseline §9`가 모든 사용자에 대해 두 형태가 같음을 확인한다. 쓰기 RPC·Storage 정책·`shares_org_with`는 스칼라 헬퍼를 그대로 부른다.
+- 운영자용·내부용 private 함수 28개는 authenticated도 실행하지 못한다. `seed_default_categories`, 잠금·적용 헬퍼, 트리거 함수 등이 여기에 해당한다.
 - 정확한 호출 계약(인자 이름·기본값·반환형)은 `verify/live_check.sql`의 `allow` 목록이 원본이다.
 
 ## 학생 명단 읽기 범위 (3계단)
@@ -137,6 +138,7 @@
 - 감사 로그에는 계산 기록의 `reason`(조정 사유 자유 입력)과 추가 증빙의 `label`을 남기지 않는다: `refund_engine §9`.
 
 ## 감사 로그(`audit_log`) 읽기 범위
+- `audit_log.transaction_id`(20261221)는 `student_payments`·`event_payments`·`student_refunds`·`transaction_evidences` 행의 거래 번호를 새 행(없으면 옛 행)에서 읽는 **생성 열**이다. 이 로그는 수정할 수 없어서 UPDATE 백필 대신 생성 열을 쓴다. 읽기 정책은 이 열로 거래를 `exists` 확인하고(값이 없는 과거 납부 로그는 예전처럼 거래 없이 허용), 인덱스 `audit_log_transaction_id`가 거래별 연결 이력 조회를 받친다. 정책의 조직 판정은 기록된 행의 `org_id`를 `my_roster_org_ids()`와 비교한다. 의미는 20261219와 같다.
 - 정책은 원본 행을 `exists`로 다시 읽는다. 그래서 원본 표의 RLS를 그대로 따른다(`transactions`·`categories`·`events`·`students`·`cohort_fees`·`event_fees`·`fee_policies`, `bank_rows`는 명단 열람 범위, 그 밖은 false).
   - `student_payments`는 초안 연결이 지워질 수 있어서, 기록된 행 자체의 조직·거래로 판정한다(`can_read_roster` + 거래 `exists`).
   - `student_refunds`·`transaction_evidences`도 `event_payments`처럼 기록된 행의 조직·거래로 판정한다(`can_read_roster` + 거래 `exists`).
