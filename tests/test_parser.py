@@ -1209,6 +1209,41 @@ class TestReceiptFormatGate(unittest.TestCase):
         assert r_tax.validation is not None
         self.assertTrue(r_tax.validation.tax_consistent)
 
+    def test_inline_merchant_label_and_meta_trim(self) -> None:
+        tail = ["220-81-62517", "커피 1 5,000", "합계 5,000", "승인번호 30012345"]
+        cases = [
+            (["배경텍스트", "잡음 상호:샘플카페 중앙점 220-81-62517 TEL) 02-1234-5678"], "샘플카페 중앙점"),
+            (["상호:샘플카페 중앙점 220-81-62517 TEL) 02-1234-5678 션"], "샘플카페 중앙점"),
+            (["상호:샘플카페 TEL) 02-1234-5678 션"], "샘플카페"),
+        ]
+        for head, expected in cases:
+            with self.subTest(head=head):
+                self.assertEqual(self._parse(head + tail).merchant_name, expected)
+        # Without a colon, mid-line label words must not hijack the merchant name
+        r_no_colon = self._parse(["샘플상점", "이용 안내 상호 협력"] + tail)
+        self.assertEqual(r_no_colon.merchant_name, "샘플상점")
+
+    def test_trailing_stray_hangul_noise_after_consistent_item_columns(self) -> None:
+        r = self._parse(
+            [
+                "샘플문구",
+                "220-81-62517",
+                "파일(B6) 3,000 1 3,000 운",
+                "용지 2,000 2,000",
+                "합계 5,000",
+                "승인번호 12345678",
+            ]
+        )
+        self.assertEqual([(it.name, it.quantity, it.amount) for it in r.items], [("파일(B6)", 1, 3000), ("용지", 1, 2000)])
+        assert r.validation is not None
+        self.assertTrue(r.validation.is_balanced)
+
+        # Inconsistent 3 numbers or unit suffix char must not be stripped blindly
+        r_bad = self._parse(["샘플문구", "220-81-62517", "파일(B6) 3,000 2 5,000 운", "합계 5,000"])
+        self.assertEqual(r_bad.items, [])
+        r_unit = self._parse(["샘플문구", "220-81-62517", "파일(B6) 3,000 1 3,000 개", "합계 3,000"])
+        self.assertEqual(r_unit.items, [])
+
 
 class TestTwoNumberColumns(unittest.TestCase):
     def test_equal_pair_is_one_unit_not_n_units_of_one_won(self) -> None:
