@@ -1,7 +1,6 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
-import mimetypes
 import os
 from pathlib import Path
 import re
@@ -894,8 +893,8 @@ class SupabaseStorageStore:
         ext = Path(filename).suffix.lower() if filename else ""
         if ext in _MIME_BY_EXT:
             return ext, _MIME_BY_EXT[ext]
-        guessed, _ = mimetypes.guess_type(filename or "")
-        return (ext or ".bin"), (guessed or "application/octet-stream")
+        # Anything else (".html", ".jpg?x=1", client-chosen names) is stored as opaque bytes: the extension ends up in the object path
+        return ".bin", "application/octet-stream"
 
     @classmethod
     def build_object_path(
@@ -967,6 +966,9 @@ class SupabaseStorageStore:
         """Generate a temporary signed URL to view a private receipt image."""
         target_bucket = bucket or self.bucket
         clean_path = object_path.lstrip("/")
+        # The path is spliced into a URL: a stored value must not climb out of the bucket or add a query/fragment
+        if ".." in clean_path.split("/") or any(c in clean_path for c in "?#\\"):
+            raise ValueError("Unsafe storage path.")
         resp = self._client.post(
             f"/object/sign/{target_bucket}/{clean_path}",
             json={"expiresIn": int(expires_in)},

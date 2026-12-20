@@ -74,8 +74,8 @@ async def batch_receipts(
                 continue
             receipt_id = None
             val = receipt.validation
-            if auto_save and not (val is not None and val.is_balanced and val.format_status != "reject"):
-                # Same rule as batch ingest: only balanced, non-rejected receipts are saved unreviewed
+            if auto_save and not (val is not None and val.is_balanced and val.format_status == "pass"):
+                # Only balanced receipts that pass the format check are saved unreviewed; "review" ones need a person's look first
                 outcomes.append(BatchFileOutcome(filename=name, status="skipped", receipt=out))
                 continue
             if auto_save:
@@ -184,7 +184,10 @@ def get_receipt_image_url(
     row = stores.receipts.get_receipt_with_items(receipt_id)
     if row is None or not row.get("image_path"):
         raise HTTPException(404, "Receipt image not found.")
-    url = stores.storage.create_signed_url(row["image_path"], expires_in=SIGNED_URL_TTL)
+    try:
+        url = stores.storage.create_signed_url(row["image_path"], expires_in=SIGNED_URL_TTL)
+    except ValueError:  # a stored path that leaves the receipt folder
+        raise HTTPException(404, "Receipt image not found.") from None
     return {"url": url, "expires_in": SIGNED_URL_TTL}
 
 

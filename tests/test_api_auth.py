@@ -66,6 +66,13 @@ class GetCurrentUserTests(unittest.TestCase):
             self.assertEqual(resp.headers["WWW-Authenticate"], "Bearer")
         self.assertEqual(seen, [])
 
+    def test_non_ascii_token_is_401_without_upstream_call(self) -> None:
+        client, seen = _app(lambda r: httpx.Response(200, json={"id": "u-1"}))
+        # a raw non-ASCII header value (httpx's test client would refuse to send str, so use bytes)
+        resp = client.get("/me", headers=[(b"Authorization", "Bearer 토큰".encode("utf-8"))])
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(seen, [])
+
     def test_upstream_failure_503(self) -> None:
         client, _ = _app(lambda r: httpx.Response(502))
         self.assertEqual(client.get("/me", headers={"Authorization": "Bearer t"}).status_code, 503)
