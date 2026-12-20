@@ -189,7 +189,12 @@ def build_settlement_report(
     sign = lambda e: e["amount"] if e["kind"] == "income" else -e["amount"]  # noqa: E731
     opening = carry + sum(sign(e) for e in rows if eff(e) < date_from)
     closing = carry + sum(sign(e) for e in rows if eff(e) <= date_to)  # its own sum: opening + period must meet it
-    period = sorted((e for e in rows if date_from <= eff(e) <= date_to), key=lambda e: (_d(e["occurred_on"]), e["id"]))
+    # Same day: income first, then id, so the running balance never dips for an expense entered before that day's income
+    # (the Web report, src/lib/settlement.ts, sorts the same way: keep the two in step)
+    period = sorted(
+        (e for e in rows if date_from <= eff(e) <= date_to),
+        key=lambda e: (_d(e["occurred_on"]), e["kind"] != "income", e["id"]),
+    )
 
     tx_rows: list[TxRow] = []
     running = opening
