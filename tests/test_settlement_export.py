@@ -298,6 +298,15 @@ class ExcelFileTest(unittest.TestCase):
         self.assertRegex(fees, r'<c r="G\d+" s="\d+"><v>300000</v>')  # 입금액
         self.assertRegex(fees, r'<c r="H\d+" s="\d+"><v>100000</v>')  # 환불액
 
+    def test_the_fee_tables_say_they_are_as_of_export_time_and_have_a_total_row(self) -> None:
+        p = parts(render_settlement_excel(build("internal", "2026-01-01", "2026-02-28")))
+        self.assertEqual(p["xl/sharedStrings.xml"].count("출력 시점"), 2)  # the summary and the fee sheet
+        strings = re.findall(r"<si><t[^>]*>([^<]*)</t></si>", p["xl/sharedStrings.xml"])
+        total = re.search(rf't="s"><v>{strings.index("합계")}</v></c>(.*?)</row>', p["xl/worksheets/sheet1.xml"]).group(1)  # type: ignore[union-attr]
+        values = re.findall(r"<v>([^<]*)</v>", total)
+        # 대상 2명(홍길동, 이영희) · 완납 1명 · 비율은 회비가 있는 2024 학번만(1/1) · 입금 300,000×2 + 레거시 1,000 · 환불 100,000 · 미수금 0
+        self.assertEqual(values[:7], ["2", "1", "1", "601000", "100000", "501000", "0"])
+
     def test_student_numbers_are_text_so_a_leading_zero_survives(self) -> None:
         p = parts(render_settlement_excel(build()))
         idx = re.findall(r"<si><t[^>]*>([^<]*)</t></si>", p["xl/sharedStrings.xml"]).index("00123456")
@@ -474,7 +483,7 @@ class ApiTest(unittest.TestCase):
         p = parts(r.content)
         self.assertEqual(len(sheet_names(p)), 5)
         self.assertIn("김철수", p["xl/sharedStrings.xml"])
-        self.assertEqual(p["xl/worksheets/sheet4.xml"].count("<row "), 1 + 4)  # header + the four students
+        self.assertEqual(p["xl/worksheets/sheet4.xml"].count("<row "), 2 + 4)  # note + header + the four students
         self.assertEqual(p["xl/worksheets/sheet5.xml"].count("<row "), 1 + 1)  # header + the one approved refund
         self.assertIn("<v>200000</v>", p["xl/worksheets/sheet4.xml"])  # net paid of the refunded student
 

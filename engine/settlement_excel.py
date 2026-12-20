@@ -113,7 +113,8 @@ def _summary(book: xlsxwriter.Workbook, rep: SettlementReport, f: dict[str, Any]
         r += 1
         s.text(r, 0, "학번별 납부·환불 현황", f["section"])
         s.text(r + 1, 0, "금액은 학적과 무관한 전체 합계, 미수금·완납률은 재학·휴학 학생만 계산합니다.", f["note"])
-        r += 2
+        s.text(r + 2, 0, "납부·환불 현황은 결산 기간이 아니라 출력 시점까지 승인된 입금·환불 기준입니다(위 잔액은 결산 기간 끝까지).", f["note"])
+        r += 3
         names = ["학번(입학년도)", "기준 회비", "대상 인원", "완납 인원", "완납률", "총 입금액", "총 환불액", "순수납액", "미수금", "상태 확인 필요 인원·미수금"]
         _header(s, f, r, names)
         r += 1
@@ -129,6 +130,17 @@ def _summary(book: xlsxwriter.Workbook, rep: SettlementReport, f: dict[str, Any]
             s.number(r, 8, c.outstanding, f["money"])
             s.text(r, 9, f"{c.unknown_count}명 · {c.unknown_outstanding:,}원" if c.unknown_count else "", f["text"])
             r += 1
+        rows = rep.cohort_summary
+        priced = [c for c in rows if c.due is not None]  # a cohort without a fee has no rate: it stays out of the total's rate
+        target = sum(c.target for c in priced)
+        s.text(r, 0, "합계", f["label"])
+        s.number(r, 1, None, f["money"])
+        s.number(r, 2, sum(c.target for c in rows), f["int"])
+        s.number(r, 3, sum(c.paid_up for c in rows), f["int"])
+        s.number(r, 4, sum(c.paid_up for c in priced) / target if target else None, f["pct"])
+        for col, field in ((5, "paid_gross"), (6, "refunded"), (7, "net_paid"), (8, "outstanding")):
+            s.number(r, col, sum(getattr(c, field) for c in rows), f["money"])
+        s.text(r, 9, "", f["text"])
     s.ws.freeze_panes(1, 0)
 
 
@@ -191,9 +203,10 @@ def _ledger(book: xlsxwriter.Workbook, rep: SettlementReport, f: dict[str, Any])
 def _fees(book: xlsxwriter.Workbook, rep: SettlementReport, f: dict[str, Any]) -> None:
     s = _Sheet(book, FEES, [14, 12, 8, 14, 10, 16, 14, 14, 14, 14, 14])
     names = ["학번", "이름", "입학구분", "학적", "기준연도", "기준회비", "입금액", "환불액", "순납부액", "미수금", "상태"]
-    _header(s, f, 0, names)
-    s.ws.freeze_panes(1, 2)
-    for i, st in enumerate(rep.student_rows, start=1):
+    s.text(0, 0, "출력 시점까지 승인된 입금·환불 기준입니다(결산 기간으로 자르지 않습니다).", f["note"])
+    _header(s, f, 1, names)
+    s.ws.freeze_panes(2, 2)
+    for i, st in enumerate(rep.student_rows, start=2):
         key = "refunded" if st.refunded > 0 else st.state
         text, money = f["state_text"][key], f["state_money"][key]
         s.text(i, 0, st.student_no, text)  # a student number may start with 0: text, never a number
@@ -207,7 +220,7 @@ def _fees(book: xlsxwriter.Workbook, rep: SettlementReport, f: dict[str, Any]) -
         s.number(i, 8, st.net_paid, money)
         s.number(i, 9, st.outstanding, money)
         s.text(i, 10, PAY_STATE_LABELS[st.state], text)
-    s.ws.autofilter(0, 0, max(len(rep.student_rows), 1), len(names) - 1)
+    s.ws.autofilter(1, 0, 1 + max(len(rep.student_rows), 1), len(names) - 1)
 
 
 def _refunds(book: xlsxwriter.Workbook, rep: SettlementReport, f: dict[str, Any]) -> None:
