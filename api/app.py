@@ -18,6 +18,7 @@ from .auth import ApiSettings, new_http_client
 from .bank import router as bank_router
 from .routes import router
 from .service import MAX_PARALLEL_JPEG
+from .settlement import router as settlement_router
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,7 @@ if _origins:
     )
 app.include_router(router)
 app.include_router(bank_router)
+app.include_router(settlement_router)
 
 
 @app.exception_handler(httpx.HTTPStatusError)
