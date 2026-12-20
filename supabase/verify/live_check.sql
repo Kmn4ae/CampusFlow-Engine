@@ -15,7 +15,7 @@
 --   라이브 보안 확인 완료 = 이 파일 통과, 또는 실패 행이 모두 위 절차로 분류·처리됨.
 --
 -- 측정 기준(20261218 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
---   public·private 함수 57개(public 28, private 29), security definer 48개, authenticated 실행 40개, anon 실행 0개,
+--   public·private 함수 69개(public 31, private 38), security definer 56개, authenticated 실행 43개, anon 실행 0개,
 --   PUBLIC 실행 0개. 숫자는 function_counts 행이 매번 다시 센다. (20261215까지: 42·35·30, 라이브 2026-12-13 일치)
 -- 새 함수를 추가하면 같은 PR에서 이 목록 + 실패 경로 테스트 + 변이 테스트를 함께 갱신한다(supabase/SECURITY.md).
 
@@ -26,9 +26,10 @@ with t(name) as (values ('organizations'),('org_roles'),('fiscal_years'),('membe
                         ('categories'),('transactions'),('transaction_signoffs'),('officer_warnings'),('audit_log'),
                         ('events'),('change_requests'),('request_signoffs'),
                         ('students'),('cohort_fees'),('student_payments'),('bank_rows'),
-                        ('event_fees'),('event_participants'),('event_payments')),
+                        ('event_fees'),('event_participants'),('event_payments'),
+                        ('fee_policies'),('student_refunds'),('transaction_evidences')),
 -- authenticated가 실행해도 되는 함수 전체 = 호출 계약(인자 이름·기본값·반환형 포함).
--- public: 쓰기 RPC(definer) 22개 + 읽기 RPC(invoker) 4개 + 영수증 RPC(invoker) 2개.
+-- public: 쓰기 RPC(definer) 25개 + 읽기 RPC(invoker) 4개 + 영수증 RPC(invoker) 2개.
 -- private: RLS·Storage 정책과 allowed_actions(invoker)가 호출자 권한으로 부르는 헬퍼 12개(Data API 비노출 스키마).
 allow(sig) as (values
   ('private.caller_step(p_tx public.transactions) returns text'),
@@ -44,6 +45,7 @@ allow(sig) as (values
   ('private.shares_org_with(p_user uuid) returns boolean'),
   ('private.sign_outcome(p_tx public.transactions, p_step text) returns text'),
   ('public.add_event_participants(p_event_id bigint, p_rows jsonb) returns integer'),
+  ('public.add_transaction_evidence(p_transaction_id bigint, p_path text, p_hash text, p_label text DEFAULT ''''::text) returns bigint'),
   ('public.allowed_actions(p_id bigint) returns text[]'),
   ('public.attach_evidence(p_id bigint, p_path text, p_hash text, p_fingerprint text, p_total bigint, p_allow_duplicate boolean DEFAULT false) returns boolean'),
   ('public.cancel_request(p_id bigint) returns void'),
@@ -57,6 +59,7 @@ allow(sig) as (values
   ('public.reject_request(p_id bigint, p_reason text, p_expected_updated_at timestamp with time zone) returns void'),
   ('public.reject_transaction(p_id bigint, p_reason text, p_expected_updated_at timestamp with time zone) returns void'),
   ('public.remove_event_participant(p_id bigint) returns void'),
+  ('public.remove_transaction_evidence(p_id bigint) returns void'),
   ('public.reorder_categories(p_fiscal_year_id bigint, p_kind text, p_ids bigint[]) returns void'),
   ('public.request_actions(p_id bigint) returns text[]'),
   ('public.request_change(p_fiscal_year_id bigint, p_kind text, p_payload jsonb) returns bigint'),
@@ -65,6 +68,7 @@ allow(sig) as (values
   ('public.save_receipt_with_items(p_receipt jsonb, p_items jsonb) returns bigint'),
   ('public.set_event_payments(p_transaction_id bigint, p_links jsonb) returns void'),
   ('public.set_payment_links(p_id bigint, p_links jsonb) returns void'),
+  ('public.set_refund_link(p_transaction_id bigint, p_link jsonb) returns void'),
   ('public.sign_request(p_id bigint, p_expected_updated_at timestamp with time zone) returns text'),
   ('public.sign_transaction(p_id bigint, p_expected_updated_at timestamp with time zone) returns text'),
   ('public.submit_transaction(p_id bigint) returns text'),
@@ -227,4 +231,9 @@ select 'categories_seeded',
                       -- 참가자를 연결할 '행사 참가비'도 1개이고 숨기지 않음 (5-1 전에 숨겨 둔 조직이면 '다시 보이기' 요청 필요)
                       or (select count(*) from public.categories c
                           where c.org_id = o.id and c.event_fee and not c.hidden
-                            and c.kind = 'income' and c.name = '행사 참가비') <> 1), null;
+                            and c.kind = 'income' and c.name = '행사 참가비') <> 1
+                      -- 학생 환불을 연결할 '환불' 지출 항목도 1개이고 숨기지 않음 (5-2 전에 숨겨 둔 조직이면 '다시 보이기' 요청 필요)
+                      or (select count(*) from public.categories c where c.org_id = o.id and c.student_refund) <> 1
+                      or (select count(*) from public.categories c
+                          where c.org_id = o.id and c.student_refund and not c.hidden
+                            and c.kind = 'expense' and c.name = '환불') <> 1), null;
