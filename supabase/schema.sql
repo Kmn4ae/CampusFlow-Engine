@@ -2865,8 +2865,12 @@ begin
                  btrim(coalesce(e.r->>'remit_memo', '')) as remit_memo,
                  (e.r->>'out_amount')::bigint as o, (e.r->>'in_amount')::bigint as i, (e.r->>'balance')::bigint as bal,
                  row_number() over (partition by (e.r->>'occurred_at')::timestamp, (e.r->>'out_amount')::bigint,
-                                    (e.r->>'in_amount')::bigint, (e.r->>'balance')::bigint order by e.n) - 1 as seq
+                                    (e.r->>'in_amount')::bigint, (e.r->>'balance')::bigint order by e.n) - 1 as seq,
+                 e.n as n
           from jsonb_array_elements(p_rows) with ordinality e(r, n)) b
+    -- ids are handed out in the order the rows arrive here; the window above sorts its rows by amount, so without this
+    -- the rows of one second would get ids by amount instead of by their place in the file (oldest first)
+    order by b.n
     on conflict (org_id, occurred_at, out_amount, in_amount, balance, seq) do nothing;
     get diagnostics v_added = row_count;
     return jsonb_build_object('added', v_added, 'skipped', v_n - v_added);
