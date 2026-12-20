@@ -227,9 +227,10 @@ def _fees(book: xlsxwriter.Workbook, rep: SettlementReport, f: dict[str, Any]) -
 def _refunds(book: xlsxwriter.Workbook, rep: SettlementReport, f: dict[str, Any]) -> None:
     s = _Sheet(book, REFUNDS, [12, 14, 12, 14, 10, 10, 30, 14, 14, 30, 10])
     names = ["날짜", "학번", "이름", "사유", "등록 학기", "적용 요율", "공제 물품", "계산 금액", "실환불액", "조정 사유", "기간 내"]
-    _header(s, f, 0, names)
-    s.ws.freeze_panes(1, 0)
-    for i, x in enumerate(rep.refund_rows, start=1):
+    s.text(0, 0, "출력 시점까지 승인된 환불 전체입니다(결산 기간으로 자르지 않습니다). '기간 내' 열이 결산 기간에 든 건을 보여 줍니다.", f["note"])
+    _header(s, f, 1, names)
+    s.ws.freeze_panes(2, 0)
+    for i, x in enumerate(rep.refund_rows, start=2):
         s.day(i, 0, x.occurred_on, f["date"])
         s.text(i, 1, x.student_no, f["text"])
         s.text(i, 2, x.name, f["text"])
@@ -241,4 +242,4 @@ def _refunds(book: xlsxwriter.Workbook, rep: SettlementReport, f: dict[str, Any]
         s.number(i, 8, x.refunded_amount, f["money"])
         s.text(i, 9, x.adjustment_reason, f["text"])
         s.text(i, 10, "예" if x.in_period else "아니오", f["text"])
-    s.ws.autofilter(0, 0, max(len(rep.refund_rows), 1), len(names) - 1)
+    s.ws.autofilter(1, 0, 1 + max(len(rep.refund_rows), 1), len(names) - 1)

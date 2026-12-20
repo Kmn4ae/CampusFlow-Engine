@@ -316,7 +316,14 @@ class ExcelFileTest(unittest.TestCase):
 
     def test_the_fee_tables_say_they_are_as_of_export_time_and_have_a_total_row(self) -> None:
         p = parts(render_settlement_excel(build("internal", "2026-01-01", "2026-02-28")))
-        self.assertEqual(p["xl/sharedStrings.xml"].count("출력 시점"), 2)  # the summary and the fee sheet
+        self.assertEqual(p["xl/sharedStrings.xml"].count("출력 시점"), 3)  # the summary, the fee sheet and the refund sheet
+        refunds = p["xl/worksheets/sheet5.xml"]  # the note is the first row; the header and the data follow it
+        strings0 = re.findall(r"<si><t[^>]*>([^<]*)</t></si>", p["xl/sharedStrings.xml"])
+        self.assertRegex(refunds, rf'<c r="A1"[^>]*t="s"><v>{strings0.index(next(x for x in strings0 if x.startswith("출력 시점까지 승인된 환불")))}</v>')
+        self.assertRegex(refunds, r'<c r="A2"[^>]*t="s"><v>\d+</v></c><c r="B2"')  # 날짜 | 학번 …
+        self.assertRegex(refunds, r'<c r="A3"[^>]*><v>\d+</v>')  # the refund row, a date
+        self.assertIn('<pane ySplit="2"', refunds)
+        self.assertIn('<autoFilter ref="A2:K3"', refunds)
         strings = re.findall(r"<si><t[^>]*>([^<]*)</t></si>", p["xl/sharedStrings.xml"])
         total = re.search(rf't="s"><v>{strings.index("합계")}</v></c>(.*?)</row>', p["xl/worksheets/sheet1.xml"]).group(1)  # type: ignore[union-attr]
         values = re.findall(r"<v>([^<]*)</v>", total)
@@ -528,7 +535,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(len(sheet_names(p)), 5)
         self.assertIn("김철수", p["xl/sharedStrings.xml"])
         self.assertEqual(p["xl/worksheets/sheet4.xml"].count("<row "), 2 + 4)  # note + header + the four students
-        self.assertEqual(p["xl/worksheets/sheet5.xml"].count("<row "), 1 + 1)  # header + the one approved refund
+        self.assertEqual(p["xl/worksheets/sheet5.xml"].count("<row "), 2 + 1)  # note + header + the one approved refund
         self.assertIn("<v>200000</v>", p["xl/worksheets/sheet4.xml"])  # net paid of the refunded student
 
     def test_every_request_uses_the_callers_token_and_the_publishable_key_only(self) -> None:
