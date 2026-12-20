@@ -318,6 +318,11 @@ class BlankGlyphs(unittest.TestCase):
         g = self.word("AB", 10) + [(" ", 20, 100, 25, 108)] + self.word("CD", 25)
         self.assertEqual(self.cells(g), [("AB CD", 10, 35)])
 
+    def test_a_trailing_empty_box_blank_is_not_left_in_the_cell_text(self) -> None:
+        for after in (self.word("9", 160), [("\n", 0, 0, 0, 0)] + self.word("9", 10, 80)):
+            g = self.word("3", 100) + [(",", 105, 98, 107, 102)] + self.word("000", 107) + [(" ", 0, 0, 0, 0)] + after
+            self.assertEqual([t for t, *_ in self.cells(g)], ["3,000", "9"])
+
     def test_a_leading_empty_box_blank_does_not_start_a_cell(self) -> None:
         self.assertEqual(self.cells([(" ", 0, 0, 0, 0)] + self.word("A", 10)), [("A", 10, 15)])
 

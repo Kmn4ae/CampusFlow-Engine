@@ -345,6 +345,17 @@ class TestHeicArchive(unittest.TestCase):
         (up,) = stores.uploads
         self.assertEqual((up["source"], up["filename"], up["file_hash"]), (png.getvalue(), "r.png", receipt.file_hash))
 
+    def test_a_non_heic_photo_named_heic_is_archived_under_its_real_type(self) -> None:
+        for fmt, ext in (("JPEG", ".jpg"), ("PNG", ".png")):
+            stores = _Stores()
+            raw = BytesIO()
+            Image.new("RGB", (8, 8)).save(raw, fmt)
+            receipt = self._receipt()
+            receipt.file_hash = self.sha(raw.getvalue())
+            _learning_engine(stores).learn(receipt, source_filename="IMG_0001.HEIC", source_file=raw.getvalue())
+            (up,) = stores.uploads
+            self.assertEqual((up["source"], up["filename"]), (raw.getvalue(), "receipt" + ext))
+
     def test_a_duplicate_without_an_image_gets_the_jpeg_backfilled(self) -> None:
         from engine.supabase_store import DuplicateMatch
 
@@ -371,3 +382,21 @@ class TestHeicArchive(unittest.TestCase):
         self.assertEqual(headers["Content-Type"], "image/jpeg")
         self.assertEqual(Image.open(BytesIO(body)).format, "JPEG")
         self.assertEqual(receipt.file_hash, self.hash)
+
+    def test_the_real_storage_store_does_not_label_a_jpeg_named_heic_as_heic(self) -> None:
+        from engine.supabase_store import SupabaseStorageStore
+        from tests.test_supabase_store import _FakeHttpClient
+
+        fake = _FakeHttpClient()
+        storage = SupabaseStorageStore("https://example.supabase.co", "sb_secret_test", bucket="receipt-images", client=fake)
+        stores = _Stores()
+        eng = _learning_engine(stores)
+        eng.storage_store = storage
+        raw = BytesIO()
+        Image.new("RGB", (8, 8)).save(raw, "JPEG")
+        receipt = self._receipt()
+        receipt.file_hash = self.sha(raw.getvalue())
+        eng.learn(receipt, source_filename="IMG_0001.HEIC", source_file=raw.getvalue(), user_id="u1")
+        ((path, (_, headers)),) = fake.objects.items()
+        self.assertTrue(path.endswith(".jpg"))
+        self.assertEqual(headers["Content-Type"], "image/jpeg")

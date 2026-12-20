@@ -20,7 +20,7 @@ from PIL import Image
 from api import routes, service
 from api.auth import CurrentUser, get_current_user
 from engine.converter import is_heif, load_images
-from tests.heic_fixture import heic_bytes
+from tests.heic_fixture import XMP, heic_bytes
 
 URL = "/api/v1/images/to-jpeg"
 
@@ -52,6 +52,17 @@ class ToJpegEndpoint(unittest.TestCase):
         self.assertEqual((img.format, img.size), ("JPEG", (100, 200)))
         self.assertEqual(len(img.getexif()), 0)
         self.assertNotIn("icc_profile", img.info)
+
+    def test_xmp_and_icc_profile_of_a_phone_photo_do_not_reach_the_jpeg(self) -> None:
+        raw = heic_bytes((64, 64), rich=True)
+        src = Image.open(BytesIO(raw))
+        self.assertTrue(src.info.get("xmp") and src.info.get("icc_profile"))  # the fixture really carries both
+        out = _post(self.client, raw).content
+        info = Image.open(BytesIO(out)).info
+        self.assertFalse({"xmp", "XML:com.adobe.xmp", "icc_profile", "exif"} & set(info))
+        for marker in (b"ns.adobe.com", b"xmpmeta", b"PhoneModel", b"37.5,127.0", b"ICC_PROFILE", b"Exif", b"CameraMaker"):
+            self.assertNotIn(marker, out)
+        self.assertIn(b"xmpmeta", XMP)
 
     def test_a_sideways_jpeg_is_turned_upright_and_loses_its_metadata(self) -> None:
         exif = Image.Exif()

@@ -63,6 +63,21 @@ def _score_receipt(receipt: ReceiptData) -> float:
     return score
 
 
+_EXT_BY_FORMAT = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}
+
+
+def _image_format(raw: bytes) -> str:
+    from io import BytesIO
+
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(raw)) as img:
+            return img.format or ""
+    except Exception:
+        return ""
+
+
 def _archive_copy(source: "str | Path | bytes | None", filename: str, file_hash: str) -> tuple[bytes, str, str]:
     """(bytes, file name, SHA-256) to store for a receipt photo. An iPhone HEIC is stored as a JPEG, which a browser
     can show; the name and hash then describe the stored JPEG. receipt.file_hash stays the original's, so duplicate
@@ -72,6 +87,9 @@ def _archive_copy(source: "str | Path | bytes | None", filename: str, file_hash:
     assert isinstance(source, (bytes, bytearray))  # learn() read the file once before any upload
     raw = bytes(source)
     if not is_heif(raw):
+        if Path(filename).suffix.lower() in (".heic", ".heif"):
+            # named like a HEIC but it is not one: name it by what it is, or the store labels it image/heic
+            filename = "receipt" + _EXT_BY_FORMAT.get(_image_format(raw), ".bin")
         return raw, filename, file_hash
     jpeg = to_jpeg_bytes(raw)
     return jpeg, "receipt.jpg", hashlib.sha256(jpeg).hexdigest()
