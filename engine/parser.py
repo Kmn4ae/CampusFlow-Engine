@@ -449,6 +449,26 @@ def _merchant_label_re(prefix: str) -> re.Pattern[str]:
 
 
 @lru_cache(maxsize=128)
+def _merchant_inline_label_re(prefix: str) -> re.Pattern[str]:
+    spaced = _spaced_label_regex(prefix)
+    return re.compile(rf"(?:^|\s)[\[\(【]?\s*{spaced}\s*[\]\)】]?\s*[:：]\s*(.+)$")
+
+
+def _trim_merchant_meta(text: str) -> str:
+    """Cut business number, phone/TEL or representative suffixes that share a line with an explicit store label."""
+    bm = _BIZ_NO_RE.search(text)
+    if bm and bm.start() > 0:
+        text = text[: bm.start()]
+    text = re.sub(
+        r"\s+(?:TEL|T\.|전화|☎|대표|성명)\s*[):：].*$",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return _strip_trailing_phone(text.strip(" /|"))
+
+
+@lru_cache(maxsize=128)
 def _label_amount_re(label: str) -> re.Pattern[str]:
     spaced = _spaced_label_regex(label)
     return re.compile(
@@ -568,18 +588,19 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
     top_lines = lines[:header_limit]
 
     # 1. Explicit label match first (e.g., "[매장명] ...", "매 장 명 : ...", "(상호) ...")
-    for line in top_lines:
-        text = line.text.strip()
-        for prefix in _MERCHANT_LABEL_PREFIXES:
-            m = _merchant_label_re(prefix).match(text)
-            if m:
-                candidate = m.group(1).strip()
-                if (
-                    candidate
-                    and not _is_separator_line(candidate)
-                    and not any(h in candidate for h in _ADDRESS_HINTS)
-                ):
-                    return _strip_trailing_phone(candidate), line.avg_confidence
+    for pattern_fn in (_merchant_label_re, _merchant_inline_label_re):
+        for line in top_lines:
+            text = line.text.strip()
+            for prefix in _MERCHANT_LABEL_PREFIXES:
+                m = pattern_fn(prefix).search(text) if pattern_fn is _merchant_inline_label_re else pattern_fn(prefix).match(text)
+                if m:
+                    candidate = _trim_merchant_meta(m.group(1).strip())
+                    if (
+                        candidate
+                        and not _is_separator_line(candidate)
+                        and not any(h in candidate for h in _ADDRESS_HINTS)
+                    ):
+                        return candidate, line.avg_confidence
 
     # 1b. Delivery receipts often print the store name below the item table ("주문매장:OO점")
     for line in lines:
@@ -1206,6 +1227,9 @@ def _parse_numbers_only_line(
     return _parse_numeric_columns(nums, unit_first=unit_first, has_discount=has_discount)
 
 
+_UNIT_SUFFIX_CHARS = frozenset({"개", "병", "잔", "봉", "권", "장", "매", "입", "팩", "통", "건", "명", "인", "원", "회"})
+
+
 def _parse_single_item_line(
     line: OcrLine,
     *,
@@ -1215,6 +1239,13 @@ def _parse_single_item_line(
     parts = _split_line_parts(line)
     if len(parts) < 2:
         return None
+
+    # Drop a lone stray Hangul character at the far right edge after 3 consistent numeric columns
+    # (e.g. Daiso receipt fold noise: "25포켓 섹션파일(B6) 3,000 1 3,000 운")
+    if len(parts) >= 5 and re.fullmatch(r"[가-힣]", parts[-1]) and parts[-1] not in _UNIT_SUFFIX_CHARS:
+        n_a, n_b, n_c = (_parse_int_token(p) for p in parts[-4:-1])
+        if n_a is not None and n_b is not None and n_c is not None and n_a * n_b == n_c:
+            parts = parts[:-1]
 
     max_cols = 4 if has_discount else 3
     trailing_nums: list[int] = []
