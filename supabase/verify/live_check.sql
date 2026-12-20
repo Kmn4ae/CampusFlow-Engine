@@ -193,6 +193,8 @@ from (select string_agg(format('%s: %s %s', r.tbl, g.role, k.priv), E'\n' order 
                  then not pg_catalog.has_table_privilege(g.role, 'public.' || r.tbl, k.priv)
                  when g.role = 'authenticated' and k.priv in ('INSERT', 'UPDATE', 'DELETE') and r.owner_writes
                  then not pg_catalog.has_table_privilege(g.role, 'public.' || r.tbl, k.priv)
+                 when k.priv in ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES') -- a column-only grant counts as access too
+                 then pg_catalog.has_any_column_privilege(g.role, 'public.' || r.tbl, k.priv)
                  else pg_catalog.has_table_privilege(g.role, 'public.' || r.tbl, k.priv) end
          or not coalesce((select c.relrowsecurity from pg_catalog.pg_class c
                           where c.oid = pg_catalog.to_regclass('public.' || r.tbl)), false)) a
