@@ -1107,3 +1107,104 @@ class TestReceiptFormatGate(unittest.TestCase):
             ]
         )
         self.assertEqual(r_none.merchant_name, "")
+
+    def test_mobile_card_and_clipped_approval_fallbacks(self) -> None:
+        base = ["샘플상점", "220-81-62517", "2026-12-06 10:00:00", "커피 1 5,000", "합계 5,000"]
+        cases = [
+            (["링 모바일카드 123456789 95000000****11112222 일시를"], "123456789"),
+            (["백 모바일카드95000000****333* 234567891 일시불"], "234567891"),
+            (["000 이급 ↓ 인번호:00112233 119,900"], "00112233"),
+            (["카드결제 5,000", "승인일자:2026-12-06", "번호:00445566"], "00445566"),
+        ]
+        for tail, expected in cases:
+            with self.subTest(tail=tail):
+                r = self._parse(base + tail)
+                self.assertEqual(r.approval_number, expected)
+                assert r.validation is not None
+                self.assertEqual(r.validation.format_status, "pass")
+
+        # Anti-false-positive guards
+        negatives = [
+            ["번호:00445566", "샘플상점", "220-81-62517", "커피 1 5,000", "합계 5,000"],  # header, no card ctx
+            base + ["개인번호: 12345678"],
+            base + ["모바일카드 123456789 95000000****11112222"],  # no installment marker
+            base + ["모바일카드 123456789 99887766 95000000****11112222 일시불"],  # ambiguous two numbers
+        ]
+        for lines in negatives:
+            with self.subTest(neg=lines):
+                r = self._parse(lines)
+                self.assertEqual(r.approval_number, "")
+
+    def test_mart_slash_header_noise_and_tax_guards(self) -> None:
+        # PX/mart labels ("마트코드" skipped, "마트명" and "마트점장" extracted)
+        r_mart = self._parse(
+            [
+                "마트코드 :1100200",
+                "사업자번호:220-81-62517",
+                "마트명:샘플마트 1호점",
+                "마트점장:홍길동",
+                "상품 단가 수량 금액",
+                "생수 1,000 2 2,000",
+                "합계: 2,000원",
+                "승인번호: 77889900",
+            ]
+        )
+        self.assertEqual(r_mart.merchant_name, "샘플마트 1호점")
+        self.assertEqual(r_mart.representative, "홍길동")
+
+        # OCR-typo prefix "정 모명:" stripped
+        r_typo = self._parse(
+            ["영수증", "정 모명: 샘플식당 중앙점", "220-81-62517", "국수 1 8,000", "합계 8,000", "승인번호 12345678"]
+        )
+        self.assertEqual(r_typo.merchant_name, "샘플식당 중앙점")
+
+        # Slash header "store / biz_no / rep" beats mangled address line
+        r_slash = self._parse(
+            [
+                "[영수증]",
+                "샘플식당 중앙점 / 220-81-62517 / 홍길동",
+                "샘플시 중앙-100 시티 1층",
+                "2026-12-20 01:01:32",
+                "상품명 단가 수량 금액",
+                "콜라 2,500 2 5,000",
+                "합계금액 5,000",
+                "승인번호: 00112233",
+            ]
+        )
+        self.assertEqual(r_slash.merchant_name, "샘플식당 중앙점")
+        self.assertEqual(r_slash.representative, "홍길동")
+
+        # Order slip noise lines never become merchant, and truncated "30,60" never becomes 60 or 3
+        r_order = self._parse(
+            [
+                "계산서",
+                "주 , 문번호: :66",
+                "번호 15",
+                "유형:모장주문",
+                "메뉴 수량 금액",
+                "샌드위치 1 6,900",
+                "합계 30,60",
+            ]
+        )
+        self.assertEqual(r_order.merchant_name, "")
+        self.assertIsNone(r_order.total_amount)
+
+        # Card-slip discounted partial VAT does not overwrite an already VAT-consistent receipt tax
+        r_tax = self._parse(
+            [
+                "샘플카페",
+                "220-81-62517",
+                "2026-10-01 18:58",
+                "상품명 수량 금액",
+                "음료 2 12,000",
+                "과세물품가액: 10,910",
+                "부가세: 1,090",
+                "합계= 12,000",
+                "[신용카드 매출전표]",
+                "[금액]10,800원(일시불)[부가세]:981",
+                "[승인번호]11223344",
+            ]
+        )
+        self.assertEqual((r_tax.subtotal, r_tax.tax, r_tax.total_amount), (10910, 1090, 12000))
+        assert r_tax.validation is not None
+        self.assertTrue(r_tax.validation.tax_consistent)

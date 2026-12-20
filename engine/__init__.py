@@ -172,6 +172,21 @@ class ReceiptOcrEngine:
             return True
         return False
 
+    def _needs_lighting_retry(self, receipt: ReceiptData) -> bool:
+        """True when lighting normalization may have washed out thin ink on a real receipt."""
+        val = receipt.validation
+        if val is None:
+            return True
+        if val.format_status == "pass" and val.is_balanced:
+            return False
+        has_receipt_signal = (
+            receipt.total_amount is not None
+            or bool(receipt.items)
+            or bool(receipt.business_number)
+            or val.format_status == "review"
+        )
+        return has_receipt_signal
+
     def process(self, source: "str | Path | bytes", *, user_id: str | None = None) -> ReceiptData:
         from .converter import _normalize_lighting_bgr, load_images, measure_sharpness
 
@@ -207,6 +222,16 @@ class ReceiptOcrEngine:
         lines = self.backend.recognize_pages(ocr_pages)
         receipt = self.parser.parse(lines)
         classify_receipt_format(receipt, image_quality_poor=image_quality_poor)
+
+        # Fast un-normalized retry: morphological lighting normalization can wash out thin thermal ink
+        # (e.g., tightly-spaced approval numbers). Reuse the already-loaded backend on raw_pages and
+        # keep it only when it strictly improves the receipt score.
+        if self.config.normalize_lighting and self._needs_lighting_retry(receipt):
+            raw_lines = self.backend.recognize_pages(raw_pages)
+            raw_receipt = self.parser.parse(raw_lines)
+            classify_receipt_format(raw_receipt, image_quality_poor=image_quality_poor)
+            if _score_receipt(raw_receipt) > _score_receipt(receipt):
+                receipt = raw_receipt
 
         # 2-Pass automatic fallback: enable UVDoc unwarping only when Pass 1 looks incomplete.
         # A reject on a good image is final, so it skips the slow retry. Any other receipt (including a

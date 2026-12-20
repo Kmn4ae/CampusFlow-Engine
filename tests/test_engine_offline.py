@@ -167,5 +167,64 @@ class TestEngineOffline(unittest.TestCase):
         a.close()
         receipts.close.assert_not_called()  # caller-owned stores stay open
 
+    def _make_line(self, text: str, idx: int) -> Any:
+        from engine.schemas import BoundingBox, OcrLine, OcrToken
+
+        y1 = float(idx * 24)
+        return OcrLine(
+            tokens=[OcrToken(text=text, confidence=0.95, bbox=BoundingBox(0, y1, 200, y1 + 20), page=1)],
+            page=1,
+        )
+
+    def test_lighting_retry_recovers_missing_approval_on_raw_pages(self) -> None:
+        base_texts = ["샘플식당", "220-81-62517", "2026-12-20 01:01:32", "상품명 수량 금액", "음료 1 5,000", "합계 5,000"]
+        pass1_lines = [self._make_line(t, i) for i, t in enumerate(base_texts)]
+        pass2_lines = [self._make_line(t, i) for i, t in enumerate(base_texts + ["승인번호: 00112233"])]
+
+        backend = mock.Mock()
+        backend.recognize_pages.side_effect = [pass1_lines, pass2_lines]
+        unwarp = mock.Mock()
+
+        eng: Any = object.__new__(ReceiptOcrEngine)
+        eng.config = EngineConfig(auto_retry_unwarping=True, normalize_lighting=True)
+        eng.backend = backend
+        eng._unwarp_backend = unwarp
+        eng.parser = ReceiptParser()
+        eng.normalizer = None
+        eng.receipt_store = None
+
+        with mock.patch("engine.converter.measure_sharpness", return_value=500.0):
+            receipt = eng.process(_pdf_bytes())
+
+        self.assertEqual(backend.recognize_pages.call_count, 2)
+        unwarp.recognize_pages.assert_not_called()
+        self.assertEqual(receipt.approval_number, "00112233")
+        assert receipt.validation is not None
+        self.assertEqual(receipt.validation.format_status, "pass")
+
+    def test_lighting_retry_skipped_when_pass1_passes_or_is_empty(self) -> None:
+        ok_texts = [
+            "샘플식당",
+            "220-81-62517",
+            "2026-12-20 01:01:32",
+            "상품명 수량 금액",
+            "음료 1 5,000",
+            "합계 5,000",
+            "승인번호: 00112233",
+        ]
+        for lines in ([self._make_line(t, i) for i, t in enumerate(ok_texts)], []):
+            backend = mock.Mock()
+            backend.recognize_pages.return_value = lines
+            eng: Any = object.__new__(ReceiptOcrEngine)
+            eng.config = EngineConfig(auto_retry_unwarping=False, normalize_lighting=True)
+            eng.backend = backend
+            eng._unwarp_backend = None
+            eng.parser = ReceiptParser()
+            eng.normalizer = None
+            eng.receipt_store = None
+            with mock.patch("engine.converter.measure_sharpness", return_value=500.0):
+                eng.process(_pdf_bytes())
+            self.assertEqual(backend.recognize_pages.call_count, 1)
+
 if __name__ == "__main__":
     unittest.main()
