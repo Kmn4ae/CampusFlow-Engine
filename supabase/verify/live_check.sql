@@ -188,13 +188,14 @@ from (select string_agg(format('%s: %s %s', r.tbl, g.role, k.priv), E'\n' order 
                    ('catalog_aliases', false)) r(tbl, owner_writes)
       cross join (values ('anon'), ('authenticated')) g(role)
       cross join (values ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) k(priv)
-      where case when g.role = 'authenticated' and k.priv = 'SELECT'
+      where case when pg_catalog.to_regclass('public.' || r.tbl) is null then true -- a missing table lists every privilege (does not abort)
+                 when g.role = 'authenticated' and k.priv = 'SELECT'
                  then not pg_catalog.has_table_privilege(g.role, 'public.' || r.tbl, k.priv)
                  when g.role = 'authenticated' and k.priv in ('INSERT', 'UPDATE', 'DELETE') and r.owner_writes
                  then not pg_catalog.has_table_privilege(g.role, 'public.' || r.tbl, k.priv)
                  else pg_catalog.has_table_privilege(g.role, 'public.' || r.tbl, k.priv) end
-         or not (select c.relrowsecurity from pg_catalog.pg_class c
-                 where c.oid = ('public.' || r.tbl)::pg_catalog.regclass)) a
+         or not coalesce((select c.relrowsecurity from pg_catalog.pg_class c
+                          where c.oid = pg_catalog.to_regclass('public.' || r.tbl)), false)) a
 union all
 -- 9. 잔액 뷰는 호출자 권한(RLS)으로 읽히고, 행사·증빙 열까지 담김
 select 'ledger_view',
