@@ -35,6 +35,7 @@ def to_jpeg_bytes(data: bytes, *, max_side: int = JPEG_MAX_SIDE, quality: int = 
         image = image.resize(
             (max(1, round(image.width * scale)), max(1, round(image.height * scale))), Image.Resampling.LANCZOS
         )
+    image.info.clear()  # the JPEG writer would otherwise copy a comment, ICC profile or DPI from the input
     out = BytesIO()
     image.save(out, "JPEG", quality=quality)
     return out.getvalue()

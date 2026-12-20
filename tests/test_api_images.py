@@ -64,6 +64,12 @@ class ToJpegEndpoint(unittest.TestCase):
             self.assertNotIn(marker, out)
         self.assertIn(b"xmpmeta", XMP)
 
+    def test_a_jpeg_comment_does_not_survive_conversion(self) -> None:
+        raw = BytesIO()
+        Image.new("RGB", (20, 20)).save(raw, "JPEG", comment=b"PRIVATE-NOTE")
+        self.assertIn(b"PRIVATE-NOTE", raw.getvalue())
+        self.assertNotIn(b"PRIVATE-NOTE", _post(self.client, raw.getvalue(), "a.jpg").content)
+
     def test_a_sideways_jpeg_is_turned_upright_and_loses_its_metadata(self) -> None:
         exif = Image.Exif()
         exif[0x0112] = 6
