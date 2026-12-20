@@ -14,8 +14,8 @@
 --   같은 뜻인데 표기만 다르면 storage_ok를 그 표기로 고치는 PR을, 뜻이 다르면 정책을 고치는 마이그레이션을 연다.
 --   라이브 보안 확인 완료 = 이 파일 통과, 또는 실패 행이 모두 위 절차로 분류·처리됨.
 --
--- 측정 기준(20261218 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
---   public·private 함수 69개(public 31, private 38), security definer 56개, authenticated 실행 43개, anon 실행 0개,
+-- 측정 기준(20261220 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
+--   public·private 함수 71개(public 31, private 40), security definer 58개, authenticated 실행 43개, anon 실행 0개,
 --   PUBLIC 실행 0개. 숫자는 function_counts 행이 매번 다시 센다. (20261215까지: 42·35·30, 라이브 2026-12-13 일치)
 -- 새 함수를 추가하면 같은 PR에서 이 목록 + 실패 경로 테스트 + 변이 테스트를 함께 갱신한다(supabase/SECURITY.md).
 
@@ -179,6 +179,25 @@ from (select string_agg(format('%s: %s %s%s', r.tbl, g.role, k.priv,
                  when k.priv in ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES')
                  then pg_catalog.has_any_column_privilege(g.role, 'public.' || r.tbl, k.priv)
                  else pg_catalog.has_table_privilege(g.role, 'public.' || r.tbl, k.priv) end) a
+union all
+-- 8b. 영수증·카탈로그 표 5개(20261220): RLS 켜짐, anon 권한 0, authenticated는 SELECT (영수증 두 표는 소유자 RLS 아래 쓰기도),
+--     TRUNCATE·REFERENCES·TRIGGER는 없음. 카탈로그 쓰기는 secret key(RLS 우회)로만. (MAINTAIN은 PG17에만 있어 여기서 묻지 않음)
+select 'legacy_tables', detail is null, detail
+from (select string_agg(format('%s: %s %s', r.tbl, g.role, k.priv), E'\n' order by r.tbl, g.role, k.priv) as detail
+      from (values ('receipts', true), ('receipt_items', true), ('catalog_merchants', false), ('catalog_items', false),
+                   ('catalog_aliases', false)) r(tbl, owner_writes)
+      cross join (values ('anon'), ('authenticated')) g(role)
+      cross join (values ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) k(priv)
+      where case when pg_catalog.to_regclass('public.' || r.tbl) is null then true -- a missing table lists every privilege (does not abort)
+                 when g.role = 'authenticated' and k.priv = 'SELECT'
+                 then not pg_catalog.has_table_privilege(g.role, 'public.' || r.tbl, k.priv)
+                 when g.role = 'authenticated' and k.priv in ('INSERT', 'UPDATE', 'DELETE') and r.owner_writes
+                 then not pg_catalog.has_table_privilege(g.role, 'public.' || r.tbl, k.priv)
+                 when k.priv in ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES') -- a column-only grant counts as access too
+                 then pg_catalog.has_any_column_privilege(g.role, 'public.' || r.tbl, k.priv)
+                 else pg_catalog.has_table_privilege(g.role, 'public.' || r.tbl, k.priv) end
+         or not coalesce((select c.relrowsecurity from pg_catalog.pg_class c
+                          where c.oid = pg_catalog.to_regclass('public.' || r.tbl)), false)) a
 union all
 -- 9. 잔액 뷰는 호출자 권한(RLS)으로 읽히고, 행사·증빙 열까지 담김
 select 'ledger_view',

@@ -584,9 +584,11 @@ begin
     perform pg_temp.fails(format('select public.submit_transaction(%s)', t), '%학생을 연결%');
     perform pg_temp.rlink(t, pg_temp.lnk(s1, 40000));
     perform pg_temp.fails(format('select public.submit_transaction(%s)', t), '%증빙%');
-    -- the old single receipt counts as a document
-    perform public.attach_evidence(t, pg_temp.epath(2, 'receipt.pdf'), 'hx', '', null);
-    perform pg_temp.check(public.submit_transaction(t) in ('approving', 'confirming'), 'submitted with a link and the single receipt');
+    -- the general evidence is readable by every officer of the year, so a refund takes no file there (20261220)
+    perform pg_temp.fails(format('select public.attach_evidence(%s, %L, %L, %L, null)', t, pg_temp.epath(2, 'receipt.pdf'), 'hx', ''),
+                          '%추가 증빙으로만%');
+    perform pg_temp.evid(t);
+    perform pg_temp.check(public.submit_transaction(t) in ('approving', 'confirming'), 'submitted with a link and an extra document');
     -- more documents alone count too
     t2 := pg_temp.rdraft(40000);
     perform pg_temp.rlink(t2, pg_temp.lnk(s1, 40000));
@@ -917,6 +919,35 @@ begin
         and pg_temp.seen(6, 'select count(*) from public.audit_log where table_name = ''student_refunds''') > 0
         and pg_temp.seen(6, format('select (pg_temp.canread(%L) = ''y'')::int', doc)) = 1
         and pg_temp.seen(6, 'select count(*) from public.change_requests where kind = ''student_entry_type''') > 0, '2027 officers read all of it');
+end $$;
+
+-- 9. A refund never holds a general evidence (20261220): it is readable by every officer of the year
+do $$
+declare
+    y bigint := pg_temp.year_id('dept-a', 2026);
+    t bigint;
+begin
+    reset role;
+    -- section 8 left 2026 closed and 2027 open: put the year back
+    update public.fiscal_years set status = 'pending' where id = pg_temp.year_id('dept-a', 2027);
+    update public.fiscal_years set status = 'open', closed_at = null where id = y;
+    perform pg_temp.as_user(2);
+    t := public.save_draft(null, y, null, 'expense', pg_temp.cat('dept-a', 'expense', '식비'), '2026-03-02', 1000, '식비');
+    perform public.attach_evidence(t, pg_temp.epath(2, 'general.pdf'), 'hg', 'fg', 1000);
+    reset role;
+    perform pg_temp.check((select evidence_path from public.transactions where id = t) <> '', 'setup: an ordinary expense keeps its evidence');
+    -- the same row changed into a refund (an API client skipping the screen's clean-up) loses the file
+    perform pg_temp.as_user(2);
+    t := public.save_draft(t, y, null, 'expense', pg_temp.refund_cat(), '2026-03-02', 1000, '환불로');
+    reset role;
+    perform pg_temp.check((select evidence_path = '' and evidence_hash = '' and evidence_fingerprint = '' and evidence_total is null
+                                  and not duplicate_suspect from public.transactions where id = t),
+                          'a draft changed into a refund holds no general evidence');
+    -- clearing (an empty path) stays possible on a refund, and attaching a file to it is refused
+    perform pg_temp.as_user(2);
+    perform public.attach_evidence(t, '', '', '', null);
+    perform pg_temp.fails(format('select public.attach_evidence(%s, %L, %L, %L, null)', t, pg_temp.epath(2, 'again.pdf'), 'h2', ''), '%추가 증빙으로만%');
+    reset role;
 end $$;
 
 select 'refund_engine_test: all checks passed' as result;

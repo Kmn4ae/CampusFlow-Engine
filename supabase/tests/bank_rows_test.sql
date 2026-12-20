@@ -432,4 +432,56 @@ begin
                           'a past officer, an outsider and another organization read none');
 end $$;
 
+-- 7. A pairing ends with its transaction (20261220): rejected, cancelled, voided or replaced transactions release their bank row
+do $$
+declare
+    row_out2 bigint := pg_temp.brow('dept-a', 1574500);  -- paired with te2 (20,000, submitted) in section 5
+    row_out bigint := pg_temp.brow('dept-a', 1294500);   -- paired with te (5,500, approved; a void request is pending)
+    row_in2 bigint := pg_temp.get('row_in2');            -- paired with ti (300,000, submitted)
+    row_in1 bigint := pg_temp.brow('dept-a', 1300000);   -- free
+    te2 bigint := pg_temp.bt(row_out2);
+    te bigint := pg_temp.bt(row_out);
+    ti bigint := pg_temp.bt(row_in2);
+    tv bigint; tr bigint; tn bigint;
+begin
+    perform pg_temp.check(te2 is not null and te is not null and ti is not null, 'setup: three pairings from section 5');
+    -- reject: the approver sends te2 back, the withdrawal is unpaired and the author cannot keep the old pairing by editing
+    perform pg_temp.as_user(1);
+    perform pg_temp.reject(te2, '사유');
+    perform pg_temp.check(pg_temp.bt(row_out2) is null, 'a rejected transaction releases its bank row');
+    perform pg_temp.as_user(2);
+    perform pg_temp.fails(format('select pg_temp.lnk(%s, %s)', row_out2, te2), '%제출된 거래만%');
+    -- cancel
+    perform public.cancel_transaction(ti);
+    perform pg_temp.check(pg_temp.bt(row_in2) is null, 'a cancelled transaction releases its bank row');
+    -- void: approving the void request voids te
+    tv := (select id from public.transactions where replaces_id = te and action = 'void');
+    perform pg_temp.as_user(1);
+    perform pg_temp.sign(tv);
+    perform pg_temp.check((pg_temp.tx(te)).status = 'voided', 'setup: te voided');
+    perform pg_temp.check(pg_temp.bt(row_out) is null, 'a voided transaction releases its bank row');
+    -- replace: a revision of an approved, paired deposit takes over when approved; the pairing is released (not moved)
+    perform pg_temp.as_user(2);
+    tr := pg_temp.draft('dept-a', 'income', 300000); perform pg_temp.sub(tr);
+    perform pg_temp.as_user(1);
+    perform pg_temp.sign(tr);
+    perform pg_temp.as_user(2);
+    perform pg_temp.lnk(row_in1, tr);
+    perform pg_temp.check(pg_temp.bt(row_in1) = tr, 'setup: the approved deposit is paired');
+    tn := pg_temp.draft('dept-a', 'income', 300000, '2026-03-02', tr);
+    perform pg_temp.sub(tn);
+    perform pg_temp.check(pg_temp.bt(row_in1) = tr, 'a revision still waiting for approval changes nothing');
+    perform pg_temp.as_user(1);
+    perform pg_temp.sign(tn);
+    perform pg_temp.check((pg_temp.tx(tr)).status = 'replaced', 'setup: the revision replaced the original');
+    perform pg_temp.check(pg_temp.bt(row_in1) is null, 'a replaced transaction releases its bank row');
+    perform pg_temp.as_user(2);
+    perform pg_temp.lnk(row_in1, tn);
+    perform pg_temp.check(pg_temp.bt(row_in1) = tn, 'the officer pairs the bank row with the new transaction');
+    -- the release is logged like any pairing change, without a name or a memo
+    reset role;
+    perform pg_temp.check((select count(*) from public.audit_log where table_name = 'bank_rows' and row_id = row_out
+                           and new_row ->> 'transaction_id' is null) > 0, 'the release is logged');
+end $$;
+
 select 'bank_rows_test: all checks passed' as result;
