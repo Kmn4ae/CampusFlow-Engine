@@ -11,7 +11,7 @@ Engineering Backend — PaddleOCR(3.x) 기반 영수증 OCR 및 엑셀 정산 �
 
 ## 빠른 시작
 
-> Python **3.10 ~ 3.13** 필요 (3.14는 `paddlepaddle` 미지원) (macOS 기본 `python3`는 3.9라 import 단계에서 실패합니다). 권장 버전은 **3.13**입니다 (`.python-version`). 아래 `python3.13`은 설치된 3.10+ 실행 파일로 바꿔 쓸 수 있습니다 (`python3.13 --version`으로 확인).
+> Python **3.11 ~ 3.13** 필요 (3.14는 `paddlepaddle` 미지원) (macOS 기본 `python3`는 3.9라 import 단계에서 실패합니다). 권장 버전은 **3.13**입니다 (`.python-version`). 아래 `python3.13`은 설치된 3.11+ 실행 파일로 바꿔 쓸 수 있습니다 (`python3.13 --version`으로 확인).
 > pyenv 사용자: `.python-version`이 3.13을 지정하므로, 3.13 없이 다른 버전(예: 3.12)을 쓰려면 먼저 `pyenv shell 3.12`로 이 셸의 버전을 바꾼 뒤 진행하세요.
 
 ```bash

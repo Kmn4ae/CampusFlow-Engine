@@ -14,9 +14,10 @@ from fastapi.responses import JSONResponse
 from engine import EngineConfig, ReceiptOcrEngine
 from engine.supabase_store import load_dotenv
 
-from .auth import ApiSettings
+from .auth import ApiSettings, new_http_client
 from .bank import router as bank_router
 from .routes import router
+from .service import MAX_PARALLEL_JPEG
 
 logger = logging.getLogger(__name__)
 
@@ -24,18 +25,19 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.settings = ApiSettings.from_env()
-    app.state.http = httpx.Client(timeout=10.0)
+    app.state.http = new_http_client()
     # One PaddleOCR model per process: requests use scoped() clones and take ocr_lock around OCR.
     # enable_normalizer=False keeps this base engine from opening service-role stores from the env.
     app.state.engine = ReceiptOcrEngine(EngineConfig(enable_normalizer=False))
     app.state.ocr_lock = asyncio.Lock()
+    app.state.jpeg_slots = asyncio.Semaphore(MAX_PARALLEL_JPEG)
     # Loads the unwarp model now: a first scoped() outside ocr_lock could otherwise load it twice
     app.state.engine.scoped(catalog_store=None, receipt_store=None, storage_store=None)
     try:
         yield
     finally:
         app.state.engine.close()
-        app.state.http.close()
+        await app.state.http.aclose()
 
 
 load_dotenv()  # CORS_ORIGINS is read at import time, before the lifespan runs
@@ -73,5 +75,5 @@ async def supabase_unreachable(request: Request, exc: httpx.RequestError) -> JSO
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
+async def health() -> dict[str, str]:
     return {"status": "ok"}

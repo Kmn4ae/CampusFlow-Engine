@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from http.cookiejar import DefaultCookiePolicy
 import os
 
 from fastapi import HTTPException, Request
@@ -35,7 +36,15 @@ class CurrentUser:
 _UNAUTHORIZED = {"WWW-Authenticate": "Bearer"}
 
 
-def get_current_user(request: Request) -> CurrentUser:
+def new_http_client() -> httpx.AsyncClient:
+    """The shared client for GoTrue calls. One client serves every user, so it must never keep a cookie
+    a response sets: the next user's request would carry it."""
+    client = httpx.AsyncClient(timeout=10.0)
+    client.cookies.jar.set_policy(DefaultCookiePolicy(allowed_domains=[]))  # an empty allow-list refuses every domain
+    return client
+
+
+async def get_current_user(request: Request) -> CurrentUser:
     """Resolve the Supabase user behind the Bearer token via GoTrue (so expiry/revocation are honoured)."""
     scheme, _, token = request.headers.get("Authorization", "").partition(" ")
     token = token.strip()
@@ -45,7 +54,7 @@ def get_current_user(request: Request) -> CurrentUser:
 
     settings: ApiSettings = request.app.state.settings
     try:
-        resp = request.app.state.http.get(
+        resp = await request.app.state.http.get(
             f"{settings.supabase_url}/auth/v1/user",
             headers={"apikey": settings.publishable_key, "Authorization": f"Bearer {token}"},
         )

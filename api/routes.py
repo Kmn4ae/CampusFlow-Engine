@@ -20,7 +20,18 @@ from api.schemas import (
     receipt_from_row,
     receipt_to_out,
 )
-from api.service import UserStores, get_user_stores, read_upload, run_learn, run_ocr
+from api.bank import read_form
+from api.service import (
+    MAX_UPLOAD_BYTES,
+    UserStores,
+    check_image_bytes,
+    get_user_stores,
+    jpeg_of,
+    read_upload,
+    run_learn,
+    run_ocr,
+)
+from engine import ArchiveImageError
 from engine.exporter import export_excel
 from engine.parser import classify_receipt_format
 from engine.schemas import refresh_balance
@@ -44,6 +55,25 @@ async def ocr_receipt(
 ) -> ReceiptOut:
     data = await read_upload(file, request)
     return receipt_to_out(await run_ocr(request, stores, data, user.user_id))
+
+
+@router.post("/images/to-jpeg")
+async def image_to_jpeg(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+) -> Response:
+    """multipart `file`: a photo (HEIC from an iPhone, say) as a JPEG a browser can show. Memory only: the body is
+    read without Starlette's temp-file spool, and neither the file nor its name is stored or logged."""
+    try:
+        data, _ = await read_form(request)
+    except HTTPException as exc:
+        if isinstance(exc.detail, dict):  # the bank parser's {code, line}: this endpoint answers with plain text
+            raise HTTPException(exc.status_code, "Send one multipart file in the field 'file'.") from None
+        raise
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
+    check_image_bytes(data)
+    return Response(await jpeg_of(request, data), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @router.post("/receipts/batch", response_model=list[BatchFileOutcome])
@@ -135,6 +165,8 @@ async def confirm_receipt(
             upload_image=data is not None,
             update_if_duplicate=req.update_if_duplicate,
         )
+    except ArchiveImageError:
+        raise HTTPException(400, "Unreadable or corrupt file.") from None
     except (ValueError, RuntimeError) as exc:  # only learn()'s two retryable conflicts; anything else stays a 500
         if str(exc) not in (FILE_CHANGED_MESSAGE, DUPLICATE_RACE_MESSAGE):
             raise

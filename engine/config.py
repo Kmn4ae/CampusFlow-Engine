@@ -11,7 +11,7 @@ class EngineConfig:
     use_doc_unwarping: bool = False
     auto_retry_unwarping: bool = True
     use_textline_orientation: bool = False
-    return_word_box: bool = True
+    return_word_box: bool = False  # off: _extract_tokens_and_polys never reads word boxes, so computing them is wasted
     text_det_thresh: float = 0.25
     text_det_box_thresh: float = 0.45
     text_det_unclip_ratio: float = 1.6

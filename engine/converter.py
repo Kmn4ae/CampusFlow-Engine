@@ -4,6 +4,45 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageOps
 
+try:  # iPhone photos are HEIC: with the opener registered, Image.open() reads them like any other image
+    from pillow_heif import register_heif_opener
+
+    register_heif_opener()  # at import, so once per process; it only adds a PIL plugin
+except ImportError:  # without pillow-heif the engine still reads JPEG/PNG/WebP/PDF
+    pass
+
+JPEG_MAX_SIDE = 2400
+JPEG_QUALITY = 88
+
+
+def is_heif(data: bytes) -> bool:
+    """True when the bytes are an HEIC/HEIF image (by content, not by file name). Reads the header only."""
+    try:
+        with Image.open(BytesIO(data)) as img:
+            return img.format == "HEIF"
+    except Exception:
+        return False
+
+
+def to_jpeg_bytes(data: bytes, *, max_side: int = JPEG_MAX_SIDE, quality: int = JPEG_QUALITY) -> bytes:
+    """Any readable image as an upright RGB JPEG whose longer side is at most max_side. In memory only; EXIF and
+    other metadata (location, camera) are not carried into the JPEG."""
+    with Image.open(BytesIO(data)) as img:
+        # In place and only when needed: each full-size copy of a 25 MP photo is ~75 MB, and the HEIC decoder
+        # alone already holds ~340 MB. Everything that uses the pixels happens inside this block.
+        ImageOps.exif_transpose(img, in_place=True)
+        image = img if img.mode == "RGB" else img.convert("RGB")
+        longest = max(image.size)
+        if longest > max_side:
+            scale = max_side / longest
+            image = image.resize(
+                (max(1, round(image.width * scale)), max(1, round(image.height * scale))), Image.Resampling.LANCZOS
+            )
+        image.info.clear()  # the JPEG writer would otherwise copy a comment, ICC profile or DPI from the input
+        out = BytesIO()
+        image.save(out, "JPEG", quality=quality)
+    return out.getvalue()
+
 
 def _resize_bgr(bgr: np.ndarray, max_side: int) -> np.ndarray:
     height, width = bgr.shape[:2]

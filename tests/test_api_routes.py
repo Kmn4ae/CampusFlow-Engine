@@ -18,7 +18,9 @@ from fastapi.testclient import TestClient
 from api import routes
 from api.auth import ApiSettings, CurrentUser, get_current_user
 from api.schemas import receipt_from_row
-from api.service import MAX_PDF_PAGES, MAX_UPLOAD_BYTES, UserStores, get_user_stores
+from engine import ArchiveImageError
+from tests.heic_fixture import heic_bytes
+from api.service import MAX_PARALLEL_JPEG, MAX_PDF_PAGES, MAX_UPLOAD_BYTES, UserStores, get_user_stores
 from engine.schemas import LineItem, ReceiptData, ReceiptValidation
 from engine.supabase_store import DUPLICATE_RACE_MESSAGE, FILE_CHANGED_MESSAGE, SaveReceiptResult
 
@@ -66,16 +68,23 @@ class FakeEngine:
     def __init__(self) -> None:
         self.scoped_calls: list[dict[str, Any]] = []
         self.learn_calls: list[tuple[ReceiptData, dict[str, Any]]] = []
+        self.ocr_lock: asyncio.Lock | None = None  # set by Env: lets the fake see whether the OCR lock is held
+        self.lock_held: dict[str, bool | None] = {}
 
     def scoped(self, **stores: Any) -> "FakeEngine":
         self.scoped_calls.append(stores)
         return self
 
-    def process(self, data: bytes, *, user_id: str | None = None) -> ReceiptData:
-        assert user_id == USER.user_id
+    def ocr_pass(self, data: bytes) -> bytes:
+        self.lock_held["ocr_pass"] = None if self.ocr_lock is None else self.ocr_lock.locked()
         if data == BOOM:
             raise RuntimeError("secret internal detail")
-        return _BY_CONTENT[data]()
+        return data
+
+    def postprocess(self, found: bytes, *, user_id: str | None = None) -> ReceiptData:
+        assert user_id == USER.user_id
+        self.lock_held["postprocess"] = None if self.ocr_lock is None else self.ocr_lock.locked()
+        return _BY_CONTENT[found]()
 
     def learn(self, receipt: ReceiptData, **kwargs: Any) -> SaveReceiptResult | None:
         self.learn_calls.append((receipt, kwargs))
@@ -120,7 +129,8 @@ class Env:
         app = FastAPI()
         app.include_router(routes.router)
         app.state.engine = self.engine
-        app.state.ocr_lock = asyncio.Lock()
+        app.state.ocr_lock = self.engine.ocr_lock = asyncio.Lock()
+        app.state.jpeg_slots = asyncio.Semaphore(MAX_PARALLEL_JPEG)
         app.state.settings = ApiSettings("http://supabase.test", "pk")
         app.dependency_overrides[get_current_user] = lambda: USER
         app.dependency_overrides[get_user_stores] = lambda: self.stores
@@ -179,6 +189,24 @@ class TestApiRoutes(unittest.TestCase):
         a4 = _pdf(2, (595, 842))
         with mock.patch.dict(_BY_CONTENT, {a4: lambda: _receipt()}):
             r = self.env.client.post("/api/v1/receipts/ocr", files={"file": ("a.pdf", a4)})
+        self.assertEqual(r.status_code, 200)
+
+    def test_only_the_ocr_runs_under_the_ocr_lock(self) -> None:
+        r = self.env.client.post("/api/v1/receipts/ocr", files={"file": ("a.png", GOOD)})
+        self.assertEqual(r.status_code, 200)
+        # catalog and duplicate lookups (postprocess) are network calls: they run after the lock is released
+        self.assertEqual(self.env.engine.lock_held, {"ocr_pass": True, "postprocess": False})
+
+    def test_the_lock_is_released_when_ocr_fails(self) -> None:
+        r = self.env.client.post("/api/v1/receipts/batch", files=_files(("boom.png", BOOM)))
+        self.assertEqual(r.json()[0]["status"], "error")
+        self.assertFalse(self.env.client.app.state.ocr_lock.locked())  # type: ignore[attr-defined]
+        self.assertNotIn("postprocess", self.env.engine.lock_held)
+
+    def test_heic_upload_passes_the_upload_check(self) -> None:
+        raw = heic_bytes((32, 32))
+        with mock.patch.dict(_BY_CONTENT, {raw: lambda: _receipt()}):
+            r = self.env.client.post("/api/v1/receipts/ocr", files={"file": ("IMG_0001.HEIC", raw)})
         self.assertEqual(r.status_code, 200)
 
     def test_pdf_check_holds_ocr_lock(self) -> None:
@@ -264,6 +292,11 @@ class TestApiRoutes(unittest.TestCase):
             with self.assertRaises(ValueError):  # unrelated errors are not turned into 409
                 self._confirm(_PAYLOAD)
 
+    def test_confirm_maps_an_undecodable_photo_to_400(self) -> None:
+        with mock.patch.object(self.env.engine, "learn", side_effect=ArchiveImageError("x")):
+            r = self._confirm(_PAYLOAD, files={"file": ("a.heic", heic_bytes((8, 8)))})
+        self.assertEqual((r.status_code, r.json()["detail"]), (400, "Unreadable or corrupt file."))
+
     def test_confirm_without_file_does_not_upload(self) -> None:
         self.assertEqual(self._confirm(_PAYLOAD).status_code, 200)
         kwargs = self.env.engine.learn_calls[0][1]
@@ -343,7 +376,7 @@ class TestApiRoutes(unittest.TestCase):
 
     def test_requests_without_valid_auth_are_401(self) -> None:
         class FakeHttp:
-            def get(self, *_a: Any, **_k: Any) -> Any:
+            async def get(self, *_a: Any, **_k: Any) -> Any:
                 return SimpleNamespace(status_code=401)
 
         app = FastAPI()

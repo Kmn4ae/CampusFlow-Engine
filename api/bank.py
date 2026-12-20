@@ -75,6 +75,9 @@ async def _read_form(request: Request) -> tuple[bytes, str | None]:
         await form.close()
 
 
+read_form = _read_form  # also used by /images/to-jpeg: one memory-only multipart reader
+
+
 @router.post("/bank/parse-kb-pdf", response_model=BankParseOut)
 async def parse_kb_statement(
     request: Request,

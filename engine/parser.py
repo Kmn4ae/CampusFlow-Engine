@@ -1152,10 +1152,10 @@ def _parse_numeric_columns(
 
     if len(nums) == 2:
         n1, n2 = nums[0], nums[1]
+        if n1 == n2:  # unit price and amount with the quantity left out: '500 500' is one item of 500, not 500 of 1 won
+            return 1, n1, n2
         if 0 < n1 <= 999 and (abs(n2) >= n1 or (n1 != 0 and n2 % n1 == 0)):
             return n1, n2 // n1, n2
-        if n1 == n2:
-            return 1, n1, n2
         if 0 < n2 <= 999:
             return n2, n1, n1 * n2
         return 1, n1, n2

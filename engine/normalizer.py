@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import lru_cache
 import re
@@ -174,12 +175,24 @@ class ReceiptNormalizer:
         self._normalize_merchant(receipt, biz, alias_cache)
 
         merchant_items = self.store.list_merchant_items(biz) if biz else []
-        global_items = self.store.list_global_items(min_confirm_count=2)
+        by_barcode: dict[str, CatalogItemEntry] = {}
+        for entry in merchant_items:
+            if entry.barcode:
+                by_barcode.setdefault(entry.barcode, entry)  # the first entry with a barcode wins
+
+        # The global catalog is a Supabase call: fetch it once, and only when an item gets as far as Tier 3
+        global_items: list[CatalogItemEntry] | None = None
+
+        def load_global_items() -> list[CatalogItemEntry]:
+            nonlocal global_items
+            if global_items is None:
+                global_items = self.store.list_global_items(min_confirm_count=2)
+            return global_items
 
         for item in receipt.items:
             if not item.raw_name:
                 item.raw_name = item.name
-            self._normalize_item(item, biz, merchant_items, global_items, alias_cache)
+            self._normalize_item(item, biz, merchant_items, by_barcode, load_global_items, alias_cache)
 
         return receipt
 
@@ -198,7 +211,8 @@ class ReceiptNormalizer:
         item: LineItem,
         business_number: str,
         merchant_items: list[CatalogItemEntry],
-        global_items: list[CatalogItemEntry],
+        by_barcode: dict[str, CatalogItemEntry],
+        load_global_items: Callable[[], list[CatalogItemEntry]],
         alias_cache: dict[str, AliasEntry | None],
     ) -> None:
         # Tier 0: Exact human-confirmed typo alias (raw OCR text -> canonical name)
@@ -213,10 +227,7 @@ class ReceiptNormalizer:
         # Short POS codes (4-7 digits) are scoped to the same merchant to avoid cross-store collisions;
         # standard 8-14 digit EAN/JAN barcodes can match globally across stores.
         if item.barcode:
-            hit = next(
-                (e for e in merchant_items if e.barcode and e.barcode == item.barcode),
-                None,
-            )
+            hit = by_barcode.get(item.barcode)
             if hit is None and len(item.barcode) >= 8:
                 hit = self.store.find_by_barcode(item.barcode)
             if hit is not None and hit.canonical_name:
@@ -272,7 +283,7 @@ class ReceiptNormalizer:
 
         # Tier 3: Global popular catalog (conservative thresholds)
         best_global: tuple[CatalogItemEntry, float] | None = None
-        for entry in global_items:
+        for entry in load_global_items():
             sim = jamo_similarity(item.name, entry.canonical_name)
             if best_global is None or sim > best_global[1]:
                 best_global = (entry, sim)

@@ -15,13 +15,15 @@ from PIL import Image
 
 from api.auth import CurrentUser, get_current_user
 from engine.config import EngineConfig
+from engine.converter import to_jpeg_bytes  # importing it also registers the HEIC reader for Image.open
 from engine.schemas import ReceiptData
 from engine.supabase_store import SupabaseCatalogStore, SupabaseReceiptStore, SupabaseStorageStore
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-ALLOWED_EXTENSIONS = frozenset({".pdf", ".jpg", ".jpeg", ".png", ".webp"})
+ALLOWED_EXTENSIONS = frozenset({".pdf", ".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"})
 MAX_PDF_PAGES = 10
 MAX_DECODED_PIXELS = 25_000_000
+MAX_PARALLEL_JPEG = 2  # a 25 MP photo peaks at ~100-200 MB to convert (HEIC ~340 MB: libheif's own buffers); this bounds /images/to-jpeg memory
 _PDF_SCALE = EngineConfig().pdf_dpi / 72  # EngineConfig is slots=True: the default only exists on an instance
 
 
@@ -87,6 +89,25 @@ def _check_decode_budget(data: bytes, suffix: str) -> None:
         raise HTTPException(400, f"File decodes to more than {MAX_DECODED_PIXELS:,} pixels.")
 
 
+IMAGE_FORMATS = frozenset({"JPEG", "PNG", "WEBP", "HEIF"})  # what the extension allow-list means, judged by content
+
+
+def check_image_bytes(data: bytes) -> None:
+    """400 unless data is a JPEG/PNG/WebP/HEIC image within MAX_DECODED_PIXELS (header read only; no file name is
+    involved, so none can be logged). PDFs are refused."""
+    if data.lstrip().startswith(b"%PDF"):
+        raise HTTPException(400, "PDF is not accepted here.")
+    try:
+        with Image.open(BytesIO(data)) as img:
+            image_format, pixels = img.format, img.width * img.height
+    except Exception:  # corrupt or hostile file
+        raise HTTPException(400, "Unreadable or corrupt file.") from None
+    if image_format not in IMAGE_FORMATS:
+        raise HTTPException(400, "Unsupported image type (allowed: JPEG, PNG, WebP, HEIC).")
+    if pixels > MAX_DECODED_PIXELS:
+        raise HTTPException(400, f"File decodes to more than {MAX_DECODED_PIXELS:,} pixels.")
+
+
 async def read_upload(file: UploadFile, request: Request) -> bytes:
     """Validated bytes of an upload (extension allow-list, MAX_UPLOAD_BYTES, decode budget)."""
     suffix = PurePath(file.filename or "").suffix.lower()
@@ -105,17 +126,28 @@ async def read_upload(file: UploadFile, request: Request) -> bytes:
 
 
 async def run_ocr(request: Request, stores: UserStores, data: bytes, user_id: str) -> ReceiptData:
-    """OCR in a worker thread; the shared OCR models allow one process() at a time."""
+    """OCR in a worker thread; the shared OCR models allow one ocr_pass() at a time. The catalog and duplicate
+    lookups after it are network calls: they run once the lock is released, so they never hold up another OCR."""
 
-    def _process() -> ReceiptData:
+    def _ocr():
         engine = request.app.state.engine.scoped(
             catalog_store=stores.catalog_read, receipt_store=stores.receipts, storage_store=None
         )
-        return engine.process(data, user_id=user_id)
+        return engine, engine.ocr_pass(data)
 
     # asyncio.Lock: waiting requests queue on the event loop instead of each pinning a worker thread
     async with request.app.state.ocr_lock:
-        return await run_in_threadpool(_process)
+        engine, found = await run_in_threadpool(_ocr)
+    return await run_in_threadpool(engine.postprocess, found, user_id=user_id)
+
+
+async def jpeg_of(request: Request, data: bytes) -> bytes:
+    """data as an upright JPEG (long side <= 2400 px), in memory, at most MAX_PARALLEL_JPEG conversions at a time."""
+    async with request.app.state.jpeg_slots:
+        try:
+            return await run_in_threadpool(to_jpeg_bytes, data)
+        except Exception:  # truncated or hostile pixel data that passed the header check
+            raise HTTPException(400, "Unreadable or corrupt file.") from None
 
 
 async def run_learn(request: Request, stores: UserStores, receipt: ReceiptData, **kwargs):

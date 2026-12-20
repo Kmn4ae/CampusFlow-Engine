@@ -1,9 +1,93 @@
+import random
 import unittest
 
 from engine import EngineConfig
-from engine.ocr_paddle import PaddleOcrBackend, group_tokens_into_lines, merge_overlapping_tokens
+from engine.ocr_paddle import (
+    PaddleOcrBackend,
+    _compact_text,
+    _is_numeric_text,
+    _overlap_area,
+    _shared_boundary_chars,
+    group_tokens_into_lines,
+    merge_overlapping_tokens,
+)
 from engine.parser import ReceiptParser
 from engine.schemas import BoundingBox, OcrToken
+
+
+# The previous implementation, kept as the reference: after every edit it started over from the first pair.
+def _restarting_merge(
+    tokens: list[OcrToken],
+    polys: list[list[list[float]]],
+) -> tuple[list[OcrToken], list[list[list[float]]]]:
+    # ponytail: O(n^2) pair scan per page; fine for receipts (~hundreds of boxes).
+    items = list(zip(tokens, polys))
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(items)):
+            for j in range(i + 1, len(items)):
+                (a, pa), (b, pb) = items[i], items[j]
+                if a.page != b.page:
+                    continue
+                inter = _overlap_area(a.bbox, b.bbox)
+                if inter <= 0:
+                    continue
+                at, bt = _compact_text(a.text), _compact_text(b.text)
+                small_area = min(
+                    a.bbox.width * a.bbox.height, b.bbox.width * b.bbox.height
+                ) or 1.0
+                if inter / small_area >= 0.8 and (at in bt or bt in at):
+                    keep_a = (len(at), a.confidence) >= (len(bt), b.confidence)
+                    del items[j if keep_a else i]
+                    changed = True
+                    break
+
+                left, right = (items[i], items[j]) if a.bbox.x1 <= b.bbox.x1 else (items[j], items[i])
+                (lt_tok, lp), (rt_tok, rp) = left, right
+                v_overlap = min(a.bbox.y2, b.bbox.y2) - max(a.bbox.y1, b.bbox.y1)
+                if (
+                    v_overlap < 0.6 * min(a.bbox.height, b.bbox.height)
+                    or _is_numeric_text(lt_tok.text)
+                    or _is_numeric_text(rt_tok.text)
+                ):
+                    continue
+                k = _shared_boundary_chars(lt_tok, rt_tok)
+                if k == 0:
+                    continue
+                merged_poly = [lp[0], rp[1], rp[2], lp[3]] if len(lp) >= 4 and len(rp) >= 4 else lp
+                merged = OcrToken(
+                    text=_compact_text(lt_tok.text) + _compact_text(rt_tok.text)[k:],
+                    confidence=min(lt_tok.confidence, rt_tok.confidence),
+                    bbox=BoundingBox(
+                        x1=min(a.bbox.x1, b.bbox.x1),
+                        y1=min(a.bbox.y1, b.bbox.y1),
+                        x2=max(a.bbox.x2, b.bbox.x2),
+                        y2=max(a.bbox.y2, b.bbox.y2),
+                    ),
+                    page=a.page,
+                )
+                items[i] = (merged, merged_poly)
+                del items[j]
+                changed = True
+                break
+            if changed:
+                break
+    return [t for t, _ in items], [p for _, p in items]
+
+
+
+
+def _random_page(rng: random.Random):
+    tokens, polys = [], []
+    for _ in range(rng.randint(0, 14)):
+        text = "".join(rng.choice("가나다라마바사12") for _ in range(rng.randint(1, 5)))
+        x1, y1 = rng.uniform(0, 60), rng.choice([0, 0, 3, 40]) + rng.uniform(0, 4)
+        w, h = rng.uniform(8, 20) * len(text), rng.uniform(10, 18)
+        tokens.append(OcrToken(text=text, confidence=round(rng.random(), 2), page=rng.choice([1, 1, 1, 2]),
+                               bbox=BoundingBox(x1=x1, y1=y1, x2=x1 + w, y2=y1 + h)))
+        polys.append([[x1, y1], [x1 + w, y1], [x1 + w, y1 + h], [x1, y1 + h]])
+    return tokens, polys
 
 
 def _tok(text, x1, y1, x2, y2, conf=0.95):
@@ -107,3 +191,22 @@ class TestBackendWiring(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMergeMatchesRestartingReference(unittest.TestCase):
+    def test_same_tokens_and_polygons_as_starting_over_after_every_edit(self):
+        edited = 0
+        for seed in range(3000):
+            tokens, polys = _random_page(random.Random(seed))
+            want = _restarting_merge(list(tokens), [list(p) for p in polys])
+            got = merge_overlapping_tokens(list(tokens), [list(p) for p in polys])
+            edited += len(want[0]) != len(tokens)
+            self.assertEqual(got, want, f"seed {seed}")
+        self.assertGreater(edited, 500)  # the pages really do get merged, so this compares something
+
+
+class TestWordBoxDefault(unittest.TestCase):
+    def test_word_boxes_are_off_by_default_but_still_a_field(self):
+        # nothing reads them (tokens come from rec_texts / rec_polys), so computing them is wasted time
+        self.assertIs(EngineConfig().return_word_box, False)
+        self.assertIs(EngineConfig(return_word_box=True).return_word_box, True)

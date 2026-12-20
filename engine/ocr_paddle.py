@@ -71,6 +71,52 @@ def _shared_boundary_chars(left: OcrToken, right: OcrToken) -> int:
     return 0
 
 
+def _pair_edit(
+    first: tuple[OcrToken, list[list[float]]], second: tuple[OcrToken, list[list[float]]]
+) -> tuple[str, bool | tuple[OcrToken, list[list[float]]]] | None:
+    """What merge_overlapping_tokens does with two boxes (first sits before second in the list), or None.
+
+    ("drop", True) drops second, ("drop", False) drops first, ("merge", item) replaces first with the stitched item
+    and drops second.
+    """
+    (a, _), (b, _) = first, second
+    if a.page != b.page:
+        return None
+    inter = _overlap_area(a.bbox, b.bbox)
+    if inter <= 0:
+        return None
+    at, bt = _compact_text(a.text), _compact_text(b.text)
+    small_area = min(a.bbox.width * a.bbox.height, b.bbox.width * b.bbox.height) or 1.0
+    if inter / small_area >= 0.8 and (at in bt or bt in at):
+        return "drop", (len(at), a.confidence) >= (len(bt), b.confidence)
+
+    left, right = (first, second) if a.bbox.x1 <= b.bbox.x1 else (second, first)
+    (lt_tok, lp), (rt_tok, rp) = left, right
+    v_overlap = min(a.bbox.y2, b.bbox.y2) - max(a.bbox.y1, b.bbox.y1)
+    if (
+        v_overlap < 0.6 * min(a.bbox.height, b.bbox.height)
+        or _is_numeric_text(lt_tok.text)
+        or _is_numeric_text(rt_tok.text)
+    ):
+        return None
+    k = _shared_boundary_chars(lt_tok, rt_tok)
+    if k == 0:
+        return None
+    merged_poly = [lp[0], rp[1], rp[2], lp[3]] if len(lp) >= 4 and len(rp) >= 4 else lp
+    merged = OcrToken(
+        text=_compact_text(lt_tok.text) + _compact_text(rt_tok.text)[k:],
+        confidence=min(lt_tok.confidence, rt_tok.confidence),
+        bbox=BoundingBox(
+            x1=min(a.bbox.x1, b.bbox.x1),
+            y1=min(a.bbox.y1, b.bbox.y1),
+            x2=max(a.bbox.x2, b.bbox.x2),
+            y2=max(a.bbox.y2, b.bbox.y2),
+        ),
+        page=a.page,
+    )
+    return "merge", (merged, merged_poly)
+
+
 def merge_overlapping_tokens(
     tokens: list[OcrToken],
     polys: list[list[list[float]]],
@@ -86,60 +132,37 @@ def merge_overlapping_tokens(
     2. Fragment: boxes on the same line overlap horizontally and share boundary characters backed by
        that overlap -> one token with the duplicated characters collapsed. Numeric-looking tokens
        are never stitched, so amounts/quantities in adjacent columns can't be fused.
+
+    The first pair (in list order) that qualifies is edited, then the search starts over. Starting over from the top
+    is what makes the result well defined; here it is done without the rescans: before the pair (i, j) every pair
+    was already checked and had nothing to do, and an edit changes at most the item at i, so only the pairs that
+    contain it are looked at again.
     """
     # ponytail: O(n^2) pair scan per page; fine for receipts (~hundreds of boxes).
     items = list(zip(tokens, polys))
-    changed = True
-    while changed:
-        changed = False
-        for i in range(len(items)):
-            for j in range(i + 1, len(items)):
-                (a, pa), (b, pb) = items[i], items[j]
-                if a.page != b.page:
-                    continue
-                inter = _overlap_area(a.bbox, b.bbox)
-                if inter <= 0:
-                    continue
-                at, bt = _compact_text(a.text), _compact_text(b.text)
-                small_area = min(
-                    a.bbox.width * a.bbox.height, b.bbox.width * b.bbox.height
-                ) or 1.0
-                if inter / small_area >= 0.8 and (at in bt or bt in at):
-                    keep_a = (len(at), a.confidence) >= (len(bt), b.confidence)
-                    del items[j if keep_a else i]
-                    changed = True
-                    break
-
-                left, right = (items[i], items[j]) if a.bbox.x1 <= b.bbox.x1 else (items[j], items[i])
-                (lt_tok, lp), (rt_tok, rp) = left, right
-                v_overlap = min(a.bbox.y2, b.bbox.y2) - max(a.bbox.y1, b.bbox.y1)
-                if (
-                    v_overlap < 0.6 * min(a.bbox.height, b.bbox.height)
-                    or _is_numeric_text(lt_tok.text)
-                    or _is_numeric_text(rt_tok.text)
-                ):
-                    continue
-                k = _shared_boundary_chars(lt_tok, rt_tok)
-                if k == 0:
-                    continue
-                merged_poly = [lp[0], rp[1], rp[2], lp[3]] if len(lp) >= 4 and len(rp) >= 4 else lp
-                merged = OcrToken(
-                    text=_compact_text(lt_tok.text) + _compact_text(rt_tok.text)[k:],
-                    confidence=min(lt_tok.confidence, rt_tok.confidence),
-                    bbox=BoundingBox(
-                        x1=min(a.bbox.x1, b.bbox.x1),
-                        y1=min(a.bbox.y1, b.bbox.y1),
-                        x2=max(a.bbox.x2, b.bbox.x2),
-                        y2=max(a.bbox.y2, b.bbox.y2),
-                    ),
-                    page=a.page,
-                )
-                items[i] = (merged, merged_poly)
-                del items[j]
-                changed = True
-                break
-            if changed:
-                break
+    i, j = 0, 1
+    while i < len(items):
+        if j >= len(items):
+            i, j = i + 1, i + 2
+            continue
+        edit = _pair_edit(items[i], items[j])
+        if edit is None:
+            j += 1
+            continue
+        kind, what = edit
+        if kind == "drop":
+            del items[j if what else i]  # dropping j keeps scanning i against the item that moved into j
+            if not what:
+                j = i + 1  # item i is now the old i+1: its pairs were not looked at yet
+            continue
+        items[i] = what  # type: ignore[assignment]
+        del items[j]
+        # the stitched item may now pair with an earlier one: the first such pair comes first in the scan order
+        earlier = next((a for a in range(i) if _pair_edit(items[a], items[i]) is not None), None)
+        if earlier is not None:
+            i, j = earlier, i
+        else:
+            j = i + 1
     return [t for t, _ in items], [p for _, p in items]
 
 

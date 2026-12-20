@@ -1,5 +1,5 @@
 from copy import copy, deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -61,6 +61,60 @@ def _score_receipt(receipt: ReceiptData) -> float:
         avg_conf = sum(it.confidence for it in receipt.items) / len(receipt.items)
         score += avg_conf * 10.0
     return score
+
+
+_EXT_BY_FORMAT = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}
+
+
+def _image_format(raw: bytes) -> str:
+    from io import BytesIO
+
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(raw)) as img:
+            return img.format or ""
+    except Exception:
+        return ""
+
+
+class ArchiveImageError(ValueError):
+    """The photo to archive cannot be decoded (a HEIC whose header is fine but whose body is cut off, say)."""
+
+
+def _archive_copy(source: "str | Path | bytes | None", filename: str, file_hash: str) -> tuple[bytes, str, str]:
+    """(bytes, file name, SHA-256) to store for a receipt photo. An iPhone HEIC is stored as a JPEG, which a browser
+    can show; the name and hash then describe the stored JPEG. receipt.file_hash stays the original's, so duplicate
+    detection and the FILE_CHANGED check still speak about the file the user sent."""
+    from .converter import is_heif, to_jpeg_bytes
+
+    assert isinstance(source, (bytes, bytearray))  # learn() read the file once before any upload
+    raw = bytes(source)
+    if not is_heif(raw):
+        if Path(filename).suffix.lower() in (".heic", ".heif"):
+            # named like a HEIC but it is not one: name it by what it is, or the store labels it image/heic
+            kind = ".pdf" if raw.lstrip().startswith(b"%PDF") else _EXT_BY_FORMAT.get(_image_format(raw), ".bin")
+            filename = "receipt" + kind
+        return raw, filename, file_hash
+    try:
+        jpeg = to_jpeg_bytes(raw)
+    except MemoryError:
+        raise  # a full server is not a corrupt photo: keep it a 500 instead of telling the user to re-upload
+    except Exception:
+        raise ArchiveImageError("Unreadable or corrupt image.") from None
+    return jpeg, "receipt.jpg", hashlib.sha256(jpeg).hexdigest()
+
+
+@dataclass(slots=True)
+class OcrPass:
+    """What ReceiptOcrEngine.ocr_pass() hands to postprocess(): the parsed receipt and the image facts it needs."""
+
+    source: bytes
+    receipt: ReceiptData
+    min_blur: float | None
+    is_too_small: bool
+    is_blurry: bool
+    image_quality_poor: bool
 
 
 class ReceiptOcrEngine:
@@ -188,6 +242,11 @@ class ReceiptOcrEngine:
         return has_receipt_signal
 
     def process(self, source: "str | Path | bytes", *, user_id: str | None = None) -> ReceiptData:
+        return self.postprocess(self.ocr_pass(source), user_id=user_id)
+
+    def ocr_pass(self, source: "str | Path | bytes") -> OcrPass:
+        """The half of process() that uses the shared OCR models and pdfium: callers that share one engine
+        between threads hold their OCR lock around this and release it before postprocess()."""
         from .converter import _normalize_lighting_bgr, load_images, measure_sharpness
 
         # Read the file once: OCR and file_hash then describe the same bytes, which a later upload is
@@ -254,6 +313,14 @@ class ReceiptOcrEngine:
                     receipt.validation.warnings.append(
                         f"2차 구김 펴기 인식 실패 ({type(exc).__name__}): 1차 인식 결과를 사용합니다."
                     )
+
+        return OcrPass(source, receipt, min_blur, is_too_small, is_blurry, image_quality_poor)
+
+    def postprocess(self, found: OcrPass, *, user_id: str | None = None) -> ReceiptData:
+        """The half of process() that needs no OCR model: catalog normalization, hashes, the format gate and the
+        duplicate lookup (network calls). Safe to run outside the OCR lock."""
+        source, receipt, min_blur = found.source, found.receipt, found.min_blur
+        is_too_small, is_blurry, image_quality_poor = found.is_too_small, found.is_blurry, found.image_quality_poor
 
         # Apply catalog-backed normalization & suggestions (Tier 1 barcode -> Tier 2 merchant -> Tier 3 global)
         if self.normalizer is not None:
@@ -340,6 +407,7 @@ class ReceiptOcrEngine:
             and source_file is not None
             and self.storage_store is not None
         )
+        archived: tuple[bytes, str, str] | None = None
         if should_upload:
             # Snapshot the file now and check it against the OCR-time hash before any catalog write,
             # so a changed file is refused cleanly and exactly these bytes are archived.
@@ -350,6 +418,8 @@ class ReceiptOcrEngine:
             if receipt.file_hash and receipt.file_hash != snapshot_hash:
                 raise ValueError(FILE_CHANGED_MESSAGE)
             receipt.file_hash = snapshot_hash
+            # Decode before the catalog is taught: a photo that cannot be archived must change nothing
+            archived = _archive_copy(source_file, source_filename, receipt.file_hash)
         elif source_file is not None and not receipt.file_hash:
             receipt.file_hash = compute_file_hash(source_file)
         receipt.receipt_fingerprint = compute_receipt_fingerprint(
@@ -396,11 +466,12 @@ class ReceiptOcrEngine:
                 receipt.duplicate_reason = dup.match_type
                 final_image = dup.image_path
                 backfilled = False
-                if should_upload and not dup.image_path and self.storage_store is not None:
+                if archived is not None and not dup.image_path and self.storage_store is not None:
+                    archive, archive_name, archive_hash = archived
                     final_image = self.storage_store.upload_receipt_file(
-                        source_file,
-                        filename=source_filename,
-                        file_hash=receipt.file_hash,
+                        archive,
+                        filename=archive_name,
+                        file_hash=archive_hash,
                         user_id=user_id,
                     )
                     backfilled = True
@@ -424,11 +495,12 @@ class ReceiptOcrEngine:
                 )
 
         uploaded_path = receipt.image_path
-        if should_upload and self.storage_store is not None:
+        if archived is not None and self.storage_store is not None:
+            archive, archive_name, archive_hash = archived
             uploaded_path = self.storage_store.upload_receipt_file(
-                source_file,
-                filename=source_filename,
-                file_hash=receipt.file_hash,
+                archive,
+                filename=archive_name,
+                file_hash=archive_hash,
                 user_id=user_id,
             )
             receipt.image_path = uploaded_path
@@ -469,6 +541,7 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "AliasEntry",
+    "ArchiveImageError",
     "CatalogItemEntry",
     "CatalogStore",
     "DuplicateMatch",
