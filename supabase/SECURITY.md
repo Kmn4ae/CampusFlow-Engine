@@ -58,6 +58,7 @@
 | `reorder_categories` (`reorderCategories`) | 열린 연도의 active 임원(다른 조직·닫힌 연도·비임원 거부) | category_reorder §3: 권한이 없습니다 |
 | | ids가 그 조직·종류의 항목 전체와 같음, 알려진 종류 | category_reorder §2·§4: 항목 목록이 바뀌었습니다 / §2: 알 수 없는 항목 종류 |
 | `attach_evidence` (`attachEvidence`) | 경로가 `<내 uid>/evidence/<파일>`이거나 원본 증빙 이어받기, `..` 금지 | evidence §2: 내가 올린 증빙 파일만 |
+| `attach_evidence` (환불 항목) | 학생 환불 거래에는 일반 증빙을 붙일 수 없음(추가 증빙으로만). 떼기(빈 경로)는 가능. 환불 항목으로 바뀐 행·이어받은 증빙은 트리거 `blank_refund_evidence`가 비움 | refund_engine §6(거부)·§9(트리거), 변이: 거부 제거·트리거 제거·카테고리 변경 무시 |
 | | 읽을 수 있는 행, 작성자이고 제출 전, 이월금 아님 | evidence §3: 거래를 찾을 수 없습니다, 제출 전, 이월금에는 |
 | | 같은 증빙 거부(허용하면 의심 표시) | evidence §4: 이미 장부에 같은 증빙 |
 | | 닫힌 연도 거부 | evidence §9: 권한이 없습니다 |
@@ -74,7 +75,8 @@
 | | **잔액 연쇄**: `잔액(i) = 잔액(i-1) − 출금(i) + 입금(i)`이고 시간이 거꾸로 가지 않음(어긋나면 파일 전체 거부) | bank_rows §2: 잔액이 앞줄과 이어지지 않거나 |
 | | **이어짐 검사**: 저장된 내역이 있고 겹치는 행이 없는데 저장된 잔액에서 이어지지도, 저장된 내역으로 이어지지도 않으면 거부(`p_allow_gap`으로 허용) | bank_rows §3 |
 | | 이미 있는 행(시각·금액·잔액·파일 안 순번 같음)은 건너뜀(같은 초의 입금·출금·입금처럼 같아 보이는 행도 순번으로 모두 저장), 시각은 한국 시간으로 저장, 없는 날짜(02-30)와 `p_allow_gap = NULL`도 거부 | bank_rows §1b·§2·§3 |
-| `link_bank_row` (Web 4-1 PR) | 명단을 읽을 수 있는 임원이 본 은행 행, 그 거래의 연도에 쓸 수 있는 임원(`can_write_year`), 같은 조직 | bank_rows §5: 은행 내역을 찾을 수 없습니다, 거래를 찾을 수 없습니다 |
+| `link_bank_row` (Web 4-1 PR) | 명단을 읽을 수 있는 임원이 본 은행 행, 그 거래의 연도에 쓸 수 있는 임원(`can_write_year`), 같은 조직 | bank_rows §5: 은행 내역을 찾을 수 없습니다, 거래를 찾을 수 없습니다. 잠금 순서는 거래(`for share`) → 은행 행(`for update`): 거래 상태·금액 변경 트리거 `release_bank_links`도 같은 순서 |
+| 거래 반려·취소·대체·무효·금액·종류 변경 (트리거 `release_bank_links`) | 그 거래와 짝이던 은행 행의 `transaction_id`를 비움(수정본이 승인돼 원본이 대체돼도 옮기지 않고 풀기만, 임원이 새 거래와 다시 짝지음) | bank_rows §7: 반려·취소·무효·대체 각각, 변이: 트리거 제거·상태 하나씩 제거 |
 | | 제출된 기록 행만(초안·반려·취소·대체·취소 요청 행 거부), 출금 = 지출·입금 = 수입, 금액 같음 | bank_rows §5: 제출된 거래만, 방향과 금액이 같은 거래만 |
 | | 거래 하나에 은행 행 하나(unique), 다시 연결하면 앞의 짝을 바꿈 | bank_rows §5: 이미 다른 은행 내역과 연결 |
 | `unlink_bank_row` (Web 4-1 PR) | 은행 행을 읽을 수 있고 그 조직의 열린 연도 임원, 이미 비어 있으면 그대로 | bank_rows §5: 고칠 권한이 없습니다 / 찾을 수 없습니다 |
@@ -127,7 +129,7 @@
 - **순납부액** = 과거 납부(음수 조정 포함) + 승인된 학생회비 입금 연결 − 승인된 환불. 연결할 때(`set_refund_link`)·제출할 때·**최종 승인 직전**(`sign_transaction`)에 학생 행을 잠그고 본다. 같은 학생의 두 환불이 각각 한도 안이어도 둘 다 승인될 수는 없다: `refund_engine §7`, 동시 실행 확인은 PR 설명. 수정본은 바꾸는 원본의 환불을 빼고 계산한다. 잠금 순서는 거래 → 학생으로 모든 경로가 같다.
 - 이 마이그레이션 전에 이미 올라간 '환불' 거래는 학생 연결이 없다. 승인 대기 중인 것은 **최종 승인 때 거부**된다(반려 → 학생 연결 → 다시 제출): `refund_engine §7c`. 이미 승인된 것은 순납부액에 잡히지 않는다(과거 환불을 소급해 연결하지 않음). 적용 전에 '환불' 항목의 진행 중 거래를 점검한다.
 - 제출할 때 `set_refund_link`의 계산액·사유 규칙을 다시 본다(연결 뒤 금액을 바꾼 경우): `refund_engine §6`.
-- 알려진 빈틈 2: 같은 파일 경로를 작성자가 일부러 영수증(`evidence_path`)과 추가 증빙에 모두 붙이면, 영수증 쪽 규칙(`can_read_year`)으로 지난 임원도 읽을 수 있다. 자기 폴더의 파일을 스스로 붙이는 경우만 가능하다(남의 경로는 붙일 수 없음). Storage 객체 존재 확인은 2계단 결정대로 하지 않는다.
+- ~~알려진 빈틈 2~~ (20261220에서 닫음): 환불 거래에는 일반 증빙(`evidence_path`)을 붙일 수 없다(`attach_evidence` 거부 + 트리거). 일반 증빙은 `can_read_year`로 지난 임원도 읽기 때문이다. 단, 이 마이그레이션 전에 이미 일반 증빙이 붙은 환불 거래가 있는지는 라이브에서 `select count(*) from public.transactions t join public.categories c on c.id = t.category_id where c.student_refund and t.evidence_path <> ''`로 확인해야 한다(있으면 처리 방법을 따로 정함). Storage 객체 존재 확인은 2계단 결정대로 하지 않는다.
 - 알려진 빈틈(`shortcut:` 주석): 환불 뒤에 학생회비 입금을 무효화하거나(승인과 동시에 일어나는 경우 포함) 과거 납부를 음수로 조정하면 순납부액이 음수가 될 수 있다. 막지 않는다.
 - `student_refunds`·`transaction_evidences`는 명단과 같은 범위(`can_read_roster`)만 읽고, 남의 미제출 초안은 초안처럼 숨는다. 통장 사본·학적 변동 확인서는 영수증보다 민감해서 지난 임원은 연도를 읽을 수 있어도 못 본다. Storage의 `can_read_evidence`도 같은 범위로 추가 증빙 경로를 판정한다: `refund_engine §8·§9`.
 - `fee_policies`(연도별 환불 세칙)는 개인정보가 아니어서 조직 임원이 읽는다. 승인된 변경 요청 `fee_policy`로만 새 **버전**이 생기고, 행은 고치거나 지우지 않는다(트리거). 적용 중인 세칙 = 가장 최근 연도의 최신 버전: `refund_engine §3`.
@@ -190,4 +192,4 @@
 5. 이 문서의 표를 갱신한다.
 
 ## 새 테이블을 추가할 때
-Supabase 기본 권한(`default_acl` 행) 때문에 public의 새 테이블에는 anon·authenticated 전체 권한이 붙는다(2026-12-13 라이브 확인). 같은 마이그레이션에서 `revoke`하고, `verify/live_check.sql`의 `t` 목록에 넣는다. 목록에 없는 표는 `tables_rls_on`·`policies_one_select_each`·`table_grants`가 보지 않는다.
+Supabase 기본 권한(`default_acl` 행) 때문에 public의 새 테이블에는 anon·authenticated 전체 권한이 붙는다(2026-12-13 라이브 확인). 같은 마이그레이션에서 `revoke`하고, `verify/live_check.sql`의 `t` 목록에 넣는다. 목록에 없는 표는 `tables_rls_on`·`policies_one_select_each`·`table_grants`가 보지 않는다. 영수증·카탈로그 5개 표는 정책이 표마다 달라 `t` 목록에 넣지 않고 `legacy_tables` 검사가 따로 본다(20261220에서 권한 회수: anon 0, authenticated는 읽기(영수증 두 표는 소유자 RLS 아래 쓰기도), TRUNCATE·REFERENCES·TRIGGER 없음). 참고: PG17의 `MAINTAIN` 권한은 다른 업무 표에 아직 남아 있다(PostgREST로는 쓸 수 없음).

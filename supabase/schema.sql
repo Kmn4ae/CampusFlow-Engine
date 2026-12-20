@@ -2287,6 +2287,11 @@ begin
         where id = p_id;
         return false;
     end if;
+    -- A refund's papers (bank copy, 학적 documents) are student data: only the extra evidences carry them, which the roster
+    -- readers alone can open. This file would be readable by every officer of the year (can_read_evidence)
+    if exists (select 1 from public.categories c where c.id = v_tx.category_id and c.student_refund) then
+        raise exception '학생 환불 서류는 추가 증빙으로만 붙일 수 있습니다';
+    end if;
     select * into v_orig from public.transactions where id = v_tx.replaces_id;
     if found and v_orig.evidence_path <> '' and v_path = v_orig.evidence_path then
         v_hash := v_orig.evidence_hash;
@@ -2924,15 +2929,17 @@ declare
     r public.bank_rows;
     t public.transactions;
 begin
-    select * into r from public.bank_rows where id = p_row for update;
+    select * into r from public.bank_rows where id = p_row;
     if not found or not private.can_read_roster(r.org_id) then
         raise exception '은행 내역을 찾을 수 없습니다';
     end if;
-    -- share lock: a cancel or revision of the transaction waits for this pairing instead of slipping in between
+    -- Lock order transaction, then bank row: releasing the pairing (a trigger of the transaction update) takes the same order.
+    -- The share lock makes a cancel or revision of the transaction wait for this pairing instead of slipping in between
     select * into t from public.transactions where id = p_tx for share;
     if not found or t.org_id <> r.org_id or not private.can_write_year(t.fiscal_year_id) then
         raise exception '거래를 찾을 수 없습니다';
     end if;
+    select * into r from public.bank_rows where id = p_row for update;
     if t.action <> 'record' or t.status not in ('confirming', 'approving', 'approved') then
         raise exception '제출된 거래만 연결할 수 있습니다';
     end if;
@@ -4621,3 +4628,76 @@ revoke all on function public.remove_transaction_evidence(bigint) from public, a
 grant execute on function public.set_refund_link(bigint, jsonb) to authenticated;
 grant execute on function public.add_transaction_evidence(bigint, text, text, text) to authenticated;
 grant execute on function public.remove_transaction_evidence(bigint) to authenticated;
+
+-- Before step 6 (2026-12-20). Existing projects: run supabase/migrations/20261220_pre_step6_hardening.sql once.
+-- The migration also replaces public.attach_evidence and public.link_bank_row (already updated above).
+
+-- Any other way a refund row could end up holding a general evidence (a draft changed into 환불, a correction copying the
+-- original's file) loses it: only the evidence columns change, and only when the category or the file changes
+create or replace function private.blank_refund_evidence()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+    if new.evidence_path <> ''
+       and (tg_op = 'INSERT' or new.category_id is distinct from old.category_id
+            or new.evidence_path is distinct from old.evidence_path)
+       and exists (select 1 from public.categories c where c.id = new.category_id and c.student_refund) then
+        new.evidence_path := '';
+        new.evidence_hash := '';
+        new.evidence_fingerprint := '';
+        new.evidence_total := null;
+        new.duplicate_suspect := false;
+    end if;
+    return new;
+end;
+$$;
+revoke all on function private.blank_refund_evidence() from public, anon, authenticated;
+drop trigger if exists transactions_blank_refund_evidence on public.transactions;
+create trigger transactions_blank_refund_evidence before insert or update on public.transactions
+    for each row execute function private.blank_refund_evidence();
+
+-- A transaction that was rejected, cancelled, replaced or voided (or whose amount or kind changed) is no longer what the bank
+-- row was paired with: the pairing is released and the withdrawal needs its evidence again until someone pairs it anew
+create or replace function private.release_bank_links()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+    update public.bank_rows set transaction_id = null where transaction_id = new.id;
+    return null;
+end;
+$$;
+revoke all on function private.release_bank_links() from public, anon, authenticated;
+drop trigger if exists transactions_release_bank_links on public.transactions;
+create trigger transactions_release_bank_links after update of status, amount, kind on public.transactions
+    for each row
+    when (new.status in ('rejected', 'cancelled', 'replaced', 'voided')
+          or new.amount is distinct from old.amount or new.kind is distinct from old.kind)
+    execute function private.release_bank_links();
+
+
+-- 영수증·카탈로그 표(1206·1210): 이 표들은 RLS가 소유자·읽기 전용을 정하고, 권한은 Supabase 기본값(전체)이 남아 있었다
+do $$
+declare
+    t text;
+begin
+    foreach t in array array['receipts', 'receipt_items', 'catalog_merchants', 'catalog_items', 'catalog_aliases'] loop
+        if to_regclass('public.' || t) is null then
+            continue; -- a scratch chain without the receipt tables
+        end if;
+        -- all privileges off, then only what the screens and the receipt API use: the owner tables read and write under their
+        -- RLS policies, the catalog reads (it is learned through the secret key). No TRUNCATE (RLS does not stop it), no MAINTAIN
+        execute format('revoke all on public.%I from anon', t);
+        execute format('revoke all on public.%I from authenticated', t);
+        execute format('grant select on public.%I to authenticated', t);
+        if t in ('receipts', 'receipt_items') then
+            execute format('grant insert, update, delete on public.%I to authenticated', t);
+        end if;
+    end loop;
+end $$;
+
