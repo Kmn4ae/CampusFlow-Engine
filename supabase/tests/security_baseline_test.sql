@@ -1,7 +1,8 @@
 -- Security baseline (step 2.5): what the per-RPC tests leave implicit.
 --   1. anon cannot run any function in public or private (actually invoked, not only the catalog check)
---   2. A signed-in role with no user (auth.uid() null) is refused by every write RPC (25), with arguments that would succeed
---      for the right officer, and nothing is written
+--   2. A signed-in role with no user (auth.uid() null) is refused by every write RPC (30), with arguments that would succeed
+--      for the right officer, and nothing is written. 2b: a year with a requested close refuses the 25 ledger write RPCs
+--      (20261223 freeze), and the same calls work again after the request is withdrawn
 --   3. audit_log follows the source row: other organizations see none of it (transactions, categories, events), a
 --      draft's history stays the author's until submitted, then the year's officers read all of it (intended)
 --   9. the set helpers behind the RLS policies (20261221) equal the scalar helpers for every user, and the guarded tables
@@ -13,7 +14,8 @@
 --        -f ../migrations/20261214_category_reorder.sql -f ../migrations/20261215_evidence.sql \
 --        -f ../migrations/20261215_evidence_storage.sql -f ../migrations/20261216_students_fees.sql \
 --        -f ../migrations/20261217_bank_rows.sql -f ../migrations/20261218_event_fees.sql -f ../migrations/20261219_refund_engine.sql \
---        -f ../migrations/20261220_pre_step6_hardening.sql -f ../migrations/20261221_rls_initplan_and_indexes.sql -f security_baseline_test.sql
+--        -f ../migrations/20261220_pre_step6_hardening.sql -f ../migrations/20261221_rls_initplan_and_indexes.sql \
+--        -f ../migrations/20261223_fiscal_year_close_and_handover.sql -f security_baseline_test.sql
 -- Same fixture as evidence_test.sql (dept-a 2026 open: 1 학회장, 2 총무, 3 부학회장; dept-b 2026 open: 4, 5, 7;
 -- 8 has no membership).
 \set ON_ERROR_STOP 1
@@ -161,7 +163,9 @@ create function pg_temp.footprint() returns text language sql security definer a
         (select string_agg(x::text, ',' order by x.id) from public.event_payments x),
         (select string_agg(x::text, ',' order by x.id) from public.fee_policies x),
         (select string_agg(x::text, ',' order by x.id) from public.student_refunds x),
-        (select string_agg(x::text, ',' order by x.id) from public.transaction_evidences x)))
+        (select string_agg(x::text, ',' order by x.id) from public.transaction_evidences x),
+        (select string_agg(x::text, ',' order by x.id) from public.fiscal_year_closings x),
+        (select string_agg(x::text, ',' order by x.id) from public.fiscal_years x)))
 $$;
 
 -- 1. anon: every function in public and private is refused by the privilege check (trigger functions cannot be
@@ -186,7 +190,7 @@ begin
     perform pg_temp.check(n >= 42, format('anon tried every function (%s; 42 = the ledger migrations alone)', n));
 end $$;
 
--- 2. Signed-in role, no user: the 25 write RPCs, each with arguments that work for the right officer
+-- 2. Signed-in role, no user: the 30 write RPCs, each with arguments that work for the right officer
 do $$
 declare
     d bigint;
@@ -234,6 +238,38 @@ begin
     select org_id, id, pg_temp.path(2, 'extra.pdf'), 'h' from public.transactions where id = pg_temp.get('refund');
     perform pg_temp.put('extra', (select max(id) from public.transaction_evidences));
 end $$;
+-- Year-end close fixtures in two organizations of their own (dept-y: a requested close, 10 = 학회장, 11 = 총무; dept-z: 2025 closed
+-- with a 5,000 won close, 2026 pending, 12 = 학회장 and 13 = 총무 of 2025), so nothing else in this file is frozen or opened
+do $$
+begin
+    reset role;
+    insert into auth.users (id) select pg_temp.u(n) from generate_series(10, 13) n;
+    insert into public.organizations (slug, name) values ('dept-y', '학과 Y'), ('dept-z', '학과 Z');
+    insert into public.org_roles (org_id, name, sort_order, can_approve, can_proxy_approve, can_confirm)
+    select o.id, r.name, r.ord, r.ap, r.px, r.cf
+    from public.organizations o
+    cross join (values ('학회장', 1, true, false, false), ('부학회장', 2, false, true, false),
+                       ('총무', 3, false, false, true)) r(name, ord, ap, px, cf)
+    where o.slug in ('dept-y', 'dept-z');
+    insert into public.fiscal_years (org_id, year, starts_on, ends_on, status, closed_at)
+    select o.id, y.year, make_date(y.year, 1, 1), make_date(y.year, 12, 31), y.status,
+           case when y.status = 'closed' then now() end
+    from public.organizations o
+    join (values ('dept-y', 2026, 'open'), ('dept-z', 2025, 'closed'), ('dept-z', 2026, 'pending')) y(slug, year, status)
+      on y.slug = o.slug;
+    perform pg_temp.add_member('dept-y', 2026, '학회장', 10);
+    perform pg_temp.add_member('dept-y', 2026, '총무', 11);
+    perform pg_temp.add_member('dept-z', 2025, '학회장', 12);
+    perform pg_temp.add_member('dept-z', 2025, '총무', 13);
+    insert into public.fiscal_year_closings (org_id, fiscal_year_id, closing_balance_krw, missing_evidence_count,
+                                             duplicate_suspect_count, unlinked_bank_row_count, requested_by)
+    select org_id, id, 0, 0, 0, 0, pg_temp.u(11) from public.fiscal_years where id = pg_temp.year_id('dept-y', 2026);
+    perform pg_temp.put('closing', (select max(id) from public.fiscal_year_closings));
+    insert into public.fiscal_year_closings (org_id, fiscal_year_id, status, closing_balance_krw, missing_evidence_count,
+                                             duplicate_suspect_count, unlinked_bank_row_count, requested_by, approved_by, approved_at)
+    select org_id, id, 'closed', 5000, 0, 0, 0, pg_temp.u(13), pg_temp.u(12), now()
+    from public.fiscal_years where id = pg_temp.year_id('dept-z', 2025);
+end $$;
 create temp table calls (who int, sql text, refused text);
 insert into calls
 select v.who, v.sql, v.refused
@@ -241,7 +277,9 @@ from (select pg_temp.year_id('dept-a', 2026) as y, pg_temp.cat('dept-a', 'expens
              pg_temp.get('draft') as d, pg_temp.get('waiting') as w, pg_temp.get('approved') as a,
              pg_temp.get('request') as r, pg_temp.get('deposit') as f, pg_temp.get('student') as st, pg_temp.get('bankrow') as br,
              pg_temp.get('event') as ev, pg_temp.get('participant') as pt, pg_temp.get('fee_deposit') as ed,
-             pg_temp.get('refund') as rf, pg_temp.get('extra') as ex) k
+             pg_temp.get('refund') as rf, pg_temp.get('extra') as ex, pg_temp.get('closing') as cl,
+             pg_temp.year_id('dept-c', 2026) as yc, (select org_id from public.fiscal_years where id = pg_temp.year_id('dept-b', 2026)) as ob,
+             pg_temp.year_id('dept-z', 2026) as zn) k
 cross join lateral (values
     (2, format('select public.save_draft(null, %s, null, ''expense'', %s, ''2026-03-02'', 1, ''s'')', k.y, k.food),
         '이 연도 장부에 기록할 권한이 없습니다'),
@@ -288,15 +326,21 @@ cross join lateral (values
                'consumed_semesters', 1, 'deducted_items', '[]'::jsonb, 'applied_rate', 0.7, 'calculated_amount', 1000,
                'applied_rule_snapshot', '{}'::jsonb)), '거래를 찾을 수 없습니다'),
     (2, format('select public.add_transaction_evidence(%s, %L, ''h2'')', k.rf, pg_temp.path(2, 'more.pdf')), '거래를 찾을 수 없습니다'),
-    (2, format('select public.remove_transaction_evidence(%s)', k.ex), '거래를 찾을 수 없습니다')
+    (2, format('select public.remove_transaction_evidence(%s)', k.ex), '거래를 찾을 수 없습니다'),
+    -- 20261223: year-end close (each in an organization where the call is the right officer's valid one)
+    (5, format('select public.request_fiscal_year_close(%s, ''메모'')', k.yc), '연도 마감은 총무만 요청할 수 있습니다'),
+    (11, format('select public.cancel_fiscal_year_close(%s)', k.cl), '마감 요청을 찾을 수 없거나 철회할 권한이 없습니다'),
+    (10, format('select public.approve_fiscal_year_close(%s)', k.cl), '마감 요청을 찾을 수 없거나 승인할 권한이 없습니다'),
+    (4, format('select public.prepare_next_fiscal_year(%s)', k.ob), '다음 연도는 학회장이 준비할 수 있습니다'),
+    (12, format('select public.open_next_fiscal_year(%s)', k.zn), '다음 연도는 마감된 연도의 학회장이 열 수 있습니다')
 ) v(who, sql, refused);
 do $$
 declare
     c record;
     before text := pg_temp.footprint();
 begin
-    perform pg_temp.check((select count(distinct substring(sql from 'public\.([a-z_]+)\(')) from calls) = 25,
-                          'all 25 write RPCs are called');
+    perform pg_temp.check((select count(distinct substring(sql from 'public\.([a-z_]+)\(')) from calls) = 30,
+                          'all 30 write RPCs are called');
     for c in select * from calls loop
         perform pg_temp.no_session();
         perform pg_temp.fails(c.sql, 'P0001: ' || c.refused);
@@ -304,6 +348,40 @@ begin
         perform pg_temp.succeeds_then_undo(c.who, c.sql);
     end loop;
     perform pg_temp.check(pg_temp.footprint() = before, 'refused and undone calls leave every table as it was');
+end $$;
+
+-- 2b. The freeze (20261223): while dept-a 2026 has a requested close, each of the 25 ledger write RPCs is refused and
+--     writes nothing. The same calls work before (2) and after the request is withdrawn (the loop below), so the
+--     refusal comes from the freeze alone.
+do $$
+declare
+    c record;
+    v_close bigint;
+    v_frozen text;
+    n int := 0;
+begin
+    reset role;
+    insert into public.fiscal_year_closings (org_id, fiscal_year_id, closing_balance_krw, missing_evidence_count,
+                                             duplicate_suspect_count, unlinked_bank_row_count, requested_by)
+    select org_id, id, 0, 0, 0, 0, pg_temp.u(2) from public.fiscal_years where id = pg_temp.year_id('dept-a', 2026)
+    returning id into v_close;
+    v_frozen := pg_temp.footprint();
+    for c in select * from calls where sql !~ 'fiscal_year' loop
+        perform pg_temp.as_user(c.who);
+        perform pg_temp.fails(c.sql, '%');
+        reset role;
+        n := n + 1;
+    end loop;
+    perform pg_temp.check(n = 26, format('the freeze was tried on every ledger call: 25 RPCs, save_draft twice (%s)', n));
+    perform pg_temp.check(pg_temp.footprint() = v_frozen, 'a frozen year: refused calls write nothing');
+    -- the 학회장 seat withdraws; the same transaction thaws the year
+    perform pg_temp.as_user(1);
+    perform public.cancel_fiscal_year_close(v_close);
+    reset role;
+    perform pg_temp.check((select status from public.fiscal_year_closings where id = v_close) = 'cancelled', 'withdrawn');
+    for c in select * from calls where sql !~ 'fiscal_year' loop
+        perform pg_temp.succeeds_then_undo(c.who, c.sql);
+    end loop;
 end $$;
 
 -- 3. audit_log follows the source row's own read rules

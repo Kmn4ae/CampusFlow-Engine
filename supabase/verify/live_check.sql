@@ -14,8 +14,8 @@
 --   같은 뜻인데 표기만 다르면 storage_ok를 그 표기로 고치는 PR을, 뜻이 다르면 정책을 고치는 마이그레이션을 연다.
 --   라이브 보안 확인 완료 = 이 파일 통과, 또는 실패 행이 모두 위 절차로 분류·처리됨.
 --
--- 측정 기준(20261221 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
---   public·private 함수 74개(public 31, private 43), security definer 61개, authenticated 실행 46개, anon 실행 0개,
+-- 측정 기준(20261223 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
+--   public·private 함수 82개(public 37, private 45), security definer 68개, authenticated 실행 52개, anon 실행 0개,
 --   PUBLIC 실행 0개. 숫자는 function_counts 행이 매번 다시 센다. (20261215까지: 42·35·30, 라이브 2026-12-13 일치)
 -- 새 함수를 추가하면 같은 PR에서 이 목록 + 실패 경로 테스트 + 변이 테스트를 함께 갱신한다(supabase/SECURITY.md).
 
@@ -27,9 +27,9 @@ with t(name) as (values ('organizations'),('org_roles'),('fiscal_years'),('membe
                         ('events'),('change_requests'),('request_signoffs'),
                         ('students'),('cohort_fees'),('student_payments'),('bank_rows'),
                         ('event_fees'),('event_participants'),('event_payments'),
-                        ('fee_policies'),('student_refunds'),('transaction_evidences')),
+                        ('fee_policies'),('student_refunds'),('transaction_evidences'),('fiscal_year_closings')),
 -- authenticated가 실행해도 되는 함수 전체 = 호출 계약(인자 이름·기본값·반환형 포함).
--- public: 쓰기 RPC(definer) 25개 + 읽기 RPC(invoker) 4개 + 영수증 RPC(invoker) 2개.
+-- public: 쓰기 RPC(definer) 30개 + 마감 준비 상태 조회(definer) 1개 + 읽기 RPC(invoker) 4개 + 영수증 RPC(invoker) 2개.
 -- private: RLS·Storage 정책과 allowed_actions(invoker)가 호출자 권한으로 부르는 헬퍼 15개(Data API 비노출 스키마).
 --   그중 `my_*_ids()` 3개는 인자 없는 집합 헬퍼다(RLS가 `col in (select ...)`로 한 번만 평가).
 allow(sig) as (values
@@ -51,15 +51,20 @@ allow(sig) as (values
   ('public.add_event_participants(p_event_id bigint, p_rows jsonb) returns integer'),
   ('public.add_transaction_evidence(p_transaction_id bigint, p_path text, p_hash text, p_label text DEFAULT ''''::text) returns bigint'),
   ('public.allowed_actions(p_id bigint) returns text[]'),
+  ('public.approve_fiscal_year_close(p_closing_id bigint) returns void'),
   ('public.attach_evidence(p_id bigint, p_path text, p_hash text, p_fingerprint text, p_total bigint, p_allow_duplicate boolean DEFAULT false) returns boolean'),
+  ('public.cancel_fiscal_year_close(p_closing_id bigint) returns void'),
   ('public.cancel_request(p_id bigint) returns void'),
   ('public.cancel_transaction(p_id bigint) returns void'),
+  ('public.check_fiscal_year_close_readiness(p_year bigint) returns jsonb'),
   ('public.clear_duplicate(p_id bigint, p_expected_updated_at timestamp with time zone) returns void'),
   ('public.import_bank_rows(p_org bigint, p_rows jsonb, p_allow_gap boolean DEFAULT false) returns jsonb'),
   ('public.import_roster(p_org bigint, p_rows jsonb, p_cohort_digits integer) returns jsonb'),
   ('public.link_bank_row(p_row bigint, p_tx bigint) returns void'),
   ('public.my_inbox(p_fiscal_year_id bigint) returns SETOF public.transactions'),
   ('public.my_request_inbox(p_fiscal_year_id bigint) returns SETOF public.change_requests'),
+  ('public.open_next_fiscal_year(p_next_year_id bigint) returns bigint'),
+  ('public.prepare_next_fiscal_year(p_org bigint) returns bigint'),
   ('public.reject_request(p_id bigint, p_reason text, p_expected_updated_at timestamp with time zone) returns void'),
   ('public.reject_transaction(p_id bigint, p_reason text, p_expected_updated_at timestamp with time zone) returns void'),
   ('public.remove_event_participant(p_id bigint) returns void'),
@@ -67,6 +72,7 @@ allow(sig) as (values
   ('public.reorder_categories(p_fiscal_year_id bigint, p_kind text, p_ids bigint[]) returns void'),
   ('public.request_actions(p_id bigint) returns text[]'),
   ('public.request_change(p_fiscal_year_id bigint, p_kind text, p_payload jsonb) returns bigint'),
+  ('public.request_fiscal_year_close(p_year bigint, p_closing_note text, p_reported_bank_balance_krw bigint DEFAULT NULL::bigint) returns bigint'),
   ('public.request_void(p_original bigint, p_reason text) returns bigint'),
   ('public.save_draft(p_id bigint, p_fiscal_year_id bigint, p_replaces_id bigint, p_kind text, p_category_id bigint, p_occurred_on date, p_amount bigint, p_summary text, p_counterparty text DEFAULT ''''::text, p_memo text DEFAULT ''''::text, p_prior_year_correction boolean DEFAULT false, p_event_id bigint DEFAULT NULL::bigint) returns bigint'),
   ('public.save_receipt_with_items(p_receipt jsonb, p_items jsonb) returns bigint'),
