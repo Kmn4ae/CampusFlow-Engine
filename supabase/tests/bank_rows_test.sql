@@ -8,12 +8,13 @@
 --   5. link_bank_row / unlink_bank_row: direction and amount, submitted records only, one row per transaction,
 --      relinking, open-year officers only
 --   6. The log of a pairing keeps neither the 보낸분/받는분 nor the 송금메모, and follows the roster
+--   (1b also: ids follow the file's order within one second, 20261222)
 -- Run on a fresh scratch database after the stubs and the ledger migrations through 20261217:
 --   psql -v ON_ERROR_STOP=1 -f local_supabase_stubs.sql -f ../migrations/20261211_org_year_membership.sql \
 --        -f ../migrations/20261212_ledger_approval.sql -f ../migrations/20261213_change_requests.sql \
 --        -f ../migrations/20261214_category_reorder.sql -f ../migrations/20261215_evidence.sql \
 --        -f ../migrations/20261215_evidence_storage.sql -f ../migrations/20261216_students_fees.sql \
---        -f ../migrations/20261217_bank_rows.sql -f bank_rows_test.sql
+--        -f ../migrations/20261217_bank_rows.sql [... through 20261222_bank_import_order.sql] -f bank_rows_test.sql
 -- Same fixture as students_fees_test.sql (dept-a 2026 open: 1 학회장, 2 총무, 3 부학회장; 2027 pending: 6 총무;
 -- dept-b 2026 open: 4, 5, 7; 8 has no membership; 9: 총무 of dept-a's closed 2025 only). Names and memos are made up.
 \set ON_ERROR_STOP 1
@@ -215,6 +216,10 @@ begin
     perform pg_temp.check(pg_temp.imp('dept-c', f) = '{"added": 0, "skipped": 3}', 'and importing them again adds none');
     reset role;
     perform pg_temp.check(pg_temp.nrows('dept-c') = 3, 'dept-c has three rows');
+    -- 20261222: ids follow the file, not the amounts (the file's second row is the withdrawal, which sorts last by amount)
+    perform pg_temp.check((select array_agg(counterparty order by id) from public.bank_rows
+                           where org_id = (select id from public.organizations where slug = 'dept-c')) = array['가', '나', '다'],
+                          'rows of one second get their ids in file order');
 end $$;
 
 -- 2. Malformed files: refused whole, naming the line
