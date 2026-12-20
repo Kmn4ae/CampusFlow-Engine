@@ -276,6 +276,22 @@ class _FakeHttpClient:
         return _FakeResponse(None)
 
 
+class TestStoragePaths(unittest.TestCase):
+    def test_client_chosen_extensions_never_reach_the_object_path(self) -> None:
+        h = "a" * 64
+        for name in ("x.html", "x.jpg?v=1", "x.JPG#frag", "../../x.svg", "noext", ""):
+            path = SupabaseStorageStore.build_object_path(file_hash=h, filename=name, user_id="u1")
+            self.assertTrue(path.endswith(f"{h[:16]}.bin"), (name, path))
+        self.assertTrue(SupabaseStorageStore.build_object_path(file_hash=h, filename="a.PDF", user_id="u1").endswith(".pdf"))
+
+    def test_signed_url_refuses_paths_that_leave_the_receipt_folder(self) -> None:
+        fake = _FakeHttpClient()
+        store = SupabaseStorageStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        for bad in ("../other/x.jpg", "u1/../../x.jpg", "u1/x.jpg?download=1", "u1/x.jpg#a", "u1\\x.jpg"):
+            with self.assertRaises(ValueError, msg=bad):
+                store.create_signed_url(bad)
+
+
 class TestSupabaseStore(unittest.TestCase):
     def test_branch_created_concurrently_is_confirmed_not_failed(self) -> None:
         fake = _FakeHttpClient()

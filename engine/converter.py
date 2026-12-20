@@ -167,17 +167,24 @@ def _render_pdf(
     pages: list[np.ndarray] = []
     try:
         for page in pdf:
-            bitmap = page.render(scale=scale)
-            pil_img = bitmap.to_pil()
-            pages.append(
-                _pil_to_bgr_array(
-                    pil_img,
-                    max_side=max_side,
-                    auto_crop_receipt=False,
-                    normalize_lighting=normalize_lighting,
-                    enhance_contrast=enhance_contrast,
-                )
-            )
+            # pdfium objects are not thread-safe: close them here, inside the caller's lock, not in a later GC pass
+            try:
+                bitmap = page.render(scale=scale)
+                try:
+                    # to_pil may share the bitmap's buffer: finish the copy (an ndarray) before closing it
+                    pages.append(
+                        _pil_to_bgr_array(
+                            bitmap.to_pil(),
+                            max_side=max_side,
+                            auto_crop_receipt=False,
+                            normalize_lighting=normalize_lighting,
+                            enhance_contrast=enhance_contrast,
+                        )
+                    )
+                finally:
+                    bitmap.close()
+            finally:
+                page.close()
     finally:
         pdf.close()
     return pages

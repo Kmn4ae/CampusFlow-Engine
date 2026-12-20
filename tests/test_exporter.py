@@ -96,6 +96,18 @@ class TestExcelExporter(unittest.TestCase):
         self.assertEqual(item_rows[1][2:4], ["=SUM(1,2)", "0880100000001"])
         self.assertIn("5000", summary_rows[1])  # numbers stay numbers
 
+    def test_url_text_does_not_become_a_link(self) -> None:
+        receipt = ReceiptData(
+            merchant_name="http://example.com/click",
+            business_number="220-81-62517",
+            total_amount=5000,
+            items=[LineItem(name="mailto:a@example.com", quantity=1, unit_price=5000, amount=5000)],
+        )
+        with zipfile.ZipFile(BytesIO(export_excel([receipt]))) as zf:
+            for sheet in ("xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml"):
+                self.assertNotIn(b"<hyperlink", zf.read(sheet), sheet)
+            self.assertFalse([n for n in zf.namelist() if "_rels/sheet" in n and b"hyperlink" in zf.read(n)])
+
 
 if __name__ == "__main__":
     unittest.main()

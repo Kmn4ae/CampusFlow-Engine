@@ -22,7 +22,7 @@ def export_excel(
     buffer = BytesIO()
     # OCR and operator text (store, representative, item names) is data: "=..." must stay text, never
     # become a formula that runs when the recipient opens the workbook
-    workbook = xlsxwriter.Workbook(buffer, {"in_memory": True, "strings_to_formulas": False})
+    workbook = xlsxwriter.Workbook(buffer, {"in_memory": True, "strings_to_formulas": False, "strings_to_urls": False})
 
     header_fmt = workbook.add_format({"bold": True, "bg_color": "#EEF2F7", "border": 1})
     money_fmt = workbook.add_format({"num_format": "#,##0"})

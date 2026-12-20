@@ -39,7 +39,8 @@ def get_current_user(request: Request) -> CurrentUser:
     """Resolve the Supabase user behind the Bearer token via GoTrue (so expiry/revocation are honoured)."""
     scheme, _, token = request.headers.get("Authorization", "").partition(" ")
     token = token.strip()
-    if scheme.lower() != "bearer" or not token:
+    # A non-ASCII token cannot be a JWT; httpx would raise UnicodeEncodeError (a 500) when it builds the header
+    if scheme.lower() != "bearer" or not token or not token.isascii():
         raise HTTPException(401, "Missing bearer token", headers=_UNAUTHORIZED)
 
     settings: ApiSettings = request.app.state.settings

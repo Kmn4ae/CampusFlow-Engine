@@ -51,12 +51,13 @@ def _png(width: int) -> bytes:
     return buf.getvalue()
 
 
-GOOD, UNBALANCED, REJECT, DUP, BOOM = (_png(w) for w in range(1, 6))
+GOOD, UNBALANCED, REJECT, DUP, BOOM, REVIEW = (_png(w) for w in range(1, 7))
 
 _BY_CONTENT = {
     GOOD: lambda: _receipt(),
     UNBALANCED: lambda: _receipt(balanced=False),
     REJECT: lambda: _receipt(status="reject"),
+    REVIEW: lambda: _receipt(status="review"),
     DUP: lambda: _receipt(dup=7),
 }
 
@@ -223,16 +224,17 @@ class TestApiRoutes(unittest.TestCase):
         r = self.env.client.post("/api/v1/receipts/batch", files=_files(*[(f"{i}.jpg", GOOD) for i in range(21)]))
         self.assertEqual(r.status_code, 400)
 
-    def test_batch_auto_save_only_balanced_non_reject(self) -> None:
+    def test_batch_auto_save_only_balanced_passing_receipts(self) -> None:
         env = self.env
         r = env.client.post(
             "/api/v1/receipts/batch",
             params={"auto_save": "true"},
-            files=_files(("a.jpg", GOOD), ("b.jpg", UNBALANCED), ("c.jpg", REJECT), ("d.jpg", DUP)),
+            files=_files(("a.jpg", GOOD), ("b.jpg", UNBALANCED), ("c.jpg", REJECT), ("d.jpg", DUP), ("e.jpg", REVIEW)),
         )
         out = r.json()
-        self.assertEqual([o["status"] for o in out], ["ok", "skipped", "skipped", "duplicate"])
-        self.assertEqual([o["receipt_id"] for o in out], [42, None, None, None])
+        # "review" (poor image / checksum mismatch) is shown to a person first, never saved or learned unreviewed
+        self.assertEqual([o["status"] for o in out], ["ok", "skipped", "skipped", "duplicate", "skipped"])
+        self.assertEqual([o["receipt_id"] for o in out], [42, None, None, None, None])
         self.assertEqual(len(env.engine.learn_calls), 1)
         kwargs = env.engine.learn_calls[0][1]
         self.assertEqual(kwargs["user_id"], "user-1")
@@ -306,6 +308,13 @@ class TestApiRoutes(unittest.TestCase):
         self.assertEqual(r.json(), {"url": "https://signed.example/u/1.jpg?e=3600", "expires_in": 3600})
         self.assertEqual(client.get("/api/v1/receipts/2/image-url").status_code, 404)
         self.assertEqual(client.get("/api/v1/receipts/999/image-url").status_code, 404)
+
+    def test_image_url_with_an_unsafe_stored_path_is_404(self) -> None:
+        self.env.receipts.rows[1]["image_path"] = "../other-bucket/x.jpg"  # a row the owner wrote directly through RLS
+        with mock.patch.object(
+            self.env.stores.storage, "create_signed_url", side_effect=ValueError("Unsafe storage path.")
+        ):
+            self.assertEqual(self.env.client.get("/api/v1/receipts/1/image-url").status_code, 404)
 
     def test_export_excel_returns_xlsx(self) -> None:
         r = self.env.client.post("/api/v1/receipts/export-excel", json={"receipt_ids": [1, 2]})
