@@ -465,7 +465,7 @@ def client(fake: FakeSupabase, authed: bool = True) -> TestClient:
     app.add_exception_handler(httpx.HTTPStatusError, supabase_error)  # type: ignore[arg-type]
     app.add_exception_handler(httpx.RequestError, supabase_unreachable)  # type: ignore[arg-type]
     app.state.settings = ApiSettings("https://sb.example", "PUB-KEY", "SECRET-KEY")
-    app.state.http = httpx.Client(transport=httpx.MockTransport(fake.handler))
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))  # the production client type (api.auth.new_http_client)
     if authed:
         app.dependency_overrides[get_current_user] = lambda: USER
     return TestClient(app)
@@ -489,6 +489,25 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(c.post(URL, json={**BODY, "mode": "other"}).status_code, 422)
         self.assertEqual(c.post(URL, json={**BODY, "date_to": "2027-01-01"}).status_code, 422)  # outside the year
         self.assertEqual(c.post(URL, json={**BODY, "date_from": "2025-12-31"}).status_code, 422)
+
+    def test_the_workbook_is_built_off_the_event_loop(self) -> None:
+        import threading
+        from unittest import mock
+
+        loop_thread: list[int] = []
+        fake = FakeSupabase(tables())
+        original = fake.handler
+        fake.handler = lambda req: (loop_thread.append(threading.get_ident()), original(req))[1]  # type: ignore[method-assign]
+        built_on: list[int] = []
+
+        def spy(report: Any) -> bytes:
+            built_on.append(threading.get_ident())
+            return render_settlement_excel(report)
+
+        with mock.patch.object(settlement, "render_settlement_excel", spy):
+            self.assertEqual(client(fake).post(URL, json=BODY).status_code, 200)
+        self.assertTrue(loop_thread and built_on)
+        self.assertNotIn(built_on[0], loop_thread)  # a worker thread, not the thread that serves requests
 
     def test_unknown_year_is_404(self) -> None:
         self.assertEqual(client(FakeSupabase(tables())).post(URL, json={**BODY, "fiscal_year_id": 99}).status_code, 404)
