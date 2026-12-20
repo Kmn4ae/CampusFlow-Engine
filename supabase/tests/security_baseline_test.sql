@@ -421,6 +421,8 @@ begin
         reset role;
         set local role anon;
         perform pg_temp.fails(format('select * from private.%I()', f), '42501%');
+        reset role;
+        perform pg_temp.check(not has_function_privilege('anon', format('private.%I()', f), 'execute'), format('anon has no execute privilege on %s', f));
         perform pg_temp.no_session();
         perform pg_temp.check((select count(*) from private.my_org_ids()) = 0, 'no session: my_org_ids is empty');
         perform pg_temp.check((select count(*) from private.my_readable_year_ids()) = 0, 'no session: my_readable_year_ids is empty');
