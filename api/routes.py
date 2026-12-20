@@ -20,7 +20,17 @@ from api.schemas import (
     receipt_from_row,
     receipt_to_out,
 )
-from api.service import UserStores, get_user_stores, read_upload, run_learn, run_ocr
+from api.bank import read_form
+from api.service import (
+    MAX_UPLOAD_BYTES,
+    UserStores,
+    check_image_bytes,
+    get_user_stores,
+    jpeg_of,
+    read_upload,
+    run_learn,
+    run_ocr,
+)
 from engine.exporter import export_excel
 from engine.parser import classify_receipt_format
 from engine.schemas import refresh_balance
@@ -44,6 +54,20 @@ async def ocr_receipt(
 ) -> ReceiptOut:
     data = await read_upload(file, request)
     return receipt_to_out(await run_ocr(request, stores, data, user.user_id))
+
+
+@router.post("/images/to-jpeg")
+async def image_to_jpeg(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+) -> Response:
+    """multipart `file`: a photo (HEIC from an iPhone, say) as a JPEG a browser can show. Memory only: the body is
+    read without Starlette's temp-file spool, and neither the file nor its name is stored or logged."""
+    data, _ = await read_form(request)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
+    check_image_bytes(data)
+    return Response(await jpeg_of(request, data), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @router.post("/receipts/batch", response_model=list[BatchFileOutcome])

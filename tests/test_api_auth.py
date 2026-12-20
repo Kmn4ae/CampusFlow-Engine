@@ -1,3 +1,5 @@
+import asyncio
+import inspect
 import json
 import unittest
 from typing import Any
@@ -11,7 +13,7 @@ from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 import httpx
 
-from api.auth import ApiSettings, CurrentUser, get_current_user
+from api.auth import ApiSettings, CurrentUser, get_current_user, new_http_client
 from api.schemas import ReceiptIn, ReceiptOut, receipt_from_row, receipt_to_out
 from engine.supabase_store import SupabaseReceiptStore, SupabaseStorageStore, get_supabase_publishable_key
 
@@ -27,7 +29,7 @@ def _app(handler: Any) -> tuple[TestClient, list[httpx.Request]]:
 
     app = FastAPI()
     app.state.settings = _SETTINGS
-    app.state.http = httpx.Client(transport=httpx.MockTransport(record))
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(record))
 
     @app.get("/me")
     def me(user: CurrentUser = Depends(get_current_user)) -> dict[str, str]:
@@ -84,6 +86,43 @@ class GetCurrentUserTests(unittest.TestCase):
     def test_200_without_id_is_401(self) -> None:
         client, _ = _app(lambda r: httpx.Response(200, json={}))
         self.assertEqual(client.get("/me", headers={"Authorization": "Bearer t"}).status_code, 401)
+
+
+class AsyncAuthClientTests(unittest.TestCase):
+    def test_dependency_is_a_coroutine_so_auth_does_not_take_a_worker_thread(self) -> None:
+        self.assertTrue(inspect.iscoroutinefunction(get_current_user))
+
+    def test_shared_client_never_keeps_a_cookie(self) -> None:
+        sent: list[str | None] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(request.headers.get("cookie"))
+            return httpx.Response(200, json={"id": "u"}, headers={"set-cookie": "sid=user-a-session; Path=/"})
+
+        async def run() -> int:
+            client = new_http_client()
+            client._transport = httpx.MockTransport(handler)  # type: ignore[attr-defined]
+            try:
+                await client.get("https://proj.supabase.co/auth/v1/user")
+                await client.get("https://proj.supabase.co/auth/v1/user")  # another user's request on the same client
+                return len(client.cookies.jar)
+            finally:
+                await client.aclose()
+
+        self.assertEqual(asyncio.run(run()), 0)
+        self.assertEqual(sent, [None, None])
+
+    def test_default_client_would_keep_the_cookie(self) -> None:
+        # guards the test above: httpx itself replays a Set-Cookie, so the policy is what stops it
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, headers={"set-cookie": "sid=x; Path=/"})
+
+        async def run() -> int:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                await client.get("https://proj.supabase.co/auth/v1/user")
+                return len(client.cookies.jar)
+
+        self.assertEqual(asyncio.run(run()), 1)
 
 
 class ApiSettingsTests(unittest.TestCase):

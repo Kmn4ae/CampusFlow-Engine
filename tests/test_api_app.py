@@ -23,6 +23,7 @@ class TestApiApp(unittest.TestCase):
             app_module = importlib.reload(api.app)  # CORS origins are read at import time
             with TestClient(app_module.app) as client:
                 self.assertEqual(client.get("/health").json(), {"status": "ok"})
+                self.assertTrue(asyncio.iscoroutinefunction(app_module.health))  # a sync route would take a worker thread
                 pre = client.options(
                     "/api/v1/receipts",
                     headers={"Origin": "https://app.example", "Access-Control-Request-Method": "GET"},
@@ -30,6 +31,8 @@ class TestApiApp(unittest.TestCase):
                 self.assertEqual(pre.headers.get("access-control-allow-origin"), "https://app.example")
                 self.assertEqual(client.get("/api/v1/receipts").status_code, 401)  # no token
                 engine = app_module.app.state.engine
+                http = app_module.app.state.http
+                self.assertIsInstance(http, httpx.AsyncClient)
 
                 def boom(code: int) -> None:
                     req = httpx.Request("GET", "https://x.supabase.co/rest/v1/receipts?secret=1")
@@ -50,6 +53,7 @@ class TestApiApp(unittest.TestCase):
                 self.assertEqual(r.json(), {"detail": "Upstream Supabase request failed."})
                 self.assertIsInstance(app_module.app.state.ocr_lock, asyncio.Lock)
             engine.close.assert_called_once()  # the shared engine is closed on shutdown
+            self.assertTrue(http.is_closed)  # and so is the shared auth client
             engine.scoped.assert_called_once()  # unwarp model warmed at startup
             engine_cls.assert_called_once()
 

@@ -81,6 +81,15 @@ def _cells_of_page(tp) -> list[Cell]:
             prev_right = None
             continue
         left, bottom, right, top = tp.get_charbox(i)
+        if ch.isspace() and not (right > left or top > bottom):
+            # A blank with an empty box (0, 0, 0, 0) says nothing about where it sits: it neither moves the cell's box
+            # nor starts a new cell. It stays in the text of the cell it falls in; two blanks in a row still end it.
+            blanks += 1
+            if cells and prev_right is not None and blanks < 2:
+                cells[-1][4] += ch
+            else:
+                prev_right = None
+            continue
         mid = (bottom + top) / 2
         if ch.isspace():
             blanks += 1
@@ -138,19 +147,21 @@ def read_cells(data: bytes, password: str | None = None) -> list[list[Cell]]:
 
 
 def _header_centres(cells: list[Cell]) -> tuple[list[float], float] | None:
-    """(centre x of the 8 columns in order, bottom of the header row), or None when this page has no header."""
+    """(centre x of the 8 columns in order, bottom of the header row), or None when this page has no header.
+
+    The header is the topmost row in which all 8 names sit on one line: a 송금메모 or 보낸분 that happens to read
+    "거래일시" is a cell like any other and must not be taken for it."""
     named = {n: [c for c in cells if c.text.replace(" ", "") == n] for n in HEADERS}
-    first = named[HEADERS[0]]
-    if len(first) != 1:
-        return None
-    y = first[0].mid_y
-    picked = []
-    for n in HEADERS:
-        near = [c for c in named[n] if abs(c.mid_y - y) <= HEADER_Y_TOL_PT]
-        if len(near) != 1:
-            return None
-        picked.append(near[0])
-    return [c.mid_x for c in picked], min(c.bottom for c in picked)
+    for first in sorted(named[HEADERS[0]], key=lambda c: -c.mid_y):
+        picked = []
+        for n in HEADERS:
+            near = [c for c in named[n] if abs(c.mid_y - first.mid_y) <= HEADER_Y_TOL_PT]
+            if len(near) != 1:
+                break
+            picked.append(near[0])
+        else:
+            return [c.mid_x for c in picked], min(c.bottom for c in picked)
+    return None
 
 
 def _amount(text: str) -> int | None:

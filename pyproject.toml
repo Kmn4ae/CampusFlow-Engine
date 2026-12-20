@@ -12,6 +12,7 @@ license = { text = "MIT" }
 dependencies = [
     "numpy>=1.24.0",
     "pillow>=10.0.0",
+    "pillow-heif>=0.18.0",
     "pypdfium2>=4.0.0",
     "paddleocr>=3.0.0",
     "paddlepaddle>=3.0.0",

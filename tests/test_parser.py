@@ -1,7 +1,7 @@
 import unittest
 
 from engine.ocr_paddle import group_tokens_into_lines
-from engine.parser import ReceiptParser, _repair_confused_digits, is_valid_korean_biz_number
+from engine.parser import ReceiptParser, _parse_numeric_columns, _repair_confused_digits, is_valid_korean_biz_number
 from engine.schemas import BoundingBox, LineItem, OcrToken, compute_balance, refresh_balance
 
 
@@ -1208,3 +1208,14 @@ class TestReceiptFormatGate(unittest.TestCase):
         self.assertEqual((r_tax.subtotal, r_tax.tax, r_tax.total_amount), (10910, 1090, 12000))
         assert r_tax.validation is not None
         self.assertTrue(r_tax.validation.tax_consistent)
+
+
+class TestTwoNumberColumns(unittest.TestCase):
+    def test_equal_pair_is_one_unit_not_n_units_of_one_won(self) -> None:
+        for n in (2, 3, 500, 999, 1000, 4500):
+            self.assertEqual(_parse_numeric_columns([n, n], unit_first=True), (1, n, n))
+
+    def test_other_pairs_keep_their_reading(self) -> None:
+        self.assertEqual(_parse_numeric_columns([2, 4000], unit_first=True), (2, 2000, 4000))
+        self.assertEqual(_parse_numeric_columns([4500, 3], unit_first=True), (3, 4500, 13500))
+        self.assertEqual(_parse_numeric_columns([1500, 4500], unit_first=True), (1, 1500, 4500))

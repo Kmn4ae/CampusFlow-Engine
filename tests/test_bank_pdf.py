@@ -295,6 +295,59 @@ class CellsOfPage(unittest.TestCase):
         self.assertEqual([c.text for c in cells], ["3,000", "9", "가"])
 
 
+class BlankGlyphs(unittest.TestCase):
+    """pdfium reports a space it did not draw with an empty box (0, 0, 0, 0)."""
+
+    @staticmethod
+    def cells(glyphs):
+        return [(c.text, c.left, c.right) for c in bank_pdf._cells_of_page(FakeTextPage(glyphs))]
+
+    @staticmethod
+    def word(text, x, y=100):
+        return [(ch, x + 5 * i, y, x + 5 * i + 5, y + 8) for i, ch in enumerate(text)]
+
+    def test_empty_box_blank_joins_the_cell_without_moving_its_edges(self) -> None:
+        g = self.word("AB", 10) + [(" ", 0, 0, 0, 0)] + self.word("CD", 20)
+        self.assertEqual(self.cells(g), [("AB CD", 10, 30)])
+
+    def test_two_empty_box_blanks_still_end_the_cell(self) -> None:
+        g = self.word("AB", 10) + [(" ", 0, 0, 0, 0)] * 2 + self.word("CD", 25)
+        self.assertEqual([t for t, *_ in self.cells(g)], ["AB", "CD"])
+
+    def test_blank_with_a_real_box_behaves_as_before(self) -> None:
+        g = self.word("AB", 10) + [(" ", 20, 100, 25, 108)] + self.word("CD", 25)
+        self.assertEqual(self.cells(g), [("AB CD", 10, 35)])
+
+    def test_a_leading_empty_box_blank_does_not_start_a_cell(self) -> None:
+        self.assertEqual(self.cells([(" ", 0, 0, 0, 0)] + self.word("A", 10)), [("A", 10, 15)])
+
+
+class HeaderRow(unittest.TestCase):
+    def test_a_memo_reading_like_a_header_name_does_not_hide_the_real_header(self) -> None:
+        memo = cell(CENTRES[6], 590.0, "거래일시")  # a data cell below the header
+        found = bank_pdf._header_centres(header(615.8) + [memo])
+        assert found is not None
+        self.assertEqual(found[0], CENTRES)
+
+    def test_only_a_row_holding_all_eight_names_is_the_header(self) -> None:
+        stray = [cell(CENTRES[0], 700.0, "거래일시"), cell(CENTRES[1], 700.0, "적요")]  # above, but not a header row
+        found = bank_pdf._header_centres(stray + header(615.8))
+        assert found is not None
+        self.assertAlmostEqual(found[1], 615.8 - 4.5)
+
+    def test_the_topmost_full_row_wins_and_a_page_without_one_has_no_header(self) -> None:
+        upper, lower = header(700.0), header(500.0)
+        found = bank_pdf._header_centres(lower + upper)
+        assert found is not None
+        self.assertAlmostEqual(found[1], 700.0 - 4.5)
+        self.assertIsNone(bank_pdf._header_centres(header(615.8)[:7]))
+
+    def test_the_memo_does_not_break_a_whole_statement(self) -> None:
+        pages = pdf_pages()
+        pages[0] = pages[0] + [cell(CENTRES[6], 400.0, "거래일시")]
+        self.assertEqual(len(parse_pages(pages)), len(parse_pages(pdf_pages())))
+
+
 class ReadCells(unittest.TestCase):
     def raises(self, doc, password=None) -> str:
         with mock.patch.object(bank_pdf.pdfium, "PdfDocument", doc), self.assertRaises(BankPdfError) as cm:

@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from engine.catalog import SQLiteCatalogStore
 from engine.normalizer import ReceiptNormalizer, jamo_similarity
@@ -348,3 +349,53 @@ class TestReceiptNormalizer(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLazyGlobalCatalog(unittest.TestCase):
+    """The global catalog is a network call in production: fetched once, and only when an item reaches Tier 3."""
+
+    def setUp(self) -> None:
+        self.store = SQLiteCatalogStore(":memory:")
+        self.normalizer = ReceiptNormalizer(self.store)
+        self.biz = "220-81-62517"
+        self.addCleanup(self.store.close)
+
+    def global_calls(self, receipt: ReceiptData) -> int:
+        with mock.patch.object(self.store, "list_global_items", wraps=self.store.list_global_items) as spy:
+            self.normalizer.normalize(receipt)
+        return spy.call_count
+
+    def test_not_loaded_without_items(self) -> None:
+        self.assertEqual(self.global_calls(ReceiptData(merchant_name="Cafe", business_number=self.biz)), 0)
+
+    def test_not_loaded_when_alias_or_barcode_resolves_every_item(self) -> None:
+        self.normalizer.learn(ReceiptData(business_number=self.biz, items=[
+            LineItem(name="바베큐소시지", quantity=1, unit_price=10200, amount=10200, barcode="8801000000001")]))
+        noisy = ReceiptData(business_number=self.biz, items=[
+            LineItem(name="바베구소시시", quantity=1, unit_price=10200, amount=10200, barcode="8801000000001")])
+        self.assertEqual(self.global_calls(noisy), 0)
+        self.assertEqual(noisy.items[0].name, "바베큐소시지")
+
+    def test_loaded_once_for_many_items_that_reach_tier_three(self) -> None:
+        receipt = ReceiptData(business_number=self.biz, items=[
+            LineItem(name=name, quantity=1, unit_price=1000, amount=1000) for name in ("가나다라", "마바사아", "자차카타")])
+        self.assertEqual(self.global_calls(receipt), 1)
+
+    def test_tier_three_still_suggests_from_the_global_catalog(self) -> None:
+        for biz in ("111-11-11111", "222-22-22222"):  # confirmed at two stores: popular enough to be global
+            self.normalizer.learn(ReceiptData(business_number=biz, items=[
+                LineItem(name="포카칩오리지널", quantity=1, unit_price=1700, amount=1700)]))
+        r = ReceiptData(business_number=self.biz, items=[
+            LineItem(name="포카칩오리지날", quantity=1, unit_price=1700, amount=1700)])
+        self.normalizer.normalize(r)
+        self.assertIn("포카칩오리지널", (r.items[0].name, r.items[0].suggested_name))
+
+    def test_first_merchant_entry_wins_for_a_shared_barcode(self) -> None:
+        entries = [mock.Mock(barcode="12345", canonical_name="처음", confirm_count=1),
+                   mock.Mock(barcode="12345", canonical_name="나중", confirm_count=9),
+                   mock.Mock(barcode="", canonical_name="바코드없음", confirm_count=1)]
+        with mock.patch.object(self.store, "list_merchant_items", return_value=entries):
+            r = ReceiptData(business_number=self.biz, items=[
+                LineItem(name="아무거나", quantity=1, unit_price=500, amount=500, barcode="12345")])
+            self.normalizer.normalize(r)
+        self.assertEqual(r.items[0].name, "처음")
