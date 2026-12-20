@@ -89,6 +89,14 @@ class ToJpegEndpoint(unittest.TestCase):
             img = Image.open(BytesIO(r.content))
             self.assertEqual((r.status_code, img.format, img.mode, img.size), (200, "JPEG", "RGB", (30, 20)), mode)
 
+    def test_a_palette_png_with_transparency_and_rotation_converts(self) -> None:
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        raw = BytesIO()
+        Image.new("P", (30, 20)).save(raw, "PNG", transparency=0, exif=exif)
+        r = _post(self.client, raw.getvalue(), "a.png")
+        self.assertEqual((r.status_code, Image.open(BytesIO(r.content)).size), (200, (20, 30)))
+
     def test_long_side_is_cut_to_2400(self) -> None:
         r = _post(self.client, _png((5000, 3000)), "big.png")
         self.assertEqual(Image.open(BytesIO(r.content)).size, (2400, 1440))

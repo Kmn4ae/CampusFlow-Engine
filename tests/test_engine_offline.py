@@ -367,6 +367,12 @@ class TestHeicArchive(unittest.TestCase):
             self.assertEqual((stores.uploads, stores.saved), ([], []))
             stores.receipt_store.find_duplicate.assert_not_called()
 
+    def test_running_out_of_memory_is_not_reported_as_a_corrupt_photo(self) -> None:
+        stores = _Stores()
+        with mock.patch("engine.converter.to_jpeg_bytes", side_effect=MemoryError), self.assertRaises(MemoryError):
+            _learning_engine(stores).learn(self._receipt(), source_filename="a.heic", source_file=self.heic)
+        self.assertEqual(stores.uploads, [])
+
     def test_a_changed_file_is_still_reported_as_changed_before_it_is_decoded(self) -> None:
         from engine.supabase_store import FILE_CHANGED_MESSAGE
 

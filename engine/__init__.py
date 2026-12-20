@@ -98,6 +98,8 @@ def _archive_copy(source: "str | Path | bytes | None", filename: str, file_hash:
         return raw, filename, file_hash
     try:
         jpeg = to_jpeg_bytes(raw)
+    except MemoryError:
+        raise  # a full server is not a corrupt photo: keep it a 500 instead of telling the user to re-upload
     except Exception:
         raise ArchiveImageError("Unreadable or corrupt image.") from None
     return jpeg, "receipt.jpg", hashlib.sha256(jpeg).hexdigest()
