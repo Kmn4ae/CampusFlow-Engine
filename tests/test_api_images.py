@@ -19,7 +19,7 @@ from PIL import Image
 
 from api import routes, service
 from api.auth import CurrentUser, get_current_user
-from engine.converter import is_heif, load_images
+from engine.converter import is_heif, load_images, to_jpeg_bytes
 from tests.heic_fixture import XMP, heic_bytes
 
 URL = "/api/v1/images/to-jpeg"
@@ -81,6 +81,14 @@ class ToJpegEndpoint(unittest.TestCase):
         self.assertEqual(img.size, (100, 200))
         self.assertEqual(len(img.getexif()), 0)
 
+    def test_other_color_modes_become_rgb_jpegs(self) -> None:
+        for mode in ("RGBA", "L", "P", "LA"):
+            raw = BytesIO()
+            Image.new(mode, (30, 20)).save(raw, "PNG")
+            r = _post(self.client, raw.getvalue(), "a.png")
+            img = Image.open(BytesIO(r.content))
+            self.assertEqual((r.status_code, img.format, img.mode, img.size), (200, "JPEG", "RGB", (30, 20)), mode)
+
     def test_long_side_is_cut_to_2400(self) -> None:
         r = _post(self.client, _png((5000, 3000)), "big.png")
         self.assertEqual(Image.open(BytesIO(r.content)).size, (2400, 1440))
@@ -110,9 +118,20 @@ class ToJpegEndpoint(unittest.TestCase):
         Image.new("RGB", (4, 4)).save(out, "GIF")
         self.assertEqual(_post(self.client, out.getvalue(), "a.gif").status_code, 400)
 
-    def test_a_body_that_is_not_multipart_is_refused(self) -> None:
+    def test_a_body_that_is_not_multipart_is_refused_with_plain_text(self) -> None:
         r = self.client.post(URL, content=b"raw", headers={"content-type": "application/octet-stream"})
         self.assertEqual(r.status_code, 400)
+        self.assertIsInstance(r.json()["detail"], str)  # not the bank parser's {code, line}
+
+    def test_a_missing_file_field_is_refused_with_plain_text(self) -> None:
+        r = self.client.post(URL, files={"other": ("a.png", b"x")})
+        self.assertEqual(r.status_code, 400)
+        self.assertIsInstance(r.json()["detail"], str)
+
+    def test_every_refusal_has_a_text_detail(self) -> None:
+        for r in (_post(self.client, b"%PDF-1", "a.pdf"), _post(self.client, b"junk"),
+                  _post(self.client, b"x" * (service.MAX_UPLOAD_BYTES + 1), "a.png")):
+            self.assertIsInstance(r.json()["detail"], str)
 
     def test_nothing_is_written_to_disk(self) -> None:
         with mock.patch("tempfile.SpooledTemporaryFile", side_effect=AssertionError("spooled to disk")), \
@@ -163,6 +182,23 @@ class HeicReading(unittest.TestCase):
         with mock.patch.object(service, "MAX_DECODED_PIXELS", 100), self.assertRaises(Exception) as cm:
             service._check_decode_budget(heic_bytes((64, 48)), ".heic")
         self.assertEqual(getattr(cm.exception, "status_code", None), 400)
+
+    def test_the_converter_handles_every_color_mode_and_leaves_the_input_alone(self) -> None:
+        for mode in ("RGB", "RGBA", "L", "P", "CMYK", "I;16"):
+            raw = BytesIO()
+            Image.new(mode, (30, 20)).save(raw, "TIFF")
+            out = Image.open(BytesIO(to_jpeg_bytes(raw.getvalue())))
+            self.assertEqual((out.format, out.mode, out.size), ("JPEG", "RGB", (30, 20)), mode)
+
+    def test_conversion_makes_no_full_size_copy_it_does_not_need(self) -> None:
+        from PIL import ImageOps
+
+        rgb = BytesIO()
+        Image.new("RGB", (30, 20)).save(rgb, "PNG")
+        with mock.patch.object(Image.Image, "convert", autospec=True, side_effect=AssertionError("copied")), \
+             mock.patch.object(ImageOps, "exif_transpose", wraps=ImageOps.exif_transpose) as transpose:
+            to_jpeg_bytes(rgb.getvalue())  # already RGB: no convert()
+        self.assertIs(transpose.call_args.kwargs.get("in_place"), True)  # and no second copy for the rotation
 
     def test_heic_extensions_are_allowed(self) -> None:
         self.assertTrue({".heic", ".heif"} <= service.ALLOWED_EXTENSIONS)

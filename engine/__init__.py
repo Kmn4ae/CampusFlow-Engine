@@ -78,6 +78,10 @@ def _image_format(raw: bytes) -> str:
         return ""
 
 
+class ArchiveImageError(ValueError):
+    """The photo to archive cannot be decoded (a HEIC whose header is fine but whose body is cut off, say)."""
+
+
 def _archive_copy(source: "str | Path | bytes | None", filename: str, file_hash: str) -> tuple[bytes, str, str]:
     """(bytes, file name, SHA-256) to store for a receipt photo. An iPhone HEIC is stored as a JPEG, which a browser
     can show; the name and hash then describe the stored JPEG. receipt.file_hash stays the original's, so duplicate
@@ -89,9 +93,13 @@ def _archive_copy(source: "str | Path | bytes | None", filename: str, file_hash:
     if not is_heif(raw):
         if Path(filename).suffix.lower() in (".heic", ".heif"):
             # named like a HEIC but it is not one: name it by what it is, or the store labels it image/heic
-            filename = "receipt" + _EXT_BY_FORMAT.get(_image_format(raw), ".bin")
+            kind = ".pdf" if raw.lstrip().startswith(b"%PDF") else _EXT_BY_FORMAT.get(_image_format(raw), ".bin")
+            filename = "receipt" + kind
         return raw, filename, file_hash
-    jpeg = to_jpeg_bytes(raw)
+    try:
+        jpeg = to_jpeg_bytes(raw)
+    except Exception:
+        raise ArchiveImageError("Unreadable or corrupt image.") from None
     return jpeg, "receipt.jpg", hashlib.sha256(jpeg).hexdigest()
 
 
@@ -397,6 +405,7 @@ class ReceiptOcrEngine:
             and source_file is not None
             and self.storage_store is not None
         )
+        archived: tuple[bytes, str, str] | None = None
         if should_upload:
             # Snapshot the file now and check it against the OCR-time hash before any catalog write,
             # so a changed file is refused cleanly and exactly these bytes are archived.
@@ -407,6 +416,8 @@ class ReceiptOcrEngine:
             if receipt.file_hash and receipt.file_hash != snapshot_hash:
                 raise ValueError(FILE_CHANGED_MESSAGE)
             receipt.file_hash = snapshot_hash
+            # Decode before the catalog is taught: a photo that cannot be archived must change nothing
+            archived = _archive_copy(source_file, source_filename, receipt.file_hash)
         elif source_file is not None and not receipt.file_hash:
             receipt.file_hash = compute_file_hash(source_file)
         receipt.receipt_fingerprint = compute_receipt_fingerprint(
@@ -453,8 +464,8 @@ class ReceiptOcrEngine:
                 receipt.duplicate_reason = dup.match_type
                 final_image = dup.image_path
                 backfilled = False
-                if should_upload and not dup.image_path and self.storage_store is not None:
-                    archive, archive_name, archive_hash = _archive_copy(source_file, source_filename, receipt.file_hash)
+                if archived is not None and not dup.image_path and self.storage_store is not None:
+                    archive, archive_name, archive_hash = archived
                     final_image = self.storage_store.upload_receipt_file(
                         archive,
                         filename=archive_name,
@@ -482,8 +493,8 @@ class ReceiptOcrEngine:
                 )
 
         uploaded_path = receipt.image_path
-        if should_upload and self.storage_store is not None:
-            archive, archive_name, archive_hash = _archive_copy(source_file, source_filename, receipt.file_hash)
+        if archived is not None and self.storage_store is not None:
+            archive, archive_name, archive_hash = archived
             uploaded_path = self.storage_store.upload_receipt_file(
                 archive,
                 filename=archive_name,
@@ -528,6 +539,7 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "AliasEntry",
+    "ArchiveImageError",
     "CatalogItemEntry",
     "CatalogStore",
     "DuplicateMatch",

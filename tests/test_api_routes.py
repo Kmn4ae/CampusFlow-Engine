@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from api import routes
 from api.auth import ApiSettings, CurrentUser, get_current_user
 from api.schemas import receipt_from_row
+from engine import ArchiveImageError
 from tests.heic_fixture import heic_bytes
 from api.service import MAX_PARALLEL_JPEG, MAX_PDF_PAGES, MAX_UPLOAD_BYTES, UserStores, get_user_stores
 from engine.schemas import LineItem, ReceiptData, ReceiptValidation
@@ -290,6 +291,11 @@ class TestApiRoutes(unittest.TestCase):
         with mock.patch.object(self.env.engine, "learn", side_effect=ValueError("other")):
             with self.assertRaises(ValueError):  # unrelated errors are not turned into 409
                 self._confirm(_PAYLOAD)
+
+    def test_confirm_maps_an_undecodable_photo_to_400(self) -> None:
+        with mock.patch.object(self.env.engine, "learn", side_effect=ArchiveImageError("x")):
+            r = self._confirm(_PAYLOAD, files={"file": ("a.heic", heic_bytes((8, 8)))})
+        self.assertEqual((r.status_code, r.json()["detail"]), (400, "Unreadable or corrupt file."))
 
     def test_confirm_without_file_does_not_upload(self) -> None:
         self.assertEqual(self._confirm(_PAYLOAD).status_code, 200)

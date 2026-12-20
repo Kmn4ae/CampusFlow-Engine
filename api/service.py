@@ -23,7 +23,7 @@ MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 ALLOWED_EXTENSIONS = frozenset({".pdf", ".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"})
 MAX_PDF_PAGES = 10
 MAX_DECODED_PIXELS = 25_000_000
-MAX_PARALLEL_JPEG = 2  # a 25 MP decode is ~75 MB; this bounds /images/to-jpeg memory
+MAX_PARALLEL_JPEG = 2  # a 25 MP photo peaks at ~100-200 MB to convert (HEIC ~340 MB: libheif's own buffers); this bounds /images/to-jpeg memory
 _PDF_SCALE = EngineConfig().pdf_dpi / 72  # EngineConfig is slots=True: the default only exists on an instance
 
 

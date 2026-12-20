@@ -28,16 +28,19 @@ def to_jpeg_bytes(data: bytes, *, max_side: int = JPEG_MAX_SIDE, quality: int = 
     """Any readable image as an upright RGB JPEG whose longer side is at most max_side. In memory only; EXIF and
     other metadata (location, camera) are not carried into the JPEG."""
     with Image.open(BytesIO(data)) as img:
-        image = ImageOps.exif_transpose(img).convert("RGB")
-    longest = max(image.size)
-    if longest > max_side:
-        scale = max_side / longest
-        image = image.resize(
-            (max(1, round(image.width * scale)), max(1, round(image.height * scale))), Image.Resampling.LANCZOS
-        )
-    image.info.clear()  # the JPEG writer would otherwise copy a comment, ICC profile or DPI from the input
-    out = BytesIO()
-    image.save(out, "JPEG", quality=quality)
+        # In place and only when needed: each full-size copy of a 25 MP photo is ~75 MB, and the HEIC decoder
+        # alone already holds ~340 MB. Everything that uses the pixels happens inside this block.
+        ImageOps.exif_transpose(img, in_place=True)
+        image = img if img.mode == "RGB" else img.convert("RGB")
+        longest = max(image.size)
+        if longest > max_side:
+            scale = max_side / longest
+            image = image.resize(
+                (max(1, round(image.width * scale)), max(1, round(image.height * scale))), Image.Resampling.LANCZOS
+            )
+        image.info.clear()  # the JPEG writer would otherwise copy a comment, ICC profile or DPI from the input
+        out = BytesIO()
+        image.save(out, "JPEG", quality=quality)
     return out.getvalue()
 
 

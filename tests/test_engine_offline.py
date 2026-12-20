@@ -345,6 +345,44 @@ class TestHeicArchive(unittest.TestCase):
         (up,) = stores.uploads
         self.assertEqual((up["source"], up["filename"], up["file_hash"]), (png.getvalue(), "r.png", receipt.file_hash))
 
+    def test_a_cut_off_heic_is_refused_before_anything_is_written(self) -> None:
+        import os
+
+        from engine import ArchiveImageError
+
+        out = BytesIO()
+        Image.frombytes("RGB", (400, 300), os.urandom(400 * 300 * 3)).save(out, "HEIF", quality=60)
+        bad = out.getvalue()[: out.tell() // 2]
+        with Image.open(BytesIO(bad)) as img:
+            self.assertEqual(img.format, "HEIF")  # the header is fine, so the upload check lets it in
+        for file_hash in (self.sha(bad), ""):
+            stores = _Stores()
+            eng = _learning_engine(stores)
+            eng.normalizer = mock.Mock()
+            receipt = self._receipt()
+            receipt.file_hash = file_hash
+            with self.assertRaises(ArchiveImageError):
+                eng.learn(receipt, source_filename="a.heic", source_file=bad)
+            eng.normalizer.learn.assert_not_called()  # the catalog is not taught from a photo that cannot be kept
+            self.assertEqual((stores.uploads, stores.saved), ([], []))
+            stores.receipt_store.find_duplicate.assert_not_called()
+
+    def test_a_changed_file_is_still_reported_as_changed_before_it_is_decoded(self) -> None:
+        from engine.supabase_store import FILE_CHANGED_MESSAGE
+
+        stores = _Stores()
+        with self.assertRaisesRegex(ValueError, FILE_CHANGED_MESSAGE):
+            _learning_engine(stores).learn(self._receipt(), source_filename="a.heic", source_file=b"not an image at all")
+
+    def test_a_pdf_named_heic_is_archived_as_a_pdf(self) -> None:
+        stores = _Stores()
+        pdf = _pdf_bytes()
+        receipt = self._receipt()
+        receipt.file_hash = self.sha(pdf)
+        _learning_engine(stores).learn(receipt, source_filename="scan.HEIC", source_file=pdf)
+        (up,) = stores.uploads
+        self.assertEqual((up["source"], up["filename"]), (pdf, "receipt.pdf"))
+
     def test_a_non_heic_photo_named_heic_is_archived_under_its_real_type(self) -> None:
         for fmt, ext in (("JPEG", ".jpg"), ("PNG", ".png")):
             stores = _Stores()
