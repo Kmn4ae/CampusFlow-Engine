@@ -3,11 +3,11 @@
 장부 DB의 권한 경계와, 그 경계를 지키는 테스트를 한곳에 정리한다. 새 RPC나 정책을 추가하는 PR은 이 문서, `verify/live_check.sql`의 허용 목록, 실패 경로 테스트, 변이 테스트를 함께 갱신한다.
 
 ## 원칙
-- **쓰기는 security definer RPC 25개와 승인된 변경 요청으로만 한다.** 업무 테이블에는 쓰기 grant도 쓰기 정책도 없다. 직접 쓰기는 42501로 막힌다(`ledger_approval §3·§9`, `change_requests §9`, `evidence §9`, `students_fees §7`, `bank_rows §4`, `event_fees §3·§8`, `refund_engine §9`).
-- **읽기는 RLS SELECT 정책이 정한다.** 업무 테이블 23개에 SELECT 정책이 하나씩 있고, 정책은 `private` 헬퍼만 부른다(42P17 방지).
+- **쓰기는 security definer RPC 30개와 승인된 변경 요청으로만 한다.** 업무 테이블에는 쓰기 grant도 쓰기 정책도 없다. 직접 쓰기는 42501로 막힌다(`ledger_approval §3·§9`, `change_requests §9`, `evidence §9`, `students_fees §7`, `bank_rows §4`, `event_fees §3·§8`, `refund_engine §9`, `fiscal_year_close §1`).
+- **읽기는 RLS SELECT 정책이 정한다.** 업무 테이블 24개에 SELECT 정책이 하나씩 있고, 정책은 `private` 헬퍼만 부른다(42P17 방지).
 - **anon은 함수 하나도 실행하지 못한다.** public·private 전체가 대상이다(`security_baseline §1`, `live_check`의 `anon_execute_none`).
-- **로그인했지만 사용자가 없는 세션**(`auth.uid()` = null)은 25개 RPC 모두에서 첫 가드에 막히고, 아무것도 쓰지 않는다(`security_baseline §2`).
-- Security Advisor `authenticated_security_definer_function_executable`(0029)에 나오는 25건은 아래 표의 의도된 RPC다. 권한을 회수하지 않는다.
+- **로그인했지만 사용자가 없는 세션**(`auth.uid()` = null)은 30개 RPC 모두에서 첫 가드에 막히고, 아무것도 쓰지 않는다(`security_baseline §2`).
+- Security Advisor `authenticated_security_definer_function_executable`(0029)에 나오는 31건은 아래 표의 의도된 RPC(쓰기 30개 + 마감 준비 상태 조회 1개)다. 권한을 회수하지 않는다.
 - `private` 스키마는 Data API에 노출하지 않는다. 그래도 정책과 `allowed_actions`가 호출자 권한으로 부르기 때문에 authenticated에 USAGE와 EXECUTE가 필요하다. 이렇게 열어 둔 헬퍼 12개는 아래 목록에 있다.
 
 ## 확인 방법
@@ -15,7 +15,7 @@
 - 로컬: `supabase/tests/*_test.sql`을 임시 클러스터에서 돌린다(Engine CLAUDE.md의 "SQL 테스트" 참고). 각 파일이 `all checks passed`로 끝나면 통과다.
 - 아래 표의 "테스트" 칸은 `파일 §절: 기대 오류`를 뜻한다. 파일 이름에서 `_test.sql`은 뺐다.
 
-## 쓰기 RPC 25개 (security definer)
+## 쓰기 RPC 30개 (security definer)
 모든 RPC에 공통으로 적용되는 검사가 두 가지 있다.
 - 세션 없는 호출 거부: `security_baseline §2`. 같은 인자를 맞는 임원이 넣으면 성공하는 것까지 대조한다.
 - anon 거부(42501): `security_baseline §1`.
@@ -91,6 +91,11 @@
 | | 같은 조직 학생, 세칙 번호는 '지금 적용 중인 최신 세칙'일 때만, 계산액과 거래 금액이 다르면 비어 있지 않은 `reason` 필요, **금액 ≤ 그 학생의 순납부액**(학생 행 잠금, 아래) | refund_engine §4: 사유를 적어 주세요, 순납부액 |
 | `add_transaction_evidence` (Web 5-2 PR) | 읽을 수 있는 행, 작성자이고 draft·rejected, 경로 `<내 uid>/evidence/<파일>`(`..` 금지)이거나 바뀌는 원본 거래의 추가 증빙 경로, 이름 50자·해시 1~128자, 같은 경로 두 번 거부, 거래 잠금 아래 10개까지 | refund_engine §8 |
 | `remove_transaction_evidence` (Web 5-2 PR) | 증빙의 거래를 읽을 수 있고 작성자이며 draft·rejected | refund_engine §8 |
+| `request_fiscal_year_close` (6-1 Web PR) | 총무 자리(`seat_holder(year, 'confirm')`, 부학회장 대행 없음), 연도 `open`, 연도당 요청 하나, 진행 중 거래·변경 요청 0건, 마감 잔액 0~1억, 경고가 있으면 메모(≤500자), 통장 잔액 ≥ 0. **요청이 커밋되면 그 연도의 모든 쓰기가 동결된다**(`can_write_year`) | fiscal_year_close §3~§5, §9·§10: 총무만 요청할 수 있습니다 / 진행 중인 거래 / 마감 잔액은 / 마감 메모(소명) / 이미 마감을 요청했거나 / 열려 있는 연도만. 동결: security_baseline §2b |
+| `cancel_fiscal_year_close` (6-1 Web PR) | 요청자(아직 임원일 때) 또는 학회장 자리(없으면 부학회장), 진행 중인 요청만. `can_write_year`를 부르지 않고 상태를 바꿔 같은 트랜잭션에서 동결을 푼다 | fiscal_year_close §6·§10: 철회할 권한이 없습니다 / 진행 중인 마감 요청만 철회, 철회 뒤 쓰기 가능(security_baseline §2b) |
+| `approve_fiscal_year_close` (6-1 Web PR) | 학회장 자리(없으면 부학회장), 요청자가 아닌 사람, 진행 중인 요청과 `open` 연도. **같은 트랜잭션에서 하드 블록과 마감 잔액을 다시 검사**하고 연도를 `closed`로(영구). 행 잠금 순서 연도 → 요청 | fiscal_year_close §7·§9·§10: 승인할 권한이 없습니다 / 직접 승인할 수 없습니다 / 처리할 항목이 생겼습니다 / 마감 잔액이 달라졌습니다 |
+| `prepare_next_fiscal_year` (6-1 Web PR) | 조직의 가장 최근 `open`·`closed` 연도의 학회장 자리(없으면 부학회장). `pending` 연도만 만들고 이미 있으면 그 번호를 돌려준다. `can_write_year`를 부르지 않아 동결과 무관 | fiscal_year_close §5·§8·§9·§10: 학회장이 준비할 수 있습니다 |
+| `open_next_fiscal_year` (6-1 Web PR) | 마감된 앞 연도의 학회장 자리(없으면 부학회장), 다음 연도 `pending`, 앞 연도 `closed`와 확정된 마감 요청. 같은 트랜잭션에서 연도를 열고 승인된 이월 거래와 서명(`자동 이월`)을 만든다 | fiscal_year_close §8~§10: 마감된 연도의 학회장이 열 수 있습니다 / 앞 연도의 마감이 확정되어야 / 준비 중인 연도만 |
 
 **굵게** 표시한 칸은 이 기준선 작업(2.5계단)에서 처음 테스트한 경계다. 3계단 RPC(`import_roster`·`update_student`·`set_payment_links`)와 추가 조건은 처음부터 `students_fees_test`와 변이 테스트를 함께 둔다. 각 조건을 지운 변이를 넣었을 때 기존 테스트는 모두 통과했고, `security_baseline_test`만 실패했다(아래 "변이 기록").
 
@@ -102,7 +107,7 @@
 - private 헬퍼 15개(정책·Storage 정책·`allowed_actions`가 부름): `is_org_member`·`can_read_year`·`shares_org_with`·`can_write_year`·`flow_step`·`caller_step`·`can_revise`·`has_open_revision`·`sign_outcome`·`can_read_evidence`·`is_attached_evidence`·`can_read_roster`와 인자 없는 집합 헬퍼 `my_org_ids`·`my_readable_year_ids`·`my_roster_org_ids`(20261221).
   - 결과는 boolean·단계 이름, 또는 호출자 자신이 읽을 수 있는 조직·연도 번호 집합뿐이다. 호출자 자신의 권한만 판정하며, 행 내용을 돌려주지 않는다.
   - **집합 헬퍼 3개는 정책 전용이다.** 정책이 `col in (select private.my_*_ids())`로 쓰면 행마다 `security definer` 함수를 부르지 않고 문장당 한 번만 계산한다(InitPlan). 각각 같은 이름의 스칼라 헬퍼의 집합 형태이고(`my_org_ids` = `is_org_member`, `my_readable_year_ids` = `can_read_year`, `my_roster_org_ids` = `can_read_roster`) 접근 범위는 같다: `security_baseline §9`가 모든 사용자에 대해 두 형태가 같음을 확인한다. 쓰기 RPC·Storage 정책·`shares_org_with`는 스칼라 헬퍼를 그대로 부른다.
-- 운영자용·내부용 private 함수 28개는 authenticated도 실행하지 못한다. `seed_default_categories`, 잠금·적용 헬퍼, 트리거 함수 등이 여기에 해당한다.
+- 운영자용·내부용 private 함수 30개는 authenticated도 실행하지 못한다. `seed_default_categories`, 잠금·적용 헬퍼, 트리거 함수 등이 여기에 해당한다.
 - 정확한 호출 계약(인자 이름·기본값·반환형)은 `verify/live_check.sql`의 `allow` 목록이 원본이다.
 
 ## 학생 명단 읽기 범위 (3계단)
@@ -148,6 +153,14 @@
 - **의도된 동작: 거래를 제출하면, 그 연도를 읽는 임원은 초안 시절 기록(`old_row` 포함)까지 본다.** 승인자가 거래가 어떻게 만들어졌는지 확인할 수 있게 하기 위해서다. `security_baseline §3`이 이 동작을 고정한다. - **학생 이름은 기록하지 않는다.** `students` 로그는 `name`을 빼고, 바뀌었을 때만 `"name": "변경됨"`을 남긴다: `students_fees §6`.
 - 수정·삭제·직접 쓰기는 거부된다: `ledger_approval §9`(수정하거나 삭제할 수 없습니다, 42501). 초안 학생 연결의 삭제는 `op = 'DELETE'`로 남는다.
 
+## 연도 마감과 동결 (6-1)
+- `fiscal_year_closings`(요청 이력)는 `my_readable_year_ids()` 정책 하나로만 읽고(그 연도 또는 이후 연도 임원), 쓰기 grant가 없다. 요청은 삭제할 수 없고(`forbid_change`), 결정된 요청(`closed`·`cancelled`)과 요청의 내용(잔액·경고 스냅샷)은 트리거가 바꾸지 못하게 한다. 연도당 `requested`·`closed` 요청은 부분 고유 인덱스로 하나, 승인자는 요청자와 다른 사람이어야 한다(CHECK): `fiscal_year_close §1·§6·§7`.
+- **동결은 `can_write_year`의 조건 하나다.** 거래·증빙·변경 요청·항목 순서·명단·학생 수정·은행 가져오기와 연결·행사 참가자 쓰기 RPC가 모두 이 함수로 끝나므로(직접 또는 `lock_*` 경유) 한 곳에서 막힌다. 연도 상태 값은 새로 만들지 않았다(`closing`을 넣으면 명단 읽기 정책·open 하나만 허용하는 인덱스·`y.status = 'open'` 검사가 깨진다). 25개 쓰기 RPC(26개 호출)가 모두 동결 중 거부되고 철회 뒤 같은 호출이 성공하는 것을 `security_baseline §2b`가 확인한다.
+- 마감 검사(`private.year_close_checks`) 하나를 준비 상태 조회·요청·승인이 함께 쓴다. 개수만 돌려주고 행은 돌려주지 않는다(남의 초안은 보이지 않음). 막는 것(CHK-01 진행 중 거래·초안·반려, CHK-02 진행 중 변경 요청, CHK-06 마감 잔액)과 소명이 필요한 것(CHK-03 증빙 없는 승인 지출, CHK-04 중복 의심·미연결 은행 행, CHK-05 통장 잔액 차이)은 마이그레이션 머리말에 있다. 그 해 활성 멤버십이 없는 작성자의 초안·반려는 아무도 치울 수 없어서 세지 않는다.
+- 마지막 은행 행(CHK-05)은 마지막 시각의 행 중 뒤따르는 행이 없는(잔액 연쇄의 끝) 행이다. 20261222 이전에 가져온 행은 같은 초에서 id가 금액 순이라 id로 고르면 틀린다. 같은 초의 +X/-X 순환은 연쇄 끝이 없어 `id desc`로 돌아간다(1222 이후 가져온 행에는 맞다, `shortcut:` 주석).
+- 동시 쓰기: 요청·승인은 연도 행을 `for update`로 잠가서, 아직 커밋하지 않은 쓰기(외래 키가 연도 행에 거는 key-share 잠금)를 기다린 뒤 검사한다. 알려진 틈(`shortcut:` 주석): `can_write_year`를 통과했지만 아직 INSERT 전인 쓰기는 기다리지 않는다. 요청 중에 그런 쓰기가 들어오면 승인 때 다시 검사로 걸러지지만, 승인 뒤에 들어오면 닫힌 연도에 남는다. 막으려면 모든 쓰기 RPC가 연도를 먼저 잠가야 한다. 연도 마감의 이월 잔액이 0 미만이거나 1억 초과이면 요청이 거부된다(`transactions.amount` 범위).
+- 로컬 스텁에는 기본 권한이 없어서 "authenticated에 쓰기 grant", "private 헬퍼에 authenticated 실행 권한", "definer의 `search_path` 제거"는 `live_check`가 잡는다(`authenticated_allowlist`·`table_grants`·`definer_empty_search_path`). 명시적 grant를 넣은 변이로 테스트도 확인했다.
+
 ## 변이 기록
 변이는 해당 PR 설명에 기록한다(#22 21개, #23 30개, #24 5개, #25 23개, 모두 테스트가 잡음; #23의 1개는 동등 변이). 이 기준선 PR에서 확인한 변이는 다음과 같다.
 
@@ -166,6 +179,8 @@
 | `audit_log` 정책: 거래·항목·행사 분기를 각각 `true`로 | security_baseline §3 (분기마다) |
 | `audit_log` 정책: 제출 뒤 다른 임원에게 초안 시절 기록 숨김 | security_baseline §3 |
 | anon에 public RPC 또는 private 헬퍼 실행 권한 부여 | security_baseline §1 |
+
+6-1 PR(연도 마감)의 변이 80개는 모두 잡혔다(`fiscal_year_close`·`security_baseline`, 처음 6개가 살아남아 테스트를 보강했다: 철회 권한의 임원 확인, 통장 차액만으로 메모 요구, 요청의 부분 고유 인덱스, 권한 부여 변이 2개, `search_path` 제거는 `live_check`; CodeRabbit 반영 뒤 연쇄 끝 행 6개와 잠금 수준 2개를 더함, 잠금은 함수 본문 고정으로). 대상: 동결 조건(제거·잘못된 상태), 요청·철회·승인·준비·열기의 자리·연도 상태·중복·메모·잔액·재검사, 검사 항목마다(진행 중 거래·초안·반려·퇴임 작성자 예외, 변경 요청, 증빙 파일·추가 문서, 환불, 중복 의심, 미연결 은행 행, 한국 시각 경계, 마지막 행 선택, 차액 부호), 이월 거래(금액·상태·서명·날짜), 표 제약·트리거·정책·audit 분기·grant.
 
 3계단 PR(학생 명단·회비)의 변이 49개는 모두 테스트가 잡았다. `students_fees`가 48개를 잡았고, anon 실행 권한 부여 1개는 `security_baseline §1`만 잡았다. 대상은 다음과 같다.
 - `import_roster`: 권한, 빈 목록, 입학년도 범위, 이미 있는 학번에도 범위 검사, 학번 중복, 상태 값, 문자열이 아닌 이름, unknown 대상(졸업생 포함·제외)
@@ -190,7 +205,7 @@
 1. 행을 읽는 헬퍼(`lock_*`)나 `can_write_year`를 먼저 부르고, `revoke all ... from public, anon` 뒤 `grant execute ... to authenticated`를 둔다. definer는 `set search_path = ''`.
 2. `verify/live_check.sql`의 `allow` 목록에 호출 계약 문자열을 넣는다.
 3. 조건마다 실패 경로 테스트를 쓰고, 그 조건을 지운 변이가 테스트를 실패시키는지 확인한다.
-4. `security_baseline §2`의 세션 없는 호출 표에 추가한다(지금 25개, 검사 개수 갱신).
+4. `security_baseline §2`의 세션 없는 호출 표에 추가한다(지금 30개, 검사 개수 갱신).
 5. 이 문서의 표를 갱신한다.
 
 ## 새 테이블을 추가할 때
