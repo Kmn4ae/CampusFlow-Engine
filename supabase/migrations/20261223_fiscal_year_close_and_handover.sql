@@ -216,8 +216,10 @@ begin
     where b.org_id = y.org_id and b.transaction_id is null
       and (b.occurred_at at time zone 'Asia/Seoul')::date between y.starts_on and y.ends_on;
     -- CHK-05: the balance at the end of the year = the last bank row up to that day.
-    -- shortcut: rows of one second imported before 20261222 got ids by amount, not file order, so `id desc` can pick the
-    -- wrong one of them; the Web reads the chain (balance - in + out) for the prefill. Upgrade: pick the chain's end.
+    -- Rows of one second imported before 20261222 got ids by amount, not file order, so the end of the second is read from
+    -- the balance chain: the row no other row of that second follows (a follower's balance - in + out is this balance).
+    -- shortcut: a same-second +X / -X loop has no chain end; it falls back to `id desc` (right for files imported since
+    -- 20261222). Upgrade: backfill a reliable order for the old rows.
     select count(*) into v_bank_rows
     from public.bank_rows b
     where b.org_id = y.org_id and (b.occurred_at at time zone 'Asia/Seoul')::date <= y.ends_on;
@@ -225,7 +227,11 @@ begin
         select b.balance into v_bank_end
         from public.bank_rows b
         where b.org_id = y.org_id and (b.occurred_at at time zone 'Asia/Seoul')::date <= y.ends_on
-        order by b.occurred_at desc, b.id desc
+        order by b.occurred_at desc,
+                 (not exists (select 1 from public.bank_rows f
+                              where f.org_id = b.org_id and f.occurred_at = b.occurred_at and f.id <> b.id
+                                and f.balance - f.in_amount + f.out_amount = b.balance)) desc,
+                 b.id desc
         limit 1;
         v_diff := v_balance - v_bank_end;
     end if;
@@ -284,8 +290,12 @@ begin
     if v_uid is null or v_uid is distinct from private.seat_holder(p_year, 'confirm') then
         raise exception '연도 마감은 총무만 요청할 수 있습니다';
     end if;
-    -- no key update: concurrent inserts that only reference the year (foreign keys) are not held up
-    select * into y from public.fiscal_years where id = p_year for no key update;
+    -- for update (not no key update): it conflicts with the key-share lock that an uncommitted insert holds on the year
+    -- through its foreign key, so this waits for writers already in flight and the checks below see their committed rows.
+    -- shortcut: a writer that passed can_write_year but has not inserted yet is not held up (a request made in that gap is
+    -- caught by the re-check at approval; one made after the approval can land in the closed year). Upgrade: every write
+    -- RPC locks the year first.
+    select * into y from public.fiscal_years where id = p_year for update;
     if y.status <> 'open' then
         raise exception '열려 있는 연도만 마감을 요청할 수 있습니다';
     end if;
@@ -373,8 +383,9 @@ begin
                                           private.seat_holder(c.fiscal_year_id, 'proxy')) then
         raise exception '마감 요청을 찾을 수 없거나 승인할 권한이 없습니다';
     end if;
-    -- year first, then the request (the same order as request_fiscal_year_close)
-    select * into y from public.fiscal_years where id = c.fiscal_year_id for no key update;
+    -- year first, then the request (the same order as request_fiscal_year_close); for update waits for writers in flight
+    -- (see request_fiscal_year_close for the remaining gap)
+    select * into y from public.fiscal_years where id = c.fiscal_year_id for update;
     select * into c from public.fiscal_year_closings where id = p_closing_id for update;
     if c.status <> 'requested' or y.status <> 'open' then
         raise exception '진행 중인 마감 요청만 승인할 수 있습니다';

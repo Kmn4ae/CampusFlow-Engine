@@ -168,6 +168,13 @@ begin
         and not has_table_privilege('authenticated', 'public.fiscal_year_closings', 'delete')
         and not has_table_privilege('authenticated', 'public.fiscal_year_closings', 'truncate')
         and not has_table_privilege('anon', 'public.fiscal_year_closings', 'select'), 'table privileges: select only');
+    -- the year lock of the request and the approval must conflict with the key-share lock of a writer's foreign key: a
+    -- single session cannot show that, so the function text is pinned (a two-session check was done by hand, see the PR)
+    perform pg_temp.check(pg_get_functiondef('public.request_fiscal_year_close(bigint, text, bigint)'::regprocedure)
+                              ~ 'from public\.fiscal_years where id = p_year for update;'
+                          and pg_get_functiondef('public.approve_fiscal_year_close(bigint)'::regprocedure)
+                              ~ 'from public\.fiscal_years where id = c\.fiscal_year_id for update;',
+                          'request and approval lock the year with for update');
     -- constraints (as the owner, the way a bug or an operator would break them)
     perform pg_temp.fails(format('insert into public.fiscal_year_closings (org_id, fiscal_year_id, closing_balance_krw,
         missing_evidence_count, duplicate_suspect_count, unlinked_bank_row_count, requested_by) values (%s, %s, -1, 0, 0, 0, %L)',
@@ -342,7 +349,8 @@ begin
     r := pg_temp.ready(1, 'dept-a');
     perform pg_temp.check((r ->> 'chk04_duplicate_suspects')::int = 1, 'one duplicate suspect: ' || r::text);
     perform pg_temp.check((r ->> 'chk04_unlinked_bank_rows')::int = 2, 'two unlinked rows of the year (2025 and linked ones do not count)');
-    -- CHK-05: the last row up to the end of the year, the later id of one second; ledger minus bank
+    -- CHK-05: the last row up to the end of the year; the pair of 2026-03-05 is a same-second +X / -X loop (no chain end),
+    -- so the later id decides; ledger minus bank
     perform pg_temp.check((r ->> 'bank_row_count')::int = 4 and (r ->> 'bank_ending_balance_krw')::bigint = 400000
                           and (r ->> 'balance_diff_krw')::bigint = -100000, 'bank end 400,000, difference -100,000: ' || r::text);
     -- a row of another organization or after the year does not move it
@@ -352,6 +360,27 @@ begin
     r := pg_temp.ready(1, 'dept-a');
     perform pg_temp.check((r ->> 'bank_ending_balance_krw')::bigint = 400000 and (r ->> 'bank_row_count')::int = 4,
                           'rows of other organizations and later years are not read');
+    -- rows of one second imported before 20261222 got ids by amount: the end of the second is the end of the balance chain,
+    -- not the later id. 05-01: +200 -> 700; 05-02 (one second): -100 -> 600, then -100 -> 500, the 500 row with the LOWER id.
+    -- The 05-01 row's balance before (500) equals the 500 row's balance: a follower from another second must not count.
+    -- (rolled back at the end: the bank rows cannot be deleted)
+    begin
+        insert into public.bank_rows (org_id, occurred_at, out_amount, in_amount, balance, imported_by) values
+            (o, '2026-05-01 09:00:00+09', 0, 200, 700, pg_temp.u(2)),
+            (o, '2026-05-02 09:00:00+09', 100, 0, 500, pg_temp.u(2)),
+            (o, '2026-05-02 09:00:00+09', 100, 0, 600, pg_temp.u(2));
+        r := pg_temp.ready(1, 'dept-a');
+        perform pg_temp.check((r ->> 'bank_ending_balance_krw')::bigint = 500 and (r ->> 'bank_row_count')::int = 7,
+                              'the end of the balance chain wins over the later id: ' || r::text);
+        reset role;
+        raise exception 'undo' using errcode = 'XX999';
+    exception when sqlstate 'XX999' then
+        null;
+    end;
+    reset role;
+    r := pg_temp.ready(1, 'dept-a');
+    perform pg_temp.check((r ->> 'bank_row_count')::int = 4 and (r ->> 'bank_ending_balance_krw')::bigint = 400000,
+                          'the chain-end fixture is rolled back');
 end $$;
 
 create function pg_temp.succeeds_then_undo(p_user int, p_sql text) returns void language plpgsql as $$
