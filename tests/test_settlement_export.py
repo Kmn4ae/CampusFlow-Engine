@@ -330,6 +330,17 @@ class ExcelFileTest(unittest.TestCase):
         total = re.search(rf't="s"><v>{strings.index("합계")}</v></c>(.*?)</row>', p["xl/worksheets/sheet1.xml"]).group(1)  # type: ignore[union-attr]
         self.assertRegex(total, rf'r="J\d+"[^>]*t="s"><v>{idx}</v>')
 
+    def test_the_unknown_status_total_adds_every_cohort_and_is_blank_when_nobody_is_unknown(self) -> None:
+        def total_cell(roster: RosterInput) -> str:
+            p = parts(render_settlement_excel(build("internal", "2026-01-01", "2026-02-28", roster=roster)))
+            strings = re.findall(r"<si><t[^>]*>([^<]*)</t></si>", p["xl/sharedStrings.xml"])
+            total = re.search(rf't="s"><v>{strings.index("합계")}</v></c>(.*?)</row>', p["xl/worksheets/sheet1.xml"]).group(1)  # type: ignore[union-attr]
+            return strings[int(re.search(r'r="J\d+"[^>]*t="s"><v>(\d+)</v>', total).group(1))]  # type: ignore[union-attr]
+
+        other = {"id": 5, "student_no": "2023000009", "name": "최학생", "status": "unknown", "cohort": 2023, "entry_type": "regular"}
+        self.assertEqual(total_cell(dataclasses.replace(ROSTER, students=[*ROSTER.students, other])), "2명 · 300,000원")  # 2024 owes, 2023 has no fee
+        self.assertEqual(total_cell(dataclasses.replace(ROSTER, students=ROSTER.students[:3])), "")
+
     def test_the_event_table_has_no_empty_column(self) -> None:
         p = parts(render_settlement_excel(build()))
         sheet = p["xl/worksheets/sheet2.xml"]
@@ -337,7 +348,8 @@ class ExcelFileTest(unittest.TestCase):
         self.assertRegex(sheet, rf'r="E\d+"[^>]*t="s"><v>{strings.index("순액")}</v>')  # 행사 · 건수 · 수입 · 지출 · 순액
         self.assertRegex(sheet, r'r="E\d+"[^>]*><v>-30000</v>')  # MT: 30,000 spent
         self.assertNotRegex(sheet, r'r="[F-J]\d+"')
-        self.assertEqual(max(int(m) for m in re.findall(r'<col [^>]*max="(\d+)"', sheet)), 5)  # widths for the five columns in use only
+        self.assertEqual(max(int(m) for m in re.findall(r'<col [^>]*max="(\d+)"', sheet)), 5)
+        self.assertIn('min="3" max="5"', sheet)  # 수입 · 지출 · 순액 share one width: 지출 is as wide as 수입  # widths for the five columns in use only
 
     def test_student_numbers_are_text_so_a_leading_zero_survives(self) -> None:
         p = parts(render_settlement_excel(build()))
