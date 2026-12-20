@@ -54,10 +54,10 @@ _DATE_TIME_PATTERNS = (
         re.IGNORECASE,
     ),
 )
-_AMOUNT_RE = re.compile(r"(-?\d{1,3}(?:,\d{3})+|-?\d+)")
+_AMOUNT_RE = re.compile(r"(?<![,\d])(-?\d{1,3}(?:,\d{3})+(?!\d|,\d)|-?\d+(?!\d|,\d))")
 
 # Compact (whitespace-stripped) lowercase keywords
-_MERCHANT_LABEL_PREFIXES = ("가맹점명", "가맹점", "매장명", "점포명", "상호명", "상호", "업소명")
+_MERCHANT_LABEL_PREFIXES = ("가맹점명", "가맹점", "매장명", "점포명", "정모명", "마트명", "상호명", "상호", "업소명")
 _DELIVERY_MERCHANT_LABELS = ("주문매장",)
 _ADDRESS_HINTS = ("광역시", "특별시", "자치시", "경기도", "강원", "충청", "전라", "경상", "제주", "대로", "로 ", "길 ")
 _HEADER_SKIP_KEYWORDS = (
@@ -79,10 +79,15 @@ _HEADER_SKIP_KEYWORDS = (
     "진동별",
     "교환권",
     "수저포크",
+    "포스구분",
     "포스",
     "pos",
     "receipt",
     "계산서",
+    "마트코드",
+    "포장주문",
+    "모장주문",
+    "매장주문",
     "여신금융협회",
     "신고안내",
     "포상금",
@@ -205,6 +210,9 @@ _META_SKIP_KEYS = (
     "가맹점",
     "상호",
     "점포명",
+    "마트코드",
+    "마트점장",
+    "포스구분",
     "pos",
     "p0s",
     "계산원",
@@ -587,21 +595,42 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
                 ):
                     return _strip_trailing_phone(candidate), line.avg_confidence
 
+    # 1c. Compact slash/pipe header line carrying store name + business number
+    #     (e.g., "샘플식당 중앙점 / 220-81-62517 / 홍길동")
+    for line in top_lines[:4]:
+        text = line.text.strip()
+        bm = _BIZ_NO_RE.search(text)
+        if not bm:
+            continue
+        before = text[: bm.start()].strip()
+        if before.endswith(("/", "|")):
+            cand = before.rstrip("/| ").strip()
+            comp_cand = _compact(cand)
+            if (
+                len(cand) >= 2
+                and not _is_separator_line(cand)
+                and not any(k in comp_cand for k in ("사업자", "등록번호", "번호", "대표", "전화", "tel"))
+                and not any(k in comp_cand for k in _HEADER_SKIP_KEYWORDS)
+                and not any(h in cand for h in _ADDRESS_HINTS)
+            ):
+                return _strip_trailing_phone(cand), line.avg_confidence
+
     # 2. Prefer formal store/company lines over quoted brand slogans
     candidates: list[tuple[str, float]] = []
     for line in top_lines[:7]:
         text = line.text.strip()
         comp = _compact(text)
+        comp_alpha = re.sub(r"[,:;]+", "", comp)
         if not text or _is_separator_line(text):
             continue
         if _BIZ_NO_RE.search(text) or _extract_date(text) or re.search(r"\b\d{1,2}:\d{2}:\d{2}\b", text):
             continue
         # Card-sale slip headers name no store, but stay out of is_title_like so "신용카드 28,000" still totals
-        if any(k in comp for k in _HEADER_SKIP_KEYWORDS + ("신용카드", "신용매출", "현금매출", "카드매출")):
+        if any(k in comp_alpha for k in _HEADER_SKIP_KEYWORDS + ("신용카드", "신용매출", "현금매출", "카드매출")):
             continue
-        if any(k in comp for k in _POLICY_SKIP_KEYWORDS):
+        if any(k in comp_alpha for k in _POLICY_SKIP_KEYWORDS):
             continue
-        if any(k in comp for k in ("대표", "전화", "tel", "주소", "본사", "매장:")):
+        if any(k in comp for k in ("대표", "전화", "tel", "주소", "본사", "매장:", "유형:")):
             continue
         if "사업자" in comp:
             # Keep a store name printed before a trailing label ("S마트 사업자")
@@ -611,7 +640,7 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
             text = stripped
         if any(h in text for h in _ADDRESS_HINTS):
             continue
-        if re.fullmatch(r"[\d\-./:\s()]+", text):
+        if re.fullmatch(r"[\d\-./:\s()]+", text) or re.fullmatch(r"번\s*호\s*[:：]?\s*\d+", text):
             continue
         candidates.append((text, line.avg_confidence))
 
@@ -664,7 +693,7 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
 _APPROVAL_LABEL = (
     r"[승숭]\s*인\s*(?P<num>[번빈]\s*[호효]|[Nn]\s*[Oo0])?"
     r"|[승숭증송즘]\s*[인민]\s*(?P<num_misread>[번빈]\s*[호효])"
-    r"|(?:^|(?<=[\[【(]))\s*인\s*(?P<num_dropped>[번빈]\s*[호효]|[번빈](?=\s*[:：\]\)】>]))"
+    r"|(?:^|(?<=[\s\[【(]))\s*인\s*(?P<num_dropped>[번빈]\s*[호효]|[번빈](?=\s*[:：\]\)】>]))"
 )
 _APPROVAL_RE = re.compile(
     "(?:" + _APPROVAL_LABEL + ")"
@@ -682,7 +711,7 @@ _APPROVAL_STOP_RE = re.compile(rf"(?:^|\s)(?:(?:19|20)\d{{2}}{_DATE_MD}|\d{{1,2}
 # shortcut: a name joined to "대표" with no space ("대표이사라") loses its label-like start; rare on real slips.
 _REP_SUFFIX = r"(?:이\s*사|자\s*(?:성\s*명|명)?|성\s*명|명)"
 _REPRESENTATIVE_LABEL_RE = re.compile(
-    rf"대\s*표(?:{_REP_SUFFIX}|\s+{_REP_SUFFIX}(?=[\s:：\]\)】>]|$))?\s*[\]\)】>]?\s*[:：]?\s*"
+    rf"(?:대\s*표(?:{_REP_SUFFIX}|\s+{_REP_SUFFIX}(?=[\s:：\]\)】>]|$))?|마\s*트\s*점\s*장)\s*[\]\)】>]?\s*[:：]?\s*"
 )
 _REPRESENTATIVE_NAME_RE = re.compile(r"[가-힣]{2,12}|[A-Za-z][A-Za-z.]*(?:\s[A-Za-z][A-Za-z.]*){0,3}")
 # Words that follow "대표" but are not a person's name (대표전화, 대표메뉴, …), or trail a name without spacing
@@ -877,6 +906,11 @@ _DATETIME_APPROVAL_FALLBACK_RE = re.compile(
 _INSTALLMENT_APPROVAL_FALLBACK_RE = re.compile(
     r"(?:할\s*부\s*)?개\s*월\s*[:：].*?\s+번\s*[호효]\s*[:：]?(?P<field>.*)"
 )
+_BARE_NUM_APPROVAL_FALLBACK_RE = re.compile(r"^\s*번\s*[호효]\s*[:：]\s*(?P<field>.*)")
+_CARD_APPROVAL_CTX_KEYS = ("신용", "카드", "일시불", "할부", "승인", "결제")
+_MASKED_CARD_TOKEN_RE = re.compile(r"\d{4,10}[- ]?[*＊#Xx]{3,}[\d*＊#Xx-]*")
+_INSTALLMENT_HINT_RE = re.compile(r"일\s*시\s*[불를블]|할\s*부")
+_STANDALONE_APPROVAL_NUM_RE = re.compile(r"(?<![\d\-:./,*＊#Xx])(\d{6,10})(?![\d\-:./,*＊#Xx])")
 
 
 def _extract_approval_number(lines: list[OcrLine]) -> str:
@@ -904,7 +938,11 @@ def _extract_approval_number(lines: list[OcrLine]) -> str:
     # 1) VAN-prefixed approval ("인 [kicc] 00942425", "호 KOVAN 71544525 235,000")
     # 2) Same-line clipped timestamp + number ("인시:2026-12-06 00:09:12 번:07211200")
     # 3) Clipped installment + number header with value on next row ("개월: 번호: [일시불]" / "[270079401")
+    # 4) Vertically merged mobile-card + approval row ("모바일카드 123456789 95000000****1234 일시불")
+    # 5) Left-clipped standalone "번호: 12345678" inside a card/approval footer section
+    seen_card_ctx = False
     for idx, line in enumerate(lines):
+        comp = _compact(line.text)
         for pat in (_VAN_APPROVAL_FALLBACK_RE, _DATETIME_APPROVAL_FALLBACK_RE):
             m = pat.search(line.text)
             if m:
@@ -924,11 +962,25 @@ def _extract_approval_number(lines: list[OcrLine]) -> str:
                 digits = _approval_digits(lines[idx + 1].text)
             if 6 <= len(digits) <= 12:
                 return digits
+        if "카드" in comp and _MASKED_CARD_TOKEN_RE.search(line.text) and _INSTALLMENT_HINT_RE.search(line.text):
+            stripped = _MASKED_CARD_TOKEN_RE.sub(" ", line.text)
+            cands = _STANDALONE_APPROVAL_NUM_RE.findall(stripped)
+            if len(cands) == 1:
+                return cands[0]
+        next_has_ctx = idx + 1 < len(lines) and any(k in _compact(lines[idx + 1].text) for k in ("승인", "일시불", "할부"))
+        if seen_card_ctx or next_has_ctx:
+            m_bare = _BARE_NUM_APPROVAL_FALLBACK_RE.match(line.text)
+            if m_bare:
+                digits = _approval_digits(m_bare.group("field"))
+                if 6 <= len(digits) <= 12:
+                    return digits
+        if any(k in comp for k in _CARD_APPROVAL_CTX_KEYS):
+            seen_card_ctx = True
     return ""
 
 
 def _extract_representative(lines: list[OcrLine]) -> str:
-    """Representative name (대표 / 대표자 / 대표자명 / 대표이사)."""
+    """Representative name (대표 / 대표자 / 대표자명 / 대표이사 / 마트점장)."""
     for line in lines:
         for m in _REPRESENTATIVE_LABEL_RE.finditer(line.text):
             nm = _REPRESENTATIVE_NAME_RE.match(line.text, m.end())
@@ -941,6 +993,17 @@ def _extract_representative(lines: list[OcrLine]) -> str:
                     name = name[:cut].strip()
             if len(name) >= 2:
                 return name
+    # Compact slash/pipe header fallback: "샘플식당 중앙점 / 220-81-62517 / 홍길동"
+    for line in lines[:4]:
+        bm = _BIZ_NO_RE.search(line.text)
+        if not bm:
+            continue
+        after = line.text[bm.end() :].strip()
+        m_rep = re.match(r"[/|]\s*([가-힣]{2,4})(?:\s*$|\s+)", after)
+        if m_rep:
+            cand = m_rep.group(1)
+            if not any(stop in cand for stop in _REPRESENTATIVE_STOP):
+                return cand
     return ""
 
 
@@ -1583,8 +1646,17 @@ class ReceiptParser:
                 pending_name_line = None
                 amt, conf, i = _grab_summary_amount(i, text)
                 if amt is not None:
-                    data.tax = amt
-                    field_confidences.append(conf)
+                    # Do not let a discounted card-slip partial VAT overwrite an already VAT-consistent receipt tax
+                    keep_existing_tax = (
+                        taxable_subtotal is not None
+                        and data.tax is not None
+                        and data.tax > 0
+                        and abs(taxable_subtotal - data.tax * 10) <= max(20, taxable_subtotal // 50)
+                        and abs(taxable_subtotal - amt * 10) > max(20, taxable_subtotal // 50)
+                    )
+                    if not keep_existing_tax:
+                        data.tax = amt
+                        field_confidences.append(conf)
                     footer_amounts.append(amt)
                     in_footer = True
                 elif i >= 4 or data.items:
