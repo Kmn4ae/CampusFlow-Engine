@@ -1,6 +1,7 @@
 -- Security baseline (step 2.5): what the per-RPC tests leave implicit.
---   1. anon cannot run any function in public or private (actually invoked, not only the catalog check)
---   2. A signed-in role with no user (auth.uid() null) is refused by every write RPC (30), with arguments that would succeed
+--   1. anon cannot run any function in public or private (actually invoked, not only the catalog check), except the one
+--      published on purpose: get_public_settlement(text) (20261224), which is then called by anon and checked on its own
+--   2. A signed-in role with no user (auth.uid() null) is refused by every write RPC (32), with arguments that would succeed
 --      for the right officer, and nothing is written. 2b: a year with a requested close refuses the 25 ledger write RPCs
 --      (20261223 freeze), and the same calls work again after the request is withdrawn
 --   3. audit_log follows the source row: other organizations see none of it (transactions, categories, events), a
@@ -165,6 +166,7 @@ create function pg_temp.footprint() returns text language sql security definer a
         (select string_agg(x::text, ',' order by x.id) from public.student_refunds x),
         (select string_agg(x::text, ',' order by x.id) from public.transaction_evidences x),
         (select string_agg(x::text, ',' order by x.id) from public.fiscal_year_closings x),
+        (select string_agg(x::text, ',' order by x.seq) from public.public_settlement_snapshots x),
         (select string_agg(x::text, ',' order by x.id) from public.fiscal_years x)))
 $$;
 
@@ -180,6 +182,7 @@ begin
                       (select string_agg('null::' || format_type(t, null), ', ') from unnest(p.proargtypes) t)) as call
         from pg_proc p join pg_namespace s on s.oid = p.pronamespace
         where s.nspname in ('public', 'private') and p.prorettype <> 'trigger'::regtype
+          and p.oid <> 'public.get_public_settlement(text)'::regprocedure -- the one public function, below
     loop
         reset role;
         set local role anon;
@@ -188,6 +191,15 @@ begin
     end loop;
     reset role;
     perform pg_temp.check(n >= 42, format('anon tried every function (%s; 42 = the ledger migrations alone)', n));
+    -- the exception is exactly one function, and it runs for anon (an unknown slug answers NULL)
+    perform pg_temp.check((select count(*) from pg_proc p join pg_namespace s on s.oid = p.pronamespace
+                           where s.nspname in ('public', 'private') and has_function_privilege('anon', p.oid, 'execute')) = 1
+                          and has_function_privilege('anon', 'public.get_public_settlement(text)'::regprocedure, 'execute'),
+                          'anon may execute get_public_settlement and nothing else');
+    set local role anon;
+    perform pg_temp.check(public.get_public_settlement('0123456789abcdef0123456789abcdef') is null
+                          and public.get_public_settlement(null) is null, 'anon calls get_public_settlement: NULL for no snapshot');
+    reset role;
 end $$;
 
 -- 2. Signed-in role, no user: the 30 write RPCs, each with arguments that work for the right officer
@@ -270,6 +282,13 @@ begin
     select org_id, id, 'closed', 5000, 0, 0, 0, pg_temp.u(13), pg_temp.u(12), now()
     from public.fiscal_years where id = pg_temp.year_id('dept-z', 2025);
 end $$;
+-- A snapshot of dept-a 2026 for the withdrawal call (made by 총무, who may)
+do $$
+begin
+    perform pg_temp.as_user(2);
+    perform public.publish_settlement_snapshot(pg_temp.year_id('dept-a', 2026), '2026-01-01', '2026-12-31', '세션 없는 결산');
+    reset role;
+end $$;
 create temp table calls (who int, sql text, refused text);
 insert into calls
 select v.who, v.sql, v.refused
@@ -332,15 +351,20 @@ cross join lateral (values
     (11, format('select public.cancel_fiscal_year_close(%s)', k.cl), '마감 요청을 찾을 수 없거나 철회할 권한이 없습니다'),
     (10, format('select public.approve_fiscal_year_close(%s)', k.cl), '마감 요청을 찾을 수 없거나 승인할 권한이 없습니다'),
     (4, format('select public.prepare_next_fiscal_year(%s)', k.ob), '다음 연도는 학회장이 준비할 수 있습니다'),
-    (12, format('select public.open_next_fiscal_year(%s)', k.zn), '다음 연도는 마감된 연도의 학회장이 열 수 있습니다')
+    (12, format('select public.open_next_fiscal_year(%s)', k.zn), '다음 연도는 마감된 연도의 학회장이 열 수 있습니다'),
+    -- 20261224: public settlement snapshots
+    (2, format('select public.publish_settlement_snapshot(%s, ''2026-01-01'', ''2026-12-31'', ''공개'')', k.y),
+        '결산 공개는 총무·학회장·부학회장만 할 수 있습니다'),
+    (2, format('select public.revoke_settlement_snapshot(%L)', (select s.id from public.public_settlement_snapshots s limit 1)),
+        '이 공개 결산을 폐기할 권한이 없습니다')
 ) v(who, sql, refused);
 do $$
 declare
     c record;
     before text := pg_temp.footprint();
 begin
-    perform pg_temp.check((select count(distinct substring(sql from 'public\.([a-z_]+)\(')) from calls) = 30,
-                          'all 30 write RPCs are called');
+    perform pg_temp.check((select count(distinct substring(sql from 'public\.([a-z_]+)\(')) from calls) = 32,
+                          'all 32 write RPCs are called');
     for c in select * from calls loop
         perform pg_temp.no_session();
         perform pg_temp.fails(c.sql, 'P0001: ' || c.refused);
@@ -366,7 +390,7 @@ begin
     select org_id, id, 0, 0, 0, 0, pg_temp.u(2) from public.fiscal_years where id = pg_temp.year_id('dept-a', 2026)
     returning id into v_close;
     v_frozen := pg_temp.footprint();
-    for c in select * from calls where sql !~ 'fiscal_year' loop
+    for c in select * from calls where sql !~ 'fiscal_year' and sql !~ 'settlement_snapshot' loop
         perform pg_temp.as_user(c.who);
         perform pg_temp.fails(c.sql, '%');
         reset role;
@@ -374,12 +398,16 @@ begin
     end loop;
     perform pg_temp.check(n = 26, format('the freeze was tried on every ledger call: 25 RPCs, save_draft twice (%s)', n));
     perform pg_temp.check(pg_temp.footprint() = v_frozen, 'a frozen year: refused calls write nothing');
+    -- publishing and withdrawing a public settlement are not ledger writes: they stay open during the freeze (by design)
+    for c in select * from calls where sql ~ 'settlement_snapshot' loop
+        perform pg_temp.succeeds_then_undo(c.who, c.sql);
+    end loop;
     -- the 학회장 seat withdraws; the same transaction thaws the year
     perform pg_temp.as_user(1);
     perform public.cancel_fiscal_year_close(v_close);
     reset role;
     perform pg_temp.check((select status from public.fiscal_year_closings where id = v_close) = 'cancelled', 'withdrawn');
-    for c in select * from calls where sql !~ 'fiscal_year' loop
+    for c in select * from calls where sql !~ 'fiscal_year' and sql !~ 'settlement_snapshot' loop
         perform pg_temp.succeeds_then_undo(c.who, c.sql);
     end loop;
 end $$;
