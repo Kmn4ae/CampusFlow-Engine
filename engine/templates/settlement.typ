@@ -127,7 +127,7 @@
   #if d.rows.len() == 0 [이 기간에는 거래가 없습니다.] else if d.internal [
     #cell-table(
       (4%, 9%, 9%, 9%, 11%, 1fr, 9%, 8%, 8%, 9%),
-      (right, left, left, left, left, left, right, right, right, right),
+      (right, left, left, left, left, left, left, right, right, right),
       ("번호", "날짜", "항목", "행사", "거래처", "적요", "메모", "수입", "지출", "잔액"),
       d.rows.map(r => (r.no, r.date, r.category, r.event, r.counterparty, r.summary, r.memo, r.income, r.expense, r.balance)),
       size: 6.5pt,
@@ -204,14 +204,20 @@
           height: 100%,
           stroke: 0.5pt + line-color,
           inset: 3mm,
-          [
-            #set text(size: 8pt)
-            #strong[No. #c.no] · #c.date · #strong[#c.amount]
-            #linebreak()
-            #c.name
-            #v(2mm)
-            #align(center + horizon, image(bytes(c.img), width: 100%, height: if i == 0 { 90mm } else { 102mm }, fit: "contain"))
-          ],
+          // the header takes the room it needs, the photo the rest of the cell: a long name cannot push it out
+          grid(
+            columns: (1fr,),
+            rows: (auto, 1fr),
+            row-gutter: 2mm,
+            [
+              #set text(size: 8pt)
+              #strong[No. #c.no] · #c.date · #strong[#c.amount]
+              #linebreak()
+              #c.name
+            ],
+            // c.img is a file name the server made (p1.jpg, ...) inside the compile folder; see render_pdf()
+            align(center + horizon, image(c.img, width: 100%, height: 100%, fit: "contain")),
+          ),
         )),
       )
     ]

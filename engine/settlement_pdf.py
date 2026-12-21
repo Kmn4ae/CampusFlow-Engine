@@ -13,6 +13,9 @@ builder already dropped them); the bank sheet shows names only when asked for.
 from __future__ import annotations
 
 import json
+import re
+import shutil
+import tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -30,17 +33,35 @@ DOC_TITLES = {"report": "수지결산서", "handover": "연도 마감 확인서"
 STUDENT_MONEY_FLAGS = ("student_fee", "student_refund", "event_fee")  # categories whose rows carry students' money
 
 
-def render_pdf(data: dict[str, Any]) -> bytes:
+IMAGE_NAME = re.compile(r"p[0-9]+\.jpg")  # the only file names the compile folder gets: made by the server, never typed by a user
+
+
+def render_pdf(data: dict[str, Any], images: dict[str, bytes] | None = None) -> bytes:
     """data["kind"] picks the part of the template. Raises RuntimeError when the bundled font is missing (a PDF
-    without Hangul would otherwise be produced silently)."""
+    without Hangul would otherwise be produced silently).
+
+    images: file name (`p1.jpg`, ...) -> JPEG bytes, for the evidence sheet. Passing photos through sys.inputs as JSON
+    numbers took 30+ s and 600 MB for 60 photos; as files in a throw-away folder it takes well under a second. The
+    folder holds the template and the photos only, is private to this process (mode 0700) and is deleted when the
+    compile ends, however it ends. shortcut: the photos touch the disk for that moment; upgrade: a Typst version that
+    reads in-memory files, if it ever exists."""
     if not any(FONT_DIR.glob("NotoSansKR-*.otf")):
         raise RuntimeError("Bundled Korean font (engine/fonts/NotoSansKR-*.otf) is missing.")
-    return typst.compile(
-        str(TEMPLATE),
-        ignore_system_fonts=True,
-        font_paths=[str(FONT_DIR)],
-        sys_inputs={"data": json.dumps(data, ensure_ascii=False)},
-    )
+    options: dict[str, Any] = {
+        "ignore_system_fonts": True,
+        "font_paths": [str(FONT_DIR)],
+        "sys_inputs": {"data": json.dumps(data, ensure_ascii=False)},
+    }
+    if not images:
+        return typst.compile(str(TEMPLATE), **options)
+    if not all(IMAGE_NAME.fullmatch(name) for name in images):
+        raise ValueError("Unsafe image file name.")
+    with tempfile.TemporaryDirectory(prefix="campusflow-pdf-") as folder:
+        root = Path(folder)
+        shutil.copyfile(TEMPLATE, root / TEMPLATE.name)
+        for name, jpeg in images.items():
+            (root / name).write_bytes(jpeg)
+        return typst.compile(str(root / TEMPLATE.name), root=str(root), **options)
 
 
 def won(n: int) -> str:
@@ -177,7 +198,7 @@ def handover_data(org: str, year: dict[str, Any], closing: dict[str, Any], names
         ("장부 기말 잔액", won(closing["closing_balance_krw"])),
         ("보고한 통장 잔액", "입력 안 함" if reported is None else won(reported)),
         ("은행 원장 마지막 잔액", "은행 원장 없음" if bank_end is None else won(bank_end)),
-        ("은행 원장 − 장부 차이", "해당 없음" if diff is None else won(diff)),
+        ("장부 − 은행 원장 차이", "해당 없음" if diff is None else won(diff)),  # the DB computes ledger minus bank
         ("증빙 없는 지출", f"{closing['missing_evidence_count']}건"),
         ("중복 의심 증빙", f"{closing['duplicate_suspect_count']}건"),
         ("연결 안 된 은행 행", f"{closing['unlinked_bank_row_count']}건"),
@@ -317,19 +338,27 @@ def evidence_label(e: dict[str, Any]) -> str:
     return f"{cp} · {summary}" if cp and summary else cp or summary
 
 
-def evidence_data(org: str, year: dict[str, Any], date_from: date, date_to: date, picked: dict[str, Any], thumbs: dict[int, bytes], failed: dict[int, str]) -> dict[str, Any]:
-    """thumbs: transaction id -> small JPEG; failed: transaction id -> why the photo is not in the sheet."""
+def _clip(text: str, n: int = 150) -> str:
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def evidence_data(org: str, year: dict[str, Any], date_from: date, date_to: date, picked: dict[str, Any], thumbs: dict[int, bytes], failed: dict[int, str]) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """(data, images) for render_pdf(). thumbs: transaction id -> small JPEG; failed: transaction id -> why the photo
+    is not in the sheet. The data carries file names (p1.jpg, ...), the images their bytes."""
     item = lambda e: {"no": e["id"], "date": e["occurred_on"][:10], "name": evidence_label(e), "amount": won(e["amount"])}  # noqa: E731
-    cells = [{**item(e), "img": list(thumbs[e["id"]])} for e in picked["images"] if e["id"] in thumbs]
+    placed = [e for e in picked["images"] if e["id"] in thumbs]
+    cells = [{**item(e), "name": _clip(evidence_label(e)), "img": f"p{n}.jpg"} for n, e in enumerate(placed, 1)]
+    images = {f"p{n}.jpg": thumbs[e["id"]] for n, e in enumerate(placed, 1)}
     missing = [{**item(e), "reason": "증빙 없음"} for e in picked["missing"]]
     missing += [{**item(e), "reason": failed[e["id"]]} for e in picked["images"] if e["id"] not in thumbs]
     missing.sort(key=lambda m: m["no"])
     skipped = [f"학생회비·환불·행사 참가비 거래 {picked['student_money']}건" if picked["student_money"] else "", f"뺀 거래 {picked['excluded']}건" if picked["excluded"] else ""]
     note = " · ".join(s for s in skipped if s)
-    return {
+    data = {
         **_base("evidence", org, year, f"{_period(date_from, date_to)} · 승인된 지출"),
         "cells": cells,
         "pdfs": [item(e) for e in picked["pdfs"]],
         "missing": missing,
         "note": f"증빙철에서 제외: {note}." if note else "",
     }
+    return data, images

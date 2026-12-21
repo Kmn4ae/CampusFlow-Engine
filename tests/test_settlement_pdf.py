@@ -2,7 +2,9 @@
 pdfium) and the API. Synthetic data only."""
 
 import asyncio
+import json
 import re
+import tempfile
 import threading
 import time
 import unittest
@@ -102,7 +104,8 @@ class Pure(unittest.TestCase):
             "evidence": sp.evidence_data(EVIL, YEAR, date(2026, 1, 1), date(2026, 12, 31), picked, {1: jpeg(size=(60, 40))}, {}),
         }
         for kind, data in docs.items():
-            text = squeeze(text_of(sp.render_pdf(data)))
+            data, images = data if isinstance(data, tuple) else (data, None)
+            text = squeeze(text_of(sp.render_pdf(data, images)))
             self.assertIn(squeeze(EVIL), text, kind)
         self.assertEqual(page_count(sp.render_pdf(docs["handover"])), 1)  # `#set page(width: 1pt)` did not run
 
@@ -128,7 +131,7 @@ class Pure(unittest.TestCase):
         self.assertIn("없음", t)
         b = squeeze(text_of(sp.render_pdf(sp.bank_data("학과", YEAR, date(2026, 1, 1), date(2026, 12, 31), [], 0, False, []))))
         self.assertIn(squeeze("이 기간에는 은행 거래가 없습니다."), b)
-        e = squeeze(text_of(sp.render_pdf(sp.evidence_data("학과", YEAR, date(2026, 1, 1), date(2026, 12, 31), sp.pick_evidence([], CATS, YEAR, date(2026, 1, 1), date(2026, 12, 31), set()), {}, {}))))
+        e = squeeze(text_of(sp.render_pdf(*sp.evidence_data("학과", YEAR, date(2026, 1, 1), date(2026, 12, 31), sp.pick_evidence([], CATS, YEAR, date(2026, 1, 1), date(2026, 12, 31), set()), {}, {}))))
         self.assertIn(squeeze("이 기간에는 붙일 증빙 사진이 없습니다."), e)
 
     def test_bank_rows_of_one_second_follow_the_balance_chain_not_the_id(self) -> None:
@@ -205,6 +208,109 @@ class Pure(unittest.TestCase):
             sp.render_pdf({"kind": "bank"})
         self.assertTrue(compile_.call_args.kwargs["ignore_system_fonts"])
         self.assertEqual(compile_.call_args.kwargs["font_paths"], [str(sp.FONT_DIR)])
+
+
+class Cross(unittest.TestCase):
+    """Defects found in cross review of PR #43."""
+
+    @staticmethod
+    def leftovers() -> set[Path]:
+        return set(Path(tempfile.gettempdir()).glob("campusflow-pdf-*"))
+
+    def sheet(self, names: list[str]) -> tuple[dict[str, Any], dict[str, bytes]]:
+        ents = [entry(i, "expense", 1000 * i, "2026-03-01", 3, summary=name, counterparty="가맹점", evidence_path=f"a/{i}.jpg") for i, name in enumerate(names, 1)]
+        picked = sp.pick_evidence(ents, CATS, YEAR, date(2026, 1, 1), date(2026, 12, 31), set())
+        return sp.evidence_data("학과", YEAR, date(2026, 1, 1), date(2026, 12, 31), picked, {e["id"]: jpeg(size=(300, 400)) for e in picked["images"]}, {})
+
+    def test_photos_go_to_the_compiler_as_files_not_as_numbers_in_the_json(self) -> None:
+        data, images = self.sheet(["a"] * 5)
+        self.assertEqual(sorted(images), [f"p{i}.jpg" for i in range(1, 6)])
+        self.assertEqual([c["img"] for c in data["cells"]], [f"p{i}.jpg" for i in range(1, 6)])
+        self.assertLess(len(json.dumps(data)), 5000)  # no byte arrays: 60 photos used to be 70 MB of JSON
+        self.assertEqual(page_count(sp.render_pdf(data, images)), 2)  # 4 + 1 cells
+
+    def test_the_compile_folder_is_gone_afterwards_also_when_the_compile_fails(self) -> None:
+        before = self.leftovers()
+        data, images = self.sheet(["a"] * 2)
+        sp.render_pdf(data, images)
+        with self.assertRaises(Exception):
+            sp.render_pdf(data, {**images, "p1.jpg": b"not a jpeg"})  # Typst cannot decode it
+        self.assertEqual(self.leftovers(), before)
+
+    def test_only_server_made_file_names_are_written(self) -> None:
+        before = self.leftovers()
+        data, images = self.sheet(["a"])
+        for bad in ["../p1.jpg", "sub/p1.jpg", "/tmp/p1.jpg", "p1.png", "p.jpg", "p1.jpg.typ", "settlement.typ", "p١.jpg", "p1.jpg\n", " p1.jpg"]:
+            with self.assertRaises(ValueError, msg=bad):
+                sp.render_pdf(data, {**images, bad: b"x"})
+        self.assertEqual(self.leftovers(), before)  # refused before anything was written
+
+    def test_a_photo_name_outside_the_compile_folder_is_not_read(self) -> None:
+        data, images = self.sheet(["a"])
+        outside = Path(tempfile.gettempdir()) / "campusflow-outside.jpg"
+        outside.write_bytes(jpeg(size=(30, 30)))
+        try:
+            data["cells"][0]["img"] = "../" + outside.name
+            with self.assertRaises(Exception):
+                sp.render_pdf(data, images)
+        finally:
+            outside.unlink()
+
+    def test_handover_difference_is_ledger_minus_bank_like_the_database(self) -> None:
+        # fiscal_year_closings.balance_diff_krw = ledger - bank (20261223: v_balance - v_bank_end)
+        closing = {
+            "id": 1, "status": "closed", "closing_balance_krw": 1000, "closing_note": "", "missing_evidence_count": 0, "duplicate_suspect_count": 0,
+            "unlinked_bank_row_count": 0, "bank_ending_balance_krw": 700, "balance_diff_krw": 300, "reported_bank_balance_krw": 700,
+            "requested_by": "u1", "requested_at": "2026-12-01T00:00:00+00:00", "approved_by": "u2", "approved_at": "2026-12-02T00:00:00+00:00",
+        }
+        data = sp.handover_data("학과", YEAR, closing, {})
+        items = {i["label"]: i["value"] for i in data["items"]}
+        self.assertEqual(items["장부 − 은행 원장 차이"], "300")  # ledger 1000 > bank 700: positive
+        self.assertNotIn("은행 원장 − 장부 차이", items)
+        self.assertGreater(closing["closing_balance_krw"], closing["bank_ending_balance_krw"])
+        text = squeeze(text_of(sp.render_pdf(data)))
+        self.assertIn(squeeze("장부 − 은행 원장 차이") + "300", text)
+
+    def test_memo_column_of_the_internal_report_is_left_aligned(self) -> None:
+        r = build_settlement_report(
+            org_name="학과", year=YEAR, date_from=date(2026, 1, 1), date_to=date(2026, 12, 31), mode="internal", categories=CATS, events=EVENTS,
+            entries=[entry(1, "carryover", 1000000, "2026-01-01", None), entry(2, "expense", 5000, "2026-03-01", 3, summary="적요칸", memo="메모칸")],
+        )
+        doc = pdfium.PdfDocument(sp.render_pdf(sp.report_data(r, [])))
+        try:
+            page = doc[0]
+            tp = page.get_textpage()
+            xs = {}
+            for word in ["메모", "메모칸", "수입"]:
+                found = tp.search(word).get_next()
+                assert found is not None, word
+                xs[word] = tp.get_charbox(found[0])[0]  # left edge of the first letter
+        finally:
+            doc.close()
+        # the header and the cell start at the same left edge (a right-aligned cell would start further right)
+        self.assertAlmostEqual(xs["메모"], xs["메모칸"], delta=1.0)
+
+    def test_a_long_name_cannot_push_the_photo_out_of_its_cell(self) -> None:
+        long = "아주 긴 적요 " * 40  # more than the cell can show in many lines
+        data, images = self.sheet(["가" * 5000, "짧은 적요", long, "짧은 적요", "가" * 5000])  # the first one: a clipped name, in a cell of the first (shorter) page
+        pdf = sp.render_pdf(data, images)
+        doc = pdfium.PdfDocument(pdf)
+        try:
+            self.assertEqual(len(doc), 2)
+            for page in doc:
+                boxes = [obj.get_bounds() for obj in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_PATH])]  # type: ignore[attr-defined]
+                images_on_page = [obj.get_bounds() for obj in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE])]  # type: ignore[attr-defined]
+                self.assertTrue(images_on_page)
+                for left, bottom, right, top in images_on_page:
+                    holders = [b for b in boxes if b[0] <= left + 0.5 and b[1] <= bottom + 0.5 and b[2] >= right - 0.5 and b[3] >= top - 0.5]
+                    self.assertTrue(holders, (left, bottom, right, top))  # some cell border encloses the photo
+                    cell = min(holders, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+                    self.assertLess((cell[2] - cell[0]) * (cell[3] - cell[1]), 0.3 * page.get_width() * page.get_height())  # a cell, not the page
+                # the photo of a long-named cell is smaller than the one of a short-named cell, but never gone or clipped
+                heights = sorted(t - b for _, b, _, t in images_on_page)
+                self.assertGreater(heights[0], 40)  # points: still readable
+        finally:
+            doc.close()
 
 
 class PdfFake(FakeSupabase):
@@ -312,9 +418,9 @@ class ApiCommon(unittest.TestCase):
         fake.handler = lambda req: (loop_thread.append(threading.get_ident()), original(req))[1]  # type: ignore[method-assign]
         built_on: list[int] = []
 
-        def spy(data: Any) -> bytes:
+        def spy(data: Any, images: Any = None) -> bytes:
             built_on.append(threading.get_ident())
-            return sp.render_pdf(data)
+            return sp.render_pdf(data, images)
 
         with mock.patch.object(settlement_pdf, "render_pdf", spy):
             self.assertEqual(post(fake, "report").status_code, 200)
@@ -360,7 +466,7 @@ class ApiCommon(unittest.TestCase):
         app.dependency_overrides[get_current_user] = lambda: USER
         live, peak, lock = 0, 0, threading.Lock()
 
-        def slow(data: Any) -> bytes:
+        def slow(data: Any, images: Any = None) -> bytes:
             nonlocal live, peak
             with lock:
                 live += 1

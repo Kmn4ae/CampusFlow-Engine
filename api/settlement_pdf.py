@@ -119,7 +119,7 @@ async def _thumb(request: Request, rest: _Rest, gate: asyncio.Semaphore, entry: 
             return entry["id"], None, "사진을 읽지 못함"
 
 
-async def _evidence(request: Request, rest: _Rest, year: dict[str, Any], body: SettlementPdfRequest, start: date, end: date) -> dict[str, Any]:
+async def _evidence(request: Request, rest: _Rest, year: dict[str, Any], body: SettlementPdfRequest, start: date, end: date) -> tuple[dict[str, Any], dict[str, bytes]]:
     org_id = year["org_id"]
     categories = await rest.all("categories", org_id=f"eq.{org_id}", select="id,kind,name,student_fee,student_refund,event_fee")
     entries = await rest.all("ledger_entries", fiscal_year_id=f"eq.{year['id']}", kind="eq.expense", select="id,kind,category_id,occurred_on,amount,summary,counterparty,evidence_path")
@@ -149,6 +149,7 @@ async def export_settlement_pdf(
         year = await load_year(rest, body.fiscal_year_id, body.date_from, body.date_to)
         start = body.date_from or date.fromisoformat(year["starts_on"])
         end = body.date_to or date.fromisoformat(year["ends_on"])
+        images: dict[str, bytes] | None = None
         if body.doc_type == "report":
             data = await _report(rest, user, year, body, start, end)
         elif body.doc_type == "handover":
@@ -156,8 +157,8 @@ async def export_settlement_pdf(
         elif body.doc_type == "bank":
             data = await _bank(rest, user, year, body, start, end)
         else:
-            data = await _evidence(request, rest, year, body, start, end)
-        content = await run_in_threadpool(render_pdf, data)
+            data, images = await _evidence(request, rest, year, body, start, end)
+        content = await run_in_threadpool(render_pdf, data, images)
     stem = f"settlement_{body.doc_type}_{year['year']}"
     korean = f"{DOC_TITLES[body.doc_type]}_{year['year']}"
     if body.doc_type != "handover":
