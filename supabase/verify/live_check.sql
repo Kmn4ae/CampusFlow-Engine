@@ -14,9 +14,11 @@
 --   같은 뜻인데 표기만 다르면 storage_ok를 그 표기로 고치는 PR을, 뜻이 다르면 정책을 고치는 마이그레이션을 연다.
 --   라이브 보안 확인 완료 = 이 파일 통과, 또는 실패 행이 모두 위 절차로 분류·처리됨.
 --
--- 측정 기준(20261223 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
---   public·private 함수 82개(public 37, private 45), security definer 68개, authenticated 실행 52개, anon 실행 0개,
---   PUBLIC 실행 0개. 숫자는 function_counts 행이 매번 다시 센다. (20261215까지: 42·35·30, 라이브 2026-12-13 일치)
+-- 측정 기준(20261224 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
+--   public·private 함수 87개(public 40, private 47), security definer 72개, authenticated 실행 55개, anon 실행 1개(get_public_settlement 하나, anon_ok),
+--   PUBLIC 실행 0개.
+--   숫자는 function_counts 행이 매번 다시 센다. (20261223까지: 82개 = public 37, private 45, definer 68, authenticated 52, anon 0;
+--   20261215까지: 42·35·30, 라이브 2026-12-13 일치)
 -- 새 함수를 추가하면 같은 PR에서 이 목록 + 실패 경로 테스트 + 변이 테스트를 함께 갱신한다(supabase/SECURITY.md).
 
 -- 함수 서명을 스키마까지 적힌 형태로 고정한다(경로에 있는 스키마는 생략되어 비교가 흔들린다)
@@ -27,9 +29,10 @@ with t(name) as (values ('organizations'),('org_roles'),('fiscal_years'),('membe
                         ('events'),('change_requests'),('request_signoffs'),
                         ('students'),('cohort_fees'),('student_payments'),('bank_rows'),
                         ('event_fees'),('event_participants'),('event_payments'),
-                        ('fee_policies'),('student_refunds'),('transaction_evidences'),('fiscal_year_closings')),
+                        ('fee_policies'),('student_refunds'),('transaction_evidences'),('fiscal_year_closings'),
+                        ('public_settlement_snapshots')),
 -- authenticated가 실행해도 되는 함수 전체 = 호출 계약(인자 이름·기본값·반환형 포함).
--- public: 쓰기 RPC(definer) 30개 + 마감 준비 상태 조회(definer) 1개 + 읽기 RPC(invoker) 4개 + 영수증 RPC(invoker) 2개.
+-- public: 쓰기 RPC(definer) 32개 + 마감 준비 상태 조회(definer) 1개 + 공개 결산 읽기(definer, anon도 실행) 1개 + 읽기 RPC(invoker) 4개 + 영수증 RPC(invoker) 2개.
 -- private: RLS·Storage 정책과 allowed_actions(invoker)가 호출자 권한으로 부르는 헬퍼 15개(Data API 비노출 스키마).
 --   그중 `my_*_ids()` 3개는 인자 없는 집합 헬퍼다(RLS가 `col in (select ...)`로 한 번만 평가).
 allow(sig) as (values
@@ -58,6 +61,7 @@ allow(sig) as (values
   ('public.cancel_transaction(p_id bigint) returns void'),
   ('public.check_fiscal_year_close_readiness(p_year bigint) returns jsonb'),
   ('public.clear_duplicate(p_id bigint, p_expected_updated_at timestamp with time zone) returns void'),
+  ('public.get_public_settlement(p_share_slug text) returns jsonb'),
   ('public.import_bank_rows(p_org bigint, p_rows jsonb, p_allow_gap boolean DEFAULT false) returns jsonb'),
   ('public.import_roster(p_org bigint, p_rows jsonb, p_cohort_digits integer) returns jsonb'),
   ('public.link_bank_row(p_row bigint, p_tx bigint) returns void'),
@@ -65,6 +69,7 @@ allow(sig) as (values
   ('public.my_request_inbox(p_fiscal_year_id bigint) returns SETOF public.change_requests'),
   ('public.open_next_fiscal_year(p_next_year_id bigint) returns bigint'),
   ('public.prepare_next_fiscal_year(p_org bigint) returns bigint'),
+  ('public.publish_settlement_snapshot(p_fiscal_year_id bigint, p_starts_on date, p_ends_on date, p_title text, p_expires_at timestamp with time zone DEFAULT NULL::timestamp with time zone) returns jsonb'),
   ('public.reject_request(p_id bigint, p_reason text, p_expected_updated_at timestamp with time zone) returns void'),
   ('public.reject_transaction(p_id bigint, p_reason text, p_expected_updated_at timestamp with time zone) returns void'),
   ('public.remove_event_participant(p_id bigint) returns void'),
@@ -74,6 +79,7 @@ allow(sig) as (values
   ('public.request_change(p_fiscal_year_id bigint, p_kind text, p_payload jsonb) returns bigint'),
   ('public.request_fiscal_year_close(p_year bigint, p_closing_note text, p_reported_bank_balance_krw bigint DEFAULT NULL::bigint) returns bigint'),
   ('public.request_void(p_original bigint, p_reason text) returns bigint'),
+  ('public.revoke_settlement_snapshot(p_snapshot_id uuid) returns void'),
   ('public.save_draft(p_id bigint, p_fiscal_year_id bigint, p_replaces_id bigint, p_kind text, p_category_id bigint, p_occurred_on date, p_amount bigint, p_summary text, p_counterparty text DEFAULT ''''::text, p_memo text DEFAULT ''''::text, p_prior_year_correction boolean DEFAULT false, p_event_id bigint DEFAULT NULL::bigint) returns bigint'),
   ('public.save_receipt_with_items(p_receipt jsonb, p_items jsonb) returns bigint'),
   ('public.set_event_payments(p_transaction_id bigint, p_links jsonb) returns void'),
@@ -85,8 +91,13 @@ allow(sig) as (values
   ('public.unlink_bank_row(p_row bigint) returns void'),
   ('public.update_receipt_with_items(p_receipt_id bigint, p_patch jsonb, p_items jsonb, p_arithmetic_warnings jsonb DEFAULT NULL::jsonb) returns bigint'),
   ('public.update_student(p_id bigint, p_name text, p_status text, p_expected_updated_at timestamp with time zone) returns void')),
--- anon이 실행해도 되는 함수: 없음. 필요해지면 서명과 이유를 적어 여기에 넣는다.
-anon_ok(sig) as (select null::text where false),
+-- anon이 실행해도 되는 함수: 하나뿐.
+--   get_public_settlement(p_share_slug) = 학우 공개 결산(20261224). 로그인 없이 읽는 유일한 경로다. 사유: 사전 마스킹된 정적
+--   스냅샷(public_settlement_snapshots)에서 slug 일치 + 폐기 안 됨 + 만료 안 됨인 1건의 json만 돌려주고(그 밖은 모두 NULL),
+--   내부 id·발행자·조직 id·memo·학생 개인정보는 스냅샷에 처음부터 없다. 표 자체는 anon에 막혀 있다.
+-- 더 필요해지면 서명과 이유를 적어 여기에 넣는다.
+anon_ok(sig) as (values
+  ('public.get_public_settlement(p_share_slug text) returns jsonb')),
 -- storage.objects에 있어도 되는 정책: 영수증 사진 4개, 서버가 저장한 식 그대로(pg_policies 표기, 대상 authenticated).
 -- 조회 = 내 폴더 또는 내가 읽을 수 있는 거래의 증빙, 갱신·삭제 = 내 폴더이면서 어느 거래에도 붙지 않은 파일.
 -- 다른 버킷 정책이 필요하면 이름·식·이유를 적어 넣는다(허용 정책은 OR로 합쳐지므로, 목록 밖 정책 하나가 공유 규칙을 넓힐 수 있다).
