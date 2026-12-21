@@ -1,8 +1,8 @@
 -- Security baseline (step 2.5): what the per-RPC tests leave implicit.
 --   1. anon cannot run any function in public or private (actually invoked, not only the catalog check), except the one
 --      published on purpose: get_public_settlement(text) (20261224), which is then called by anon and checked on its own
---   2. A signed-in role with no user (auth.uid() null) is refused by every write RPC (32), with arguments that would succeed
---      for the right officer, and nothing is written. 2b: a year with a requested close refuses the 25 ledger write RPCs
+--   2. A signed-in role with no user (auth.uid() null) is refused by every write RPC (34), with arguments that would succeed
+--      for the right officer, and nothing is written. 2b: a year with a requested close refuses the 27 ledger write RPCs
 --      (20261223 freeze), and the same calls work again after the request is withdrawn
 --   3. audit_log follows the source row: other organizations see none of it (transactions, categories, events), a
 --      draft's history stays the author's until submitted, then the year's officers read all of it (intended)
@@ -167,6 +167,8 @@ create function pg_temp.footprint() returns text language sql security definer a
         (select string_agg(x::text, ',' order by x.id) from public.transaction_evidences x),
         (select string_agg(x::text, ',' order by x.id) from public.fiscal_year_closings x),
         (select string_agg(x::text, ',' order by x.seq) from public.public_settlement_snapshots x),
+        (select string_agg(x::text, ',' order by x.id) from public.budgets x),
+        (select string_agg(x::text, ',' order by x.id) from public.budget_lines x),
         (select string_agg(x::text, ',' order by x.id) from public.fiscal_years x)))
 $$;
 
@@ -289,6 +291,15 @@ begin
     perform public.publish_settlement_snapshot(pg_temp.year_id('dept-a', 2026), '2026-01-01', '2026-12-31', '세션 없는 결산');
     reset role;
 end $$;
+-- A draft budget of dept-a 2026 with one line for the approval call (made by 총무, who may)
+do $$
+begin
+    perform pg_temp.as_user(2);
+    perform public.upsert_budget_draft(pg_temp.year_id('dept-a', 2026), '세션 없는 예산', '',
+        jsonb_build_array(jsonb_build_object('category_id', (select c.id from public.categories c join public.organizations o on o.id = c.org_id
+                                                              where o.slug = 'dept-a' and c.name = '식비'), 'planned_amount_krw', 1)));
+    reset role;
+end $$;
 create temp table calls (who int, sql text, refused text);
 insert into calls
 select v.who, v.sql, v.refused
@@ -356,15 +367,18 @@ cross join lateral (values
     (2, format('select public.publish_settlement_snapshot(%s, ''2026-01-01'', ''2026-12-31'', ''공개'')', k.y),
         '결산 공개는 총무·학회장·부학회장만 할 수 있습니다'),
     (2, format('select public.revoke_settlement_snapshot(%L)', (select s.id from public.public_settlement_snapshots s limit 1)),
-        '이 공개 결산을 폐기할 권한이 없습니다')
+        '이 공개 결산을 폐기할 권한이 없습니다'),
+    -- 20261225: budgets (the reading RPC get_budget_execution writes nothing and is not in this list)
+    (2, format('select public.upsert_budget_draft(%s, ''예산'', '''', ''[]'')', k.y), '예산 편성은 총무·학회장·부학회장만 할 수 있습니다'),
+    (1, format('select public.approve_budget(%s)', (select b.id from public.budgets b limit 1)), '예산 승인은 학회장(공석이면 부학회장)만 할 수 있습니다')
 ) v(who, sql, refused);
 do $$
 declare
     c record;
     before text := pg_temp.footprint();
 begin
-    perform pg_temp.check((select count(distinct substring(sql from 'public\.([a-z_]+)\(')) from calls) = 32,
-                          'all 32 write RPCs are called');
+    perform pg_temp.check((select count(distinct substring(sql from 'public\.([a-z_]+)\(')) from calls) = 34,
+                          'all 34 write RPCs are called');
     for c in select * from calls loop
         perform pg_temp.no_session();
         perform pg_temp.fails(c.sql, 'P0001: ' || c.refused);
@@ -396,7 +410,7 @@ begin
         reset role;
         n := n + 1;
     end loop;
-    perform pg_temp.check(n = 26, format('the freeze was tried on every ledger call: 25 RPCs, save_draft twice (%s)', n));
+    perform pg_temp.check(n = 28, format('the freeze was tried on every ledger call: 27 RPCs, save_draft twice (%s)', n));
     perform pg_temp.check(pg_temp.footprint() = v_frozen, 'a frozen year: refused calls write nothing');
     -- publishing and withdrawing a public settlement are not ledger writes: they stay open during the freeze (by design)
     for c in select * from calls where sql ~ 'settlement_snapshot' loop

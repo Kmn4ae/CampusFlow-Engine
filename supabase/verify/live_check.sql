@@ -30,9 +30,10 @@ with t(name) as (values ('organizations'),('org_roles'),('fiscal_years'),('membe
                         ('students'),('cohort_fees'),('student_payments'),('bank_rows'),
                         ('event_fees'),('event_participants'),('event_payments'),
                         ('fee_policies'),('student_refunds'),('transaction_evidences'),('fiscal_year_closings'),
-                        ('public_settlement_snapshots')),
+                        ('public_settlement_snapshots'),
+                        ('budgets'),('budget_lines')),
 -- authenticated가 실행해도 되는 함수 전체 = 호출 계약(인자 이름·기본값·반환형 포함).
--- public: 쓰기 RPC(definer) 32개 + 마감 준비 상태 조회(definer) 1개 + 공개 결산 읽기(definer, anon도 실행) 1개 + 읽기 RPC(invoker) 4개 + 영수증 RPC(invoker) 2개.
+-- public: 쓰기 RPC(definer) 34개 + 마감 준비 상태 조회(definer) 1개 + 공개 결산 읽기(definer, anon도 실행) 1개 + 예산 집행 조회(definer) 1개 + 읽기 RPC(invoker) 4개 + 영수증 RPC(invoker) 2개.
 -- private: RLS·Storage 정책과 allowed_actions(invoker)가 호출자 권한으로 부르는 헬퍼 15개(Data API 비노출 스키마).
 --   그중 `my_*_ids()` 3개는 인자 없는 집합 헬퍼다(RLS가 `col in (select ...)`로 한 번만 평가).
 allow(sig) as (values
@@ -54,6 +55,7 @@ allow(sig) as (values
   ('public.add_event_participants(p_event_id bigint, p_rows jsonb) returns integer'),
   ('public.add_transaction_evidence(p_transaction_id bigint, p_path text, p_hash text, p_label text DEFAULT ''''::text) returns bigint'),
   ('public.allowed_actions(p_id bigint) returns text[]'),
+  ('public.approve_budget(p_budget_id bigint, p_expected_updated_at timestamp with time zone DEFAULT NULL::timestamp with time zone) returns void'),
   ('public.approve_fiscal_year_close(p_closing_id bigint) returns void'),
   ('public.attach_evidence(p_id bigint, p_path text, p_hash text, p_fingerprint text, p_total bigint, p_allow_duplicate boolean DEFAULT false) returns boolean'),
   ('public.cancel_fiscal_year_close(p_closing_id bigint) returns void'),
@@ -61,6 +63,7 @@ allow(sig) as (values
   ('public.cancel_transaction(p_id bigint) returns void'),
   ('public.check_fiscal_year_close_readiness(p_year bigint) returns jsonb'),
   ('public.clear_duplicate(p_id bigint, p_expected_updated_at timestamp with time zone) returns void'),
+  ('public.get_budget_execution(p_year bigint) returns jsonb'),
   ('public.get_public_settlement(p_share_slug text) returns jsonb'),
   ('public.import_bank_rows(p_org bigint, p_rows jsonb, p_allow_gap boolean DEFAULT false) returns jsonb'),
   ('public.import_roster(p_org bigint, p_rows jsonb, p_cohort_digits integer) returns jsonb'),
@@ -90,7 +93,8 @@ allow(sig) as (values
   ('public.submit_transaction(p_id bigint) returns text'),
   ('public.unlink_bank_row(p_row bigint) returns void'),
   ('public.update_receipt_with_items(p_receipt_id bigint, p_patch jsonb, p_items jsonb, p_arithmetic_warnings jsonb DEFAULT NULL::jsonb) returns bigint'),
-  ('public.update_student(p_id bigint, p_name text, p_status text, p_expected_updated_at timestamp with time zone) returns void')),
+  ('public.update_student(p_id bigint, p_name text, p_status text, p_expected_updated_at timestamp with time zone) returns void'),
+  ('public.upsert_budget_draft(p_year bigint, p_title text, p_note text, p_lines jsonb) returns bigint')),
 -- anon이 실행해도 되는 함수: 하나뿐.
 --   get_public_settlement(p_share_slug) = 학우 공개 결산(20261224). 로그인 없이 읽는 유일한 경로다. 사유: 사전 마스킹된 정적
 --   스냅샷(public_settlement_snapshots)에서 slug 일치 + 폐기 안 됨 + 만료 안 됨인 1건의 json만 돌려주고(그 밖은 모두 NULL),
