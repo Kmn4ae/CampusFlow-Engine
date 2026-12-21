@@ -18,6 +18,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, model_validator
 
 from api.auth import ApiSettings, CurrentUser, get_current_user
+from api.ratelimit import rate_limit
 from engine.settlement_excel import render_settlement_excel
 from engine.settlement_export import RosterInput, build_settlement_report
 
@@ -157,7 +158,7 @@ async def load_report_inputs(rest: _Rest, user: CurrentUser, year: dict[str, Any
     return {"org_name": orgs[0]["name"] if orgs else "", "year": year, "categories": categories, "events": events, "entries": entries, "roster": roster}
 
 
-@router.post("/settlement/export-excel")
+@router.post("/settlement/export-excel", dependencies=[rate_limit("settlement.export-excel", 10, concurrent=1)])
 async def export_settlement_excel(
     body: SettlementExportRequest,
     request: Request,

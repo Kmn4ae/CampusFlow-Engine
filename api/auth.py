@@ -8,11 +8,31 @@ import httpx
 from engine.supabase_store import get_supabase_publishable_key
 
 
+OCR_TOKEN_MIN_SECRET_BYTES = 32
+
+
+def env_flag(name: str, default: bool) -> bool:
+    """A boolean environment variable: 1/true/yes/on or 0/false/no/off (case-insensitive). Unset or empty = default; any
+    other value is a RuntimeError, so a typo in a security switch (`ENABLE_HSTS=treu`) stops the start instead of quietly
+    choosing the default."""
+    value = os.environ.get(name, "").strip().lower()
+    if not value:
+        return default
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise RuntimeError(f"{name} must be true or false (got an unrecognized value)")
+
+
 @dataclass(frozen=True)
 class ApiSettings:
     supabase_url: str
     publishable_key: str
     secret_key: str = ""  # optional: only the shared-catalog learning store needs it
+    ocr_token_secret: str = ""  # HMAC key of the OCR tokens (api/ocr_token.py)
+    ocr_token_enforce: bool = True  # False = log a warning instead of answering 403 (a switch for rolling the tokens out)
+    rate_limit_enabled: bool = True
 
     @classmethod
     def from_env(cls, env_path: str = ".env") -> "ApiSettings":
@@ -24,7 +44,15 @@ class ApiSettings:
             os.environ.get("SUPABASE_SECRET_KEY", "").strip()
             or os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
         )
-        return cls(url, publishable, secret)
+        ocr_secret = os.environ.get("OCR_TOKEN_SECRET", "").strip()
+        enforce = env_flag("OCR_TOKEN_ENFORCE", True)
+        if enforce and len(ocr_secret.encode()) < OCR_TOKEN_MIN_SECRET_BYTES:
+            # Fail at startup: a short or missing key would sign tokens anyone could forge
+            raise RuntimeError(
+                f"OCR_TOKEN_SECRET must be at least {OCR_TOKEN_MIN_SECRET_BYTES} bytes while OCR_TOKEN_ENFORCE is on "
+                "(generate one with: python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+            )
+        return cls(url, publishable, secret, ocr_secret, enforce, env_flag("RATE_LIMIT_ENABLED", True))
 
 
 @dataclass(frozen=True)

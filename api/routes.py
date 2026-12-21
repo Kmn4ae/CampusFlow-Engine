@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 from pathlib import PurePath
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from pydantic import ValidationError
 
+from api import ocr_token
 from api.auth import CurrentUser, get_current_user
 from api.schemas import (
     BatchFileOutcome,
@@ -21,6 +24,7 @@ from api.schemas import (
     receipt_to_out,
 )
 from api.bank import read_form
+from api.ratelimit import rate_limit
 from api.service import (
     MAX_UPLOAD_BYTES,
     UserStores,
@@ -34,7 +38,7 @@ from api.service import (
 from engine import ArchiveImageError
 from engine.exporter import export_excel
 from engine.parser import classify_receipt_format
-from engine.schemas import refresh_balance
+from engine.schemas import ReceiptData, refresh_balance
 from engine.supabase_store import DUPLICATE_RACE_MESSAGE, FILE_CHANGED_MESSAGE
 
 logger = logging.getLogger(__name__)
@@ -42,11 +46,34 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["receipts"])
 
 MAX_BATCH_FILES = 20
+MAX_BATCH_TOTAL_BYTES = 50 * 1024 * 1024
 SIGNED_URL_TTL = 3600
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
-@router.post("/receipts/ocr", response_model=ReceiptOut)
+def _format_status(receipt: ReceiptData) -> str:
+    status = receipt.validation.format_status if receipt.validation is not None else ""
+    return status if status in ocr_token.FORMAT_STATUSES else "reject"  # an unknown verdict is never signed as acceptable
+
+
+def _out_with_token(request: Request, user: CurrentUser, receipt: ReceiptData, data: bytes) -> ReceiptOut:
+    """The receipt as the client sees it, signed (when OCR_TOKEN_SECRET is set) so /receipts/confirm can tell it came from here."""
+    out = receipt_to_out(receipt)
+    secret = request.app.state.settings.ocr_token_secret
+    if secret:
+        out.ocr_token = ocr_token.issue(
+            secret,
+            user_id=user.user_id,
+            file_hash=hashlib.sha256(data).hexdigest(),  # of the bytes we read, the same value /confirm recomputes
+            format_status=_format_status(receipt),
+            total_amount=receipt.total_amount,
+            business_number=receipt.business_number,
+            transaction_date=receipt.transaction_date,
+        )
+    return out
+
+
+@router.post("/receipts/ocr", response_model=ReceiptOut, dependencies=[rate_limit("receipts.ocr", 10, concurrent=1)])
 async def ocr_receipt(
     request: Request,
     file: UploadFile = File(...),
@@ -54,10 +81,10 @@ async def ocr_receipt(
     stores: UserStores = Depends(get_user_stores),
 ) -> ReceiptOut:
     data = await read_upload(file, request)
-    return receipt_to_out(await run_ocr(request, stores, data, user.user_id))
+    return _out_with_token(request, user, await run_ocr(request, stores, data, user.user_id), data)
 
 
-@router.post("/images/to-jpeg")
+@router.post("/images/to-jpeg", dependencies=[rate_limit("images.to-jpeg", 30, concurrent=2)])
 async def image_to_jpeg(
     request: Request,
     user: CurrentUser = Depends(get_current_user),
@@ -76,7 +103,7 @@ async def image_to_jpeg(
     return Response(await jpeg_of(request, data), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
-@router.post("/receipts/batch", response_model=list[BatchFileOutcome])
+@router.post("/receipts/batch", response_model=list[BatchFileOutcome], dependencies=[rate_limit("receipts.batch", 3, concurrent=1)])
 async def batch_receipts(
     request: Request,
     files: list[UploadFile] = File(...),
@@ -86,17 +113,27 @@ async def batch_receipts(
 ) -> list[BatchFileOutcome]:
     if len(files) > MAX_BATCH_FILES:
         raise HTTPException(400, f"At most {MAX_BATCH_FILES} files per request.")
-    outcomes: list[BatchFileOutcome] = []
+    # Read every file before the first OCR or save: a batch over the total limit is refused whole, not half-processed
+    uploads: list[tuple[str, bytes | str]] = []  # a file's bytes, or its error text (not the exception: its traceback would keep the upload buffer alive)
+    total = 0
     for f in files:
-        name = f.filename or ""
         try:
             data = await read_upload(f, request)
         except HTTPException as exc:
-            outcomes.append(BatchFileOutcome(filename=name, status="error", error=str(exc.detail)))
+            uploads.append((f.filename or "", str(exc.detail)))
+            continue
+        total += len(data)
+        if total > MAX_BATCH_TOTAL_BYTES:
+            raise HTTPException(413, "Batch upload exceeds 50 MB total limit.")
+        uploads.append((f.filename or "", data))
+    outcomes: list[BatchFileOutcome] = []
+    for name, data in uploads:
+        if isinstance(data, str):
+            outcomes.append(BatchFileOutcome(filename=name, status="error", error=data))
             continue
         try:
             receipt = await run_ocr(request, stores, data, user.user_id)
-            out = receipt_to_out(receipt)
+            out = _out_with_token(request, user, receipt, data)
             if receipt.duplicate_of_id is not None:
                 outcomes.append(
                     BatchFileOutcome(filename=name, status="duplicate", receipt=out, duplicate_of_id=receipt.duplicate_of_id)
@@ -127,7 +164,39 @@ async def batch_receipts(
     return outcomes
 
 
-@router.post("/receipts/confirm", response_model=SaveResultOut | None)
+def _check_ocr_token(request: Request, user: CurrentUser, req: ConfirmReceiptRequest, data: bytes | None) -> dict | None:
+    """The verified token claims for this confirm. A token that does not verify, or was issued for another file, is
+    403 when OCR_TOKEN_ENFORCE is on and only a warning in the log when it is off (then None). Also logs which of the
+    three edited fields differ from what OCR read: field names only, never the values."""
+    settings = request.app.state.settings
+    if not settings.ocr_token_secret and not settings.ocr_token_enforce:
+        return None  # tokens are not in use at all
+    try:
+        claims = ocr_token.verify(settings.ocr_token_secret, req.ocr_token, user_id=user.user_id)
+        file_hash = hashlib.sha256(data).hexdigest() if data is not None else req.receipt.file_hash
+        if not file_hash or not hmac.compare_digest(file_hash.encode(), claims["fh"].encode()):
+            raise ocr_token.OcrTokenError("file")
+    except ocr_token.OcrTokenError as exc:
+        if settings.ocr_token_enforce:
+            raise HTTPException(403, "OCR token is missing, invalid or expired. Read the receipt again.") from None
+        logger.warning("confirm: OCR token not accepted (%s) user=%s", exc.reason, user.user_id)
+        return None
+    sent = req.receipt
+    edited = [
+        field
+        for field, claim, value in (
+            ("total_amount", claims.get("ta"), sent.total_amount),
+            ("business_number", claims.get("bn"), sent.business_number),
+            ("transaction_date", claims.get("td"), sent.transaction_date),
+        )
+        if claim != value
+    ]
+    if edited:
+        logger.info("confirm: ocr_edited=True user=%s jti=%s fields=%s", user.user_id, claims["jti"], ",".join(edited))
+    return claims
+
+
+@router.post("/receipts/confirm", response_model=SaveResultOut | None, dependencies=[rate_limit("receipts.confirm", 30)])
 async def confirm_receipt(
     request: Request,
     payload: str = Form(...),
@@ -140,6 +209,7 @@ async def confirm_receipt(
     except ValidationError:
         raise HTTPException(422, "payload is not a valid ConfirmReceiptRequest JSON.") from None
     data = await read_upload(file, request) if file is not None else None
+    claims = _check_ocr_token(request, user, req, data)
     receipt = req.receipt.to_receipt_data()
     refresh_balance(receipt)
     classify_receipt_format(receipt)
@@ -147,7 +217,9 @@ async def confirm_receipt(
 
     # shortcut: with SUPABASE_SECRET_KEY set, any signed-in user's confirm teaches the shared catalog; add a
     # per-user catalog or a multi-user confirmation threshold before opening sign-up to untrusted users.
-    # shortcut: format gate checks submitted fields without re-running OCR on the file; add an HMAC-signed OCR token before opening sign-up to untrusted users
+    if claims is not None and request.app.state.settings.ocr_token_enforce and claims["fs"] == "reject":
+        # What the server read was rejected: correcting the fields in the request does not change that
+        raise HTTPException(422, "Receipt format rejected when the file was read.")
     if receipt.validation is not None and receipt.validation.format_status == "reject":
         if not (req.learn_catalog_only and stores.catalog_learn is not None):
             raise HTTPException(422, "Receipt format rejected: " + "; ".join(receipt.validation.format_reasons))

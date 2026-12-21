@@ -10,11 +10,13 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from engine import EngineConfig, ReceiptOcrEngine
 from engine.supabase_store import load_dotenv
 
-from .auth import ApiSettings, new_http_client
+from .auth import ApiSettings, env_flag, new_http_client
 from .bank import router as bank_router
 from .routes import router
 from .service import MAX_PARALLEL_JPEG
@@ -42,17 +44,47 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await app.state.http.aclose()
 
 
-load_dotenv()  # CORS_ORIGINS is read at import time, before the lifespan runs
+class SecurityHeaders:
+    """Adds the same hardening headers to every HTTP response (plain ASGI: no body buffering, no per-request task)."""
+
+    def __init__(self, app: ASGIApp, *, hsts: bool) -> None:
+        self.app = app
+        self.headers = {
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "strict-origin-when-cross-origin",
+        }
+        if hsts:  # only behind HTTPS: a browser that sees this over plain HTTP would be pinned to a scheme that fails
+            self.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for name, value in self.headers.items():
+                    headers[name] = value
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+load_dotenv()  # CORS_ORIGINS and ENABLE_HSTS are read at import time, before the lifespan runs
 app = FastAPI(title="CampusFlow Receipt API", lifespan=lifespan)
 _origins = [o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
 if _origins:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=_origins,
-        allow_methods=["*"],
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
         expose_headers=["Content-Disposition"],  # so a browser can read the Excel file name
     )
+# Added after CORS, so it wraps it: preflight answers carry the headers too
+app.add_middleware(SecurityHeaders, hsts=env_flag("ENABLE_HSTS", False))
 app.include_router(router)
 app.include_router(bank_router)
 app.include_router(settlement_router)

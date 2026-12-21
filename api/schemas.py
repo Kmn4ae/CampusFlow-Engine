@@ -85,6 +85,7 @@ class ReceiptOut(_ReceiptFields):
     duplicate_of_id: int | None = None
     duplicate_reason: str = ""
     validation: ReceiptValidationOut | None = None
+    ocr_token: str = ""  # signed by the server; send it back with /receipts/confirm
 
 
 def receipt_to_out(data: ReceiptData) -> ReceiptOut:
@@ -96,6 +97,8 @@ class ConfirmReceiptRequest(BaseModel):
     update_if_duplicate: bool = False
     learn_catalog_only: bool = False
     source_filename: str = ""
+    ocr_token: str = ""  # from ReceiptOut, unchanged
+    edit_reason: str = ""  # shortcut: accepted and not stored or logged yet; add a column or an audit line when a reason must be kept
 
 
 class SaveResultOut(BaseModel):

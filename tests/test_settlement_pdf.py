@@ -364,7 +364,7 @@ def client(fake: PdfFake, authed: bool = True) -> TestClient:
     app.include_router(settlement_pdf.router)
     app.add_exception_handler(httpx.HTTPStatusError, supabase_error)  # type: ignore[arg-type]
     app.add_exception_handler(httpx.RequestError, supabase_unreachable)  # type: ignore[arg-type]
-    app.state.settings = ApiSettings("https://sb.example", "PUB-KEY", "SECRET-KEY")
+    app.state.settings = ApiSettings("https://sb.example", "PUB-KEY", "SECRET-KEY", rate_limit_enabled=False)
     app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
     if authed:
         app.dependency_overrides[get_current_user] = lambda: USER
@@ -432,7 +432,7 @@ class ApiCommon(unittest.TestCase):
         fake = PdfFake(pdf_tables(ledger_entries=ents), {f"u/evidence/{i}.jpg": jpeg(size=(100, 100)) for i in range(1, 4)})
         app = FastAPI()
         app.include_router(settlement_pdf.router)
-        app.state.settings = ApiSettings("https://sb.example", "PUB-KEY", "SECRET-KEY")
+        app.state.settings = ApiSettings("https://sb.example", "PUB-KEY", "SECRET-KEY", rate_limit_enabled=False)
         app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
         app.dependency_overrides[get_current_user] = lambda: USER
         live, peak = 0, 0
@@ -461,7 +461,7 @@ class ApiCommon(unittest.TestCase):
         fake = PdfFake(pdf_tables())
         app = FastAPI()
         app.include_router(settlement_pdf.router)
-        app.state.settings = ApiSettings("https://sb.example", "PUB-KEY", "SECRET-KEY")
+        app.state.settings = ApiSettings("https://sb.example", "PUB-KEY", "SECRET-KEY", rate_limit_enabled=False)
         app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
         app.dependency_overrides[get_current_user] = lambda: USER
         live, peak, lock = 0, 0, threading.Lock()

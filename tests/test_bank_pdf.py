@@ -18,7 +18,7 @@ from starlette.datastructures import Headers
 from fastapi.testclient import TestClient
 
 from api import bank
-from api.auth import CurrentUser, get_current_user
+from api.auth import ApiSettings, CurrentUser, get_current_user
 from engine import bank_pdf
 from engine.bank_pdf import BankPdfError, Cell, parse_pages
 
@@ -389,6 +389,7 @@ class Endpoint(unittest.TestCase):
         app = FastAPI()
         app.include_router(bank.router)
         app.state.ocr_lock = asyncio.Lock()
+        app.state.settings = ApiSettings("http://supabase.test", "pk", rate_limit_enabled=False)
         app.dependency_overrides[get_current_user] = lambda: CurrentUser("u", "t")
         self.client = TestClient(app)
 

@@ -19,6 +19,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, model_validator
 
 from api.auth import CurrentUser, get_current_user
+from api.ratelimit import rate_limit
 from api.service import MAX_UPLOAD_BYTES, check_image_bytes
 from api.settlement import _can_read_roster, _Rest, load_report_inputs, load_year
 from engine.converter import to_jpeg_bytes
@@ -135,7 +136,7 @@ async def _evidence(request: Request, rest: _Rest, year: dict[str, Any], body: S
     )
 
 
-@router.post("/settlement/export-pdf")
+@router.post("/settlement/export-pdf", dependencies=[rate_limit("settlement.export-pdf", 10, concurrent=1)])
 async def export_settlement_pdf(
     body: SettlementPdfRequest,
     request: Request,

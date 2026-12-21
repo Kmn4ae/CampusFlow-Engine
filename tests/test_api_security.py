@@ -1,0 +1,162 @@
+"""IMP-04: security headers, a narrower CORS method list, and an .env.example without a real project reference."""
+
+import importlib
+import os
+import re
+import unittest
+from pathlib import Path
+from unittest import mock
+
+try:
+    import fastapi  # noqa: F401
+except ImportError:
+    raise unittest.SkipTest("needs the [api] extra")
+
+from fastapi.testclient import TestClient
+
+from api.auth import OCR_TOKEN_MIN_SECRET_BYTES
+
+ORIGIN = "https://app.example"
+BASE_ENV = {
+    "SUPABASE_URL": "https://x.supabase.co",
+    "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_test",
+    "CORS_ORIGINS": ORIGIN,
+    "OCR_TOKEN_SECRET": "t" * 40,
+    "ENABLE_HSTS": "false",  # so an ENABLE_HSTS in the developer's own environment cannot change what these tests expect
+}
+BASE_HEADERS = {
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "referrer-policy": "strict-origin-when-cross-origin",
+}
+
+
+def _client(**env: str):
+    """A client for a freshly imported api.app (CORS_ORIGINS and ENABLE_HSTS are read at import time)."""
+    patch_env = mock.patch.dict(os.environ, {**BASE_ENV, **env})
+    patch_engine = mock.patch("engine.ReceiptOcrEngine")
+    patch_env.start()
+    patch_engine.start()
+    import api.app
+
+    module = importlib.reload(api.app)
+    client = TestClient(module.app)
+    client.__enter__()
+    return client, lambda: (client.__exit__(None, None, None), patch_engine.stop(), patch_env.stop())
+
+
+class TestSecurityHeaders(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client, stop = _client()
+        self.addCleanup(stop)
+
+    def assertHardened(self, response, *, hsts: bool = False) -> None:
+        for name, value in BASE_HEADERS.items():
+            self.assertEqual(response.headers.get(name), value, name)
+        self.assertEqual("strict-transport-security" in response.headers, hsts)
+
+    def test_every_kind_of_response_carries_the_three_headers(self) -> None:
+        self.assertHardened(self.client.get("/health"))  # 200
+        self.assertHardened(self.client.get("/api/v1/receipts"))  # 401 from a dependency
+        self.assertHardened(self.client.get("/nope"))  # 404 from the router
+        self.assertHardened(self.client.post("/api/v1/receipts/ocr"))  # 422 from validation
+
+    def test_the_headers_also_reach_cors_preflight_answers(self) -> None:
+        pre = self.client.options("/api/v1/receipts", headers={"Origin": ORIGIN, "Access-Control-Request-Method": "GET"})
+        self.assertEqual(pre.status_code, 200)
+        self.assertHardened(pre)
+
+    def test_hsts_is_off_by_default(self) -> None:
+        self.assertNotIn("strict-transport-security", self.client.get("/health").headers)
+
+    def test_hsts_is_sent_when_enabled(self) -> None:
+        client, stop = _client(ENABLE_HSTS="true")
+        self.addCleanup(stop)
+        response = client.get("/health")
+        self.assertEqual(response.headers["strict-transport-security"], "max-age=31536000; includeSubDomains")
+        self.assertHardened(response, hsts=True)
+
+    def test_hsts_off_values_stay_off(self) -> None:
+        for value in ("false", "0", "", "no"):
+            with self.subTest(value=value):
+                client, stop = _client(ENABLE_HSTS=value)
+                try:
+                    self.assertNotIn("strict-transport-security", client.get("/health").headers)
+                finally:
+                    stop()
+
+    def test_a_misspelled_hsts_switch_stops_the_start(self) -> None:
+        with mock.patch.dict(os.environ, {**BASE_ENV, "ENABLE_HSTS": "treu"}), mock.patch("engine.ReceiptOcrEngine"):
+            import api.app
+
+            with self.assertRaisesRegex(RuntimeError, "ENABLE_HSTS"):
+                importlib.reload(api.app)
+
+    def test_the_headers_are_there_even_without_cors_origins(self) -> None:
+        client, stop = _client(CORS_ORIGINS="")
+        self.addCleanup(stop)
+        self.assertHardened(client.get("/health"))
+
+
+class TestCors(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client, stop = _client()
+        self.addCleanup(stop)
+
+    def preflight(self, method: str, headers: str = "Authorization"):
+        return self.client.options(
+            "/api/v1/receipts/1",
+            headers={"Origin": ORIGIN, "Access-Control-Request-Method": method, "Access-Control-Request-Headers": headers},
+        )
+
+    def test_the_listed_methods_pass_preflight(self) -> None:
+        for method in ("GET", "POST", "DELETE", "OPTIONS"):
+            with self.subTest(method):
+                r = self.preflight(method)
+                self.assertEqual((r.status_code, r.headers["access-control-allow-origin"]), (200, ORIGIN))
+
+    def test_put_patch_and_head_are_refused_at_preflight(self) -> None:
+        for method in ("PUT", "PATCH", "HEAD"):
+            with self.subTest(method):
+                r = self.preflight(method)
+                self.assertEqual((r.status_code, r.text), (400, "Disallowed CORS method"))
+                self.assertNotIn(method, r.headers["access-control-allow-methods"])  # what a browser checks before it sends the real request
+
+    def test_the_advertised_methods_are_exactly_the_four(self) -> None:
+        allowed = set(self.preflight("GET").headers["access-control-allow-methods"].replace(" ", "").split(","))
+        self.assertEqual(allowed, {"GET", "POST", "DELETE", "OPTIONS"})
+
+    def test_an_unlisted_origin_and_header_are_still_refused(self) -> None:
+        self.assertNotIn("access-control-allow-origin", self.client.options("/health", headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET"}).headers)
+        self.assertEqual(self.preflight("GET", "X-Anything").status_code, 400)
+
+    def test_the_file_name_header_is_still_readable_by_the_browser(self) -> None:
+        r = self.client.get("/health", headers={"Origin": ORIGIN})
+        self.assertEqual(r.headers["access-control-expose-headers"], "Content-Disposition")
+
+
+class TestEnvExample(unittest.TestCase):
+    text = (Path(__file__).resolve().parent.parent / ".env.example").read_text(encoding="utf-8")
+
+    def test_no_real_project_reference(self) -> None:
+        self.assertIn("https://<your-project-ref>.supabase.co", self.text)
+        # a Supabase project ref is 20 lowercase letters or digits
+        self.assertEqual(re.findall(r"https://[a-z0-9]{20}\.supabase\.co", self.text), [])
+        self.assertEqual(re.findall(r"(?<![a-z0-9])[a-z]{20}(?![a-z0-9])", re.sub(r"[#=].*", "", self.text)), [])
+
+    def test_the_new_settings_are_documented(self) -> None:
+        for name in ("OCR_TOKEN_SECRET", "OCR_TOKEN_ENFORCE", "RATE_LIMIT_ENABLED", "ENABLE_HSTS"):
+            self.assertRegex(self.text, rf"(?m)^{name}=", name)
+
+    def test_copying_the_file_unchanged_does_not_start_the_api_with_a_known_secret(self) -> None:
+        value = re.search(r"(?m)^OCR_TOKEN_SECRET=(.*)$", self.text)
+        assert value is not None
+        self.assertLess(len(value.group(1).encode()), OCR_TOKEN_MIN_SECRET_BYTES)  # startup fails until a real key replaces it
+
+    def test_the_example_values_are_the_defaults_the_code_documents(self) -> None:
+        defaults = dict(re.findall(r"(?m)^(OCR_TOKEN_ENFORCE|RATE_LIMIT_ENABLED|ENABLE_HSTS)=(.*)$", self.text))
+        self.assertEqual(defaults, {"OCR_TOKEN_ENFORCE": "true", "RATE_LIMIT_ENABLED": "true", "ENABLE_HSTS": "false"})
+
+
+if __name__ == "__main__":
+    unittest.main()
