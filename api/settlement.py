@@ -73,6 +73,24 @@ class _Rest:
             last = page[-1]["id"]
 
 
+    async def download(self, bucket: str, path: str, limit: int) -> bytes | None:
+        """A Storage object as the caller (RLS decides), at most `limit` bytes. None: missing, not allowed, an unsafe
+        path, or longer than limit (it is not read to the end)."""
+        if not path or ".." in path.split("/") or any(c in path for c in "?#\\"):
+            return None
+        url = self._base.removesuffix("/rest/v1/") + f"/storage/v1/object/authenticated/{bucket}/{quote(path)}"
+        async with self._http.stream("GET", url, headers=self._headers) as resp:
+            if resp.status_code in (400, 403, 404):
+                return None
+            resp.raise_for_status()
+            data = bytearray()
+            async for chunk in resp.aiter_bytes():
+                data += chunk
+                if len(data) > limit:
+                    return None
+            return bytes(data)
+
+
 async def _can_read_roster(rest: _Rest, user: CurrentUser, org_id: int) -> bool:
     """private.can_read_roster(org), which PostgREST cannot call: an active membership in an open or pending year."""
     years = await rest.get("fiscal_years", org_id=f"eq.{org_id}", status="in.(open,pending)", select="id")
@@ -112,6 +130,33 @@ async def _load_roster(rest: _Rest, org_id: int, categories: list[dict[str, Any]
     )
 
 
+async def load_year(rest: _Rest, fiscal_year_id: int, date_from: date | None, date_to: date | None) -> dict[str, Any]:
+    """The fiscal year row (404 when the caller cannot see it) and 422 when the period is not inside it."""
+    years = await rest.get("fiscal_years", id=f"eq.{fiscal_year_id}", select="id,org_id,year,cabinet_name,starts_on,ends_on")
+    if not years:
+        raise HTTPException(404, "Fiscal year not found.")
+    year = years[0]
+    first, last = date.fromisoformat(year["starts_on"]), date.fromisoformat(year["ends_on"])
+    if any(d is not None and not first <= d <= last for d in (date_from, date_to)):  # each date, for a period given by one end only
+        raise HTTPException(422, "The period must be inside the fiscal year.")
+    return year
+
+
+async def load_report_inputs(rest: _Rest, user: CurrentUser, year: dict[str, Any], mode: str) -> dict[str, Any]:
+    """Keyword arguments of build_settlement_report() other than the period and mode. 403: mode "internal" without the
+    right to read the roster. A public report never reads a personal table or a memo."""
+    internal = mode == "internal"
+    org_id = year["org_id"]
+    if internal and not await _can_read_roster(rest, user, org_id):
+        raise HTTPException(403, "Not allowed to read the roster.")
+    orgs = await rest.get("organizations", id=f"eq.{org_id}", select="name")
+    categories = await rest.all("categories", org_id=f"eq.{org_id}", select="id,kind,name,student_fee,student_refund,event_fee")
+    events = await rest.all("events", fiscal_year_id=f"eq.{year['id']}", select="id,name")
+    entries = await rest.all("ledger_entries", fiscal_year_id=f"eq.{year['id']}", select=_ledger_cols(internal))
+    roster = await _load_roster(rest, org_id, categories) if internal else None
+    return {"org_name": orgs[0]["name"] if orgs else "", "year": year, "categories": categories, "events": events, "entries": entries, "roster": roster}
+
+
 @router.post("/settlement/export-excel")
 async def export_settlement_excel(
     body: SettlementExportRequest,
@@ -121,41 +166,17 @@ async def export_settlement_excel(
     """The period's settlement of one fiscal year as .xlsx. 404: no such year for the caller. 422: the period is not
     inside the year. 403: mode "internal" without the right to read the roster."""
     rest = _Rest(request, user)
-    internal = body.mode == "internal"
-    years = await rest.get("fiscal_years", id=f"eq.{body.fiscal_year_id}", select="id,org_id,year,cabinet_name,starts_on,ends_on")
-    if not years:
-        raise HTTPException(404, "Fiscal year not found.")
-    year = years[0]
-    if body.date_from < date.fromisoformat(year["starts_on"]) or body.date_to > date.fromisoformat(year["ends_on"]):
-        raise HTTPException(422, "The period must be inside the fiscal year.")
-    org_id = year["org_id"]
-    if internal and not await _can_read_roster(rest, user, org_id):
-        raise HTTPException(403, "Not allowed to read the roster.")
-
-    orgs = await rest.get("organizations", id=f"eq.{org_id}", select="name")
-    categories = await rest.all("categories", org_id=f"eq.{org_id}", select="id,kind,name,student_fee,student_refund,event_fee")
-    events = await rest.all("events", fiscal_year_id=f"eq.{body.fiscal_year_id}", select="id,name")
-    entries = await rest.all("ledger_entries", fiscal_year_id=f"eq.{body.fiscal_year_id}", select=_ledger_cols(internal))
-    roster = await _load_roster(rest, org_id, categories) if internal else None
+    year = await load_year(rest, body.fiscal_year_id, body.date_from, body.date_to)
+    inputs = await load_report_inputs(rest, user, year, body.mode)
 
     def render() -> bytes:  # CPU work (aggregation and the zip): off the event loop, like the OCR and PDF work
         return render_settlement_excel(
-            build_settlement_report(
-                org_name=orgs[0]["name"] if orgs else "",
-                year=year,
-                date_from=body.date_from,
-                date_to=body.date_to,
-                mode=body.mode,
-                categories=categories,
-                events=events,
-                entries=entries,
-                roster=roster,
-            )
+            build_settlement_report(date_from=body.date_from, date_to=body.date_to, mode=body.mode, **inputs)
         )
 
     content = await run_in_threadpool(render)
     stem = f"settlement_{year['year']}_{body.date_from:%Y%m%d}_{body.date_to:%Y%m%d}_{body.mode}"
-    korean = f"결산_{year['year']}_{body.date_from:%Y%m%d}_{body.date_to:%Y%m%d}_{'내부용' if internal else '공개용'}"
+    korean = f"결산_{year['year']}_{body.date_from:%Y%m%d}_{body.date_to:%Y%m%d}_{'내부용' if body.mode == 'internal' else '공개용'}"
     return Response(
         content,
         media_type=XLSX_MEDIA_TYPE,
