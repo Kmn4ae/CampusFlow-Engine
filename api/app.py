@@ -83,8 +83,11 @@ if _origins:
         allow_headers=["Authorization", "Content-Type"],
         expose_headers=["Content-Disposition"],  # so a browser can read the Excel file name
     )
-# Added after CORS, so it wraps it: preflight answers carry the headers too
-app.add_middleware(SecurityHeaders, hsts=env_flag("ENABLE_HSTS", False))
+# Wrap the whole stack, not add_middleware(): Starlette builds the 500 page of an unhandled exception outside every
+# added middleware, and that page needs the headers too. CORS preflight answers sit inside, so they get them as well.
+_hsts = env_flag("ENABLE_HSTS", False)
+_build_stack = app.build_middleware_stack
+app.build_middleware_stack = lambda: SecurityHeaders(_build_stack(), hsts=_hsts)  # type: ignore[method-assign]
 app.include_router(router)
 app.include_router(bank_router)
 app.include_router(settlement_router)

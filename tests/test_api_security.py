@@ -61,6 +61,19 @@ class TestSecurityHeaders(unittest.TestCase):
         self.assertHardened(self.client.get("/nope"))  # 404 from the router
         self.assertHardened(self.client.post("/api/v1/receipts/ocr"))  # 422 from validation
 
+    def test_an_unhandled_error_page_carries_them_too(self) -> None:
+        import api.app
+
+        def boom() -> None:
+            raise RuntimeError("internal detail")
+
+        api.app.app.add_api_route("/boom-500", boom)
+        quiet = TestClient(api.app.app, raise_server_exceptions=False)
+        response = quiet.get("/boom-500")
+        self.assertEqual(response.status_code, 500)
+        self.assertNotIn("internal detail", response.text)
+        self.assertHardened(response)
+
     def test_the_headers_also_reach_cors_preflight_answers(self) -> None:
         pre = self.client.options("/api/v1/receipts", headers={"Origin": ORIGIN, "Access-Control-Request-Method": "GET"})
         self.assertEqual(pre.status_code, 200)
