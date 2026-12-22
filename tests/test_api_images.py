@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from api import routes, service
-from api.auth import CurrentUser, get_current_user
+from api.auth import ApiSettings, CurrentUser, get_current_user
 from engine.converter import is_heif, load_images, to_jpeg_bytes
 from tests.heic_fixture import XMP, heic_bytes
 
@@ -40,6 +40,7 @@ class ToJpegEndpoint(unittest.TestCase):
         app = FastAPI()
         app.include_router(routes.router)
         app.state.jpeg_slots = asyncio.Semaphore(service.MAX_PARALLEL_JPEG)
+        app.state.settings = ApiSettings("http://supabase.test", "pk", rate_limit_enabled=False)
         app.dependency_overrides[get_current_user] = lambda: CurrentUser("u", "t")
         self.client = TestClient(app)
 

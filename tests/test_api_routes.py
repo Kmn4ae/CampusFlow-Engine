@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import hashlib
 import json
 import unittest
 from io import BytesIO
@@ -15,7 +17,7 @@ import pypdfium2 as pdfium
 from fastapi import FastAPI
 from PIL import Image
 from fastapi.testclient import TestClient
-from api import routes
+from api import ocr_token, routes
 from api.auth import ApiSettings, CurrentUser, get_current_user
 from api.schemas import receipt_from_row
 from engine import ArchiveImageError
@@ -117,7 +119,7 @@ class FakeStorage:
 
 
 class Env:
-    def __init__(self, *, with_catalog_learn: bool = True) -> None:
+    def __init__(self, *, with_catalog_learn: bool = True, settings: ApiSettings | None = None) -> None:
         self.engine = FakeEngine()
         self.receipts = FakeReceipts()
         self.stores = UserStores(
@@ -131,7 +133,7 @@ class Env:
         app.state.engine = self.engine
         app.state.ocr_lock = self.engine.ocr_lock = asyncio.Lock()
         app.state.jpeg_slots = asyncio.Semaphore(MAX_PARALLEL_JPEG)
-        app.state.settings = ApiSettings("http://supabase.test", "pk")
+        app.state.settings = settings or ApiSettings("http://supabase.test", "pk", ocr_token_enforce=False, rate_limit_enabled=False)
         app.dependency_overrides[get_current_user] = lambda: USER
         app.dependency_overrides[get_user_stores] = lambda: self.stores
         self.client = TestClient(app)
@@ -162,6 +164,197 @@ _PAYLOAD = {
     "update_if_duplicate": True,
     "user_id": "attacker",
 }
+
+
+SECRET = "route-test-secret-" + "k" * 24
+
+
+def _settings(**kw: Any) -> ApiSettings:
+    return ApiSettings("http://supabase.test", "pk", ocr_token_secret=SECRET, rate_limit_enabled=False, **kw)
+
+
+def _token(data: bytes, *, user: str = "user-1", status: str = "pass", now: float | None = None, **claims: Any) -> str:
+    fields: dict[str, Any] = dict(total_amount=1000, business_number="1234567890", transaction_date="")  # what the fake engine reads from GOOD
+    fields.update(claims)
+    return ocr_token.issue(SECRET, user_id=user, file_hash=hashlib.sha256(data).hexdigest(), format_status=status, now=now, **fields)
+
+
+class TestOcrTokenFlow(unittest.TestCase):
+    """PT-04..PT-09: what /receipts/confirm does with the token that /receipts/ocr and /receipts/batch hand out."""
+
+    def setUp(self) -> None:
+        self.env = Env(settings=_settings(ocr_token_enforce=True))
+
+    def confirm(self, token: str, *, data: bytes | None = GOOD, receipt: dict[str, Any] | None = None, env: Env | None = None, **extra: Any):
+        payload = {**_PAYLOAD, "receipt": {**_PAYLOAD["receipt"], **(receipt or {})}, "ocr_token": token, **extra}
+        return (env or self.env).client.post(
+            "/api/v1/receipts/confirm",
+            data={"payload": json.dumps(payload)},
+            files={"file": ("a.png", data)} if data is not None else None,
+        )
+
+    def saved(self, env: Env | None = None) -> int:
+        return len((env or self.env).engine.learn_calls)
+
+    def test_ocr_signs_what_it_read_and_confirm_accepts_it(self) -> None:
+        r = self.env.client.post("/api/v1/receipts/ocr", files={"file": ("a.png", GOOD)})
+        token = r.json()["ocr_token"]
+        claims = ocr_token.verify(SECRET, token, user_id="user-1")
+        self.assertEqual((claims["fh"], claims["fs"], claims["ta"], claims["bn"]), (hashlib.sha256(GOOD).hexdigest(), "pass", 1000, "1234567890"))
+        self.assertEqual(self.confirm(token).status_code, 200)
+        self.assertEqual(self.saved(), 1)
+
+    def test_batch_signs_every_receipt_it_returns_with_its_own_verdict(self) -> None:
+        files = _files(("a.png", GOOD), ("b.png", REVIEW), ("c.png", REJECT), ("d.png", DUP))
+        out = self.env.client.post("/api/v1/receipts/batch", files=files).json()
+        verdicts = [ocr_token.verify(SECRET, o["receipt"]["ocr_token"], user_id="user-1")["fs"] for o in out]
+        self.assertEqual(verdicts, ["pass", "review", "reject", "pass"])  # the duplicate is signed too: it can still be confirmed
+        hashes = [ocr_token.verify(SECRET, o["receipt"]["ocr_token"], user_id="user-1")["fh"] for o in out]
+        self.assertEqual(hashes, [hashlib.sha256(d).hexdigest() for d in (GOOD, REVIEW, REJECT, DUP)])
+
+    def test_no_secret_means_no_token_is_issued(self) -> None:
+        env = Env()  # the default fixture: no OCR_TOKEN_SECRET
+        self.assertEqual(env.client.post("/api/v1/receipts/ocr", files={"file": ("a.png", GOOD)}).json()["ocr_token"], "")
+
+    def test_a_missing_token_is_403_and_nothing_is_saved(self) -> None:
+        for token in ("", "garbage", "a.b"):
+            self.assertEqual(self.confirm(token).status_code, 403, token)
+        self.assertEqual(self.saved(), 0)
+        self.assertEqual(self.env.engine.scoped_calls, [])  # not even a store was opened for it
+
+    def test_a_tampered_token_is_403(self) -> None:
+        token = _token(GOOD)
+        payload, sig = token.split(".")
+        raw = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        raw["fs"], raw["ta"] = "pass", 1
+        forged = base64.urlsafe_b64encode(json.dumps(raw).encode()).rstrip(b"=").decode()
+        self.assertEqual(self.confirm(f"{forged}.{sig}").status_code, 403)
+        self.assertEqual(self.confirm(f"{payload}.{sig[:-2]}AA").status_code, 403)
+        self.assertEqual(self.saved(), 0)
+
+    def test_an_expired_token_is_403(self) -> None:
+        self.assertEqual(self.confirm(_token(GOOD, now=1)).status_code, 403)
+        self.assertEqual(self.saved(), 0)
+
+    def test_another_users_token_is_403(self) -> None:
+        self.assertEqual(self.confirm(_token(GOOD, user="user-2")).status_code, 403)
+        self.assertEqual(self.saved(), 0)
+
+    def test_a_token_for_a_different_file_is_403(self) -> None:
+        # OCR read GOOD; the client uploads another receipt image with fields it typed in
+        self.assertEqual(self.confirm(_token(GOOD), data=UNBALANCED).status_code, 403)
+        self.assertEqual(self.saved(), 0)
+
+    def test_without_a_file_the_receipt_file_hash_must_match_the_token(self) -> None:
+        token, good_hash = _token(GOOD), hashlib.sha256(GOOD).hexdigest()
+        self.assertEqual(self.confirm(token, data=None, receipt={"file_hash": good_hash}).status_code, 200)
+        self.assertEqual(self.confirm(token, data=None, receipt={"file_hash": "0" * 64}).status_code, 403)
+        self.assertEqual(self.confirm(token, data=None).status_code, 403)  # no hash at all
+        self.assertEqual(self.saved(), 1)
+
+    def test_a_receipt_the_server_rejected_cannot_be_saved_by_editing_the_fields(self) -> None:
+        r = self.env.client.post("/api/v1/receipts/ocr", files={"file": ("a.png", REJECT)})
+        token = r.json()["ocr_token"]
+        # The client fills in everything the format check wanted (the fixture's _PAYLOAD receipt passes it)
+        sent = self.confirm(token, data=REJECT)
+        self.assertEqual(sent.status_code, 422)
+        self.assertIn("rejected", sent.json()["detail"])
+        self.assertEqual(self.confirm(token, data=REJECT, learn_catalog_only=True).status_code, 422)  # the catalog-only path is closed too
+        self.assertEqual(self.confirm(token, data=None, receipt={"file_hash": hashlib.sha256(REJECT).hexdigest()}).status_code, 422)
+        self.assertEqual(self.saved(), 0)
+
+    def test_a_review_receipt_may_be_saved_after_a_person_corrects_it(self) -> None:
+        self.assertEqual(self.confirm(_token(REVIEW, status="review"), data=REVIEW).status_code, 200)
+
+    def test_edits_to_the_three_fields_are_logged_by_name_without_their_values(self) -> None:
+        token = _token(GOOD)
+        with self.assertLogs("api.routes", "INFO") as logs:
+            self.assertEqual(self.confirm(token, receipt={"total_amount": 777777, "business_number": "9999999999", "transaction_date": "2026-05-05"}).status_code, 200)
+        line = next(m for m in logs.output if "ocr_edited" in m)
+        jti = ocr_token.verify(SECRET, token, user_id="user-1")["jti"]
+        for expected in ("ocr_edited=True", "user=user-1", f"jti={jti}", "total_amount", "business_number", "transaction_date"):
+            self.assertIn(expected, line)
+        for secret_value in ("777777", "9999999999", "2026-05-05", "Cafe"):
+            self.assertNotIn(secret_value, line)
+
+    def test_only_the_edited_field_names_are_logged_and_an_unedited_confirm_logs_nothing(self) -> None:
+        token = _token(GOOD)
+        with self.assertLogs("api.routes", "INFO") as logs:
+            self.confirm(token, receipt={"total_amount": 1200})
+        line = next(m for m in logs.output if "ocr_edited" in m)
+        self.assertIn("fields=total_amount", line)
+        self.assertNotIn("business_number", line)
+        with self.assertNoLogs("api.routes", "INFO"):
+            self.assertEqual(self.confirm(token).status_code, 200)
+
+    def test_edit_reason_is_accepted_but_not_logged(self) -> None:
+        with self.assertLogs("api.routes", "INFO") as logs:
+            r = self.confirm(_token(GOOD), receipt={"total_amount": 1200}, edit_reason="thermal paper faded 홍길동")
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("faded", "\n".join(logs.output))
+
+    def test_enforcement_off_only_warns(self) -> None:
+        env = Env(settings=_settings(ocr_token_enforce=False))
+        with self.assertLogs("api.routes", "WARNING") as logs:
+            self.assertEqual(self.confirm("", env=env).status_code, 200)  # no token
+        self.assertIn("missing", logs.output[0])
+        self.assertIn("user=user-1", logs.output[0])
+        with self.assertLogs("api.routes", "WARNING"):
+            self.assertEqual(self.confirm(_token(GOOD, user="user-2"), env=env).status_code, 200)
+        self.assertEqual(self.saved(env), 2)
+        # A valid token is not a block either while the switch is off: even a rejected receipt only gets the old field check
+        self.assertEqual(self.confirm(_token(REJECT, status="reject"), data=REJECT, env=env).status_code, 200)
+
+    def test_enforcement_with_no_secret_refuses_everything(self) -> None:
+        # Not reachable through ApiSettings.from_env, which stops the start-up: this keeps a hand-built setting safe
+        env = Env(settings=ApiSettings("http://supabase.test", "pk", rate_limit_enabled=False))
+        self.assertEqual(self.confirm(_token(GOOD), env=env).status_code, 403)
+        self.assertEqual(self.saved(env), 0)
+
+    def test_a_token_for_an_empty_hash_does_not_match_a_receipt_without_one(self) -> None:
+        # The server never signs an empty hash; if one ever existed, "" == "" must not pass for a confirm that names no file
+        token = ocr_token.issue(SECRET, user_id="user-1", file_hash="", format_status="pass", total_amount=1000, business_number="1234567890", transaction_date="")
+        self.assertEqual(self.confirm(token, data=None).status_code, 403)
+        self.assertEqual(self.saved(), 0)
+
+    def test_a_verdict_the_server_does_not_know_is_signed_as_reject(self) -> None:
+        unknown = _png(50)
+        with mock.patch.dict(_BY_CONTENT, {unknown: lambda: _receipt(status="")}):
+            token = self.env.client.post("/api/v1/receipts/ocr", files={"file": ("a.png", unknown)}).json()["ocr_token"]
+        self.assertEqual(ocr_token.verify(SECRET, token, user_id="user-1")["fs"], "reject")
+
+    def test_without_a_secret_and_with_enforcement_off_confirm_is_silent(self) -> None:
+        env = Env(settings=ApiSettings("http://supabase.test", "pk", rate_limit_enabled=False, ocr_token_enforce=False))
+        with self.assertNoLogs("api.routes", "WARNING"):  # tokens are simply not in use: nothing to warn about
+            self.assertEqual(self.confirm("", env=env).status_code, 200)
+
+    def test_the_403_does_not_say_why(self) -> None:
+        detail = {self.confirm(t, data=d).json()["detail"] for t, d in ((_token(GOOD, now=1), GOOD), (_token(GOOD), UNBALANCED), ("", GOOD))}
+        self.assertEqual(len(detail), 1)
+
+
+class TestBatchTotalLimit(unittest.TestCase):
+    def test_the_limit_is_50_mib(self) -> None:
+        self.assertEqual(routes.MAX_BATCH_TOTAL_BYTES, 50 * 1024 * 1024)
+
+    def test_a_batch_over_the_total_is_413_and_nothing_is_processed_or_saved(self) -> None:
+        env = Env()
+        with mock.patch.object(routes, "MAX_BATCH_TOTAL_BYTES", len(GOOD) * 2):
+            r = env.client.post("/api/v1/receipts/batch", params={"auto_save": "true"}, files=_files(("a.png", GOOD), ("b.png", GOOD), ("c.png", GOOD)))
+        self.assertEqual((r.status_code, r.json()["detail"]), (413, "Batch upload exceeds 50 MB total limit."))
+        self.assertEqual((env.engine.scoped_calls, env.engine.learn_calls), ([], []))  # the first two never reached OCR or the database
+
+    def test_a_batch_exactly_at_the_total_is_accepted(self) -> None:
+        env = Env()
+        with mock.patch.object(routes, "MAX_BATCH_TOTAL_BYTES", len(GOOD) * 2):
+            r = env.client.post("/api/v1/receipts/batch", files=_files(("a.png", GOOD), ("b.png", GOOD)))
+        self.assertEqual([o["status"] for o in r.json()], ["ok", "ok"])
+
+    def test_files_that_failed_validation_do_not_count_toward_the_total(self) -> None:
+        env = Env()
+        with mock.patch.object(routes, "MAX_BATCH_TOTAL_BYTES", len(GOOD)):
+            r = env.client.post("/api/v1/receipts/batch", files=_files(("bad.txt", b"x" * 500), ("a.png", GOOD)))
+        self.assertEqual([o["status"] for o in r.json()], ["error", "ok"])
 
 
 class TestApiRoutes(unittest.TestCase):

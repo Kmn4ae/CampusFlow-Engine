@@ -13,6 +13,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from api.auth import CurrentUser, get_current_user
+from api.ratelimit import rate_limit
 from api.service import MAX_UPLOAD_BYTES
 from engine.bank_pdf import BankPdfError, parse_kb_pdf
 
@@ -78,7 +79,7 @@ async def _read_form(request: Request) -> tuple[bytes, str | None]:
 read_form = _read_form  # also used by /images/to-jpeg: one memory-only multipart reader
 
 
-@router.post("/bank/parse-kb-pdf", response_model=BankParseOut)
+@router.post("/bank/parse-kb-pdf", response_model=BankParseOut, dependencies=[rate_limit("bank.parse-kb-pdf", 10, concurrent=1)])
 async def parse_kb_statement(
     request: Request,
     response: Response,

@@ -480,7 +480,7 @@ def client(fake: FakeSupabase, authed: bool = True) -> TestClient:
     app.include_router(settlement.router)
     app.add_exception_handler(httpx.HTTPStatusError, supabase_error)  # type: ignore[arg-type]
     app.add_exception_handler(httpx.RequestError, supabase_unreachable)  # type: ignore[arg-type]
-    app.state.settings = ApiSettings("https://sb.example", "PUB-KEY", "SECRET-KEY")
+    app.state.settings = ApiSettings("https://sb.example", "PUB-KEY", "SECRET-KEY", rate_limit_enabled=False)
     app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))  # the production client type (api.auth.new_http_client)
     if authed:
         app.dependency_overrides[get_current_user] = lambda: USER

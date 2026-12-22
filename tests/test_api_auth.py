@@ -129,15 +129,43 @@ class ApiSettingsTests(unittest.TestCase):
     def test_from_env(self) -> None:
         from unittest import mock
 
-        env = {"SUPABASE_URL": "https://p.supabase.co/", "SUPABASE_PUBLISHABLE_KEY": "pub", "SUPABASE_SERVICE_ROLE_KEY": "svc"}
+        env = {"SUPABASE_URL": "https://p.supabase.co/", "SUPABASE_PUBLISHABLE_KEY": "pub", "SUPABASE_SERVICE_ROLE_KEY": "svc", "OCR_TOKEN_SECRET": "s" * 32}
         with mock.patch.dict("os.environ", env, clear=True):
             s = ApiSettings.from_env("/nonexistent/.env")
             self.assertEqual((s.supabase_url, s.publishable_key, s.secret_key), ("https://p.supabase.co", "pub", "svc"))
+            self.assertEqual((s.ocr_token_secret, s.ocr_token_enforce, s.rate_limit_enabled), ("s" * 32, True, True))
             self.assertEqual(get_supabase_publishable_key("/nonexistent/.env"), ("https://p.supabase.co", "pub"))
-        with mock.patch.dict("os.environ", {"SUPABASE_URL": "https://p.supabase.co"}, clear=True):
+        with mock.patch.dict("os.environ", {"SUPABASE_URL": "https://p.supabase.co", "OCR_TOKEN_SECRET": "s" * 32}, clear=True):
             with self.assertRaises(RuntimeError):
                 ApiSettings.from_env("/nonexistent/.env")
             self.assertIsNone(get_supabase_publishable_key("/nonexistent/.env"))
+
+    def test_ocr_token_secret_is_checked_at_startup(self) -> None:
+        from unittest import mock
+
+        base = {"SUPABASE_URL": "https://p.supabase.co", "SUPABASE_PUBLISHABLE_KEY": "pub"}
+        for secret in (None, "", "x" * 31, "한" * 10):  # unset, empty, one byte short, 30 bytes in 10 characters
+            env = dict(base) if secret is None else {**base, "OCR_TOKEN_SECRET": secret}
+            with self.subTest(secret=secret), mock.patch.dict("os.environ", env, clear=True):
+                with self.assertRaises(RuntimeError) as ctx:
+                    ApiSettings.from_env("/nonexistent/.env")
+                self.assertNotIn(secret or "\0", str(ctx.exception))  # the message never repeats the value
+        with mock.patch.dict("os.environ", {**base, "OCR_TOKEN_SECRET": "x" * 32}, clear=True):
+            self.assertEqual(ApiSettings.from_env("/nonexistent/.env").ocr_token_secret, "x" * 32)
+        with mock.patch.dict("os.environ", {**base, "OCR_TOKEN_SECRET": "한" * 11}, clear=True):  # 33 bytes: counted in bytes, not characters
+            ApiSettings.from_env("/nonexistent/.env")
+        # The switch: with enforcement off a missing secret only means no tokens
+        off = {**base, "OCR_TOKEN_ENFORCE": "false", "RATE_LIMIT_ENABLED": "0"}
+        with mock.patch.dict("os.environ", off, clear=True):
+            s = ApiSettings.from_env("/nonexistent/.env")
+            self.assertEqual((s.ocr_token_secret, s.ocr_token_enforce, s.rate_limit_enabled), ("", False, False))
+        for name in ("OCR_TOKEN_ENFORCE", "RATE_LIMIT_ENABLED"):  # a typo in a switch stops the start; it does not pick a default
+            with mock.patch.dict("os.environ", {**base, "OCR_TOKEN_SECRET": "x" * 32, name: "flase"}, clear=True):
+                with self.assertRaisesRegex(RuntimeError, name):
+                    ApiSettings.from_env("/nonexistent/.env")
+        for value in ("TRUE", " On ", "1", "Yes"):
+            with mock.patch.dict("os.environ", {**base, "OCR_TOKEN_SECRET": "x" * 32, "RATE_LIMIT_ENABLED": "0", "OCR_TOKEN_ENFORCE": value}, clear=True):
+                self.assertTrue(ApiSettings.from_env("/nonexistent/.env").ocr_token_enforce, value)
 
 
 class AccessTokenHeaderTests(unittest.TestCase):
