@@ -118,15 +118,32 @@ class FakeStorage:
         return f"https://signed.example/{path}?e={expires_in}"
 
 
+OFFICER_ORG = 7
+
+
+class RosterHttp:
+    """PostgREST as use_org_catalog() sees it: USER is a current officer of OFFICER_ORG only."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, str], dict[str, str]]] = []
+
+    async def get(self, url: str, *, params: dict[str, str], headers: dict[str, str]) -> Any:
+        table = url.rsplit("/", 1)[-1]
+        self.calls.append((table, params, headers))
+        officer = table != "fiscal_years" or params["org_id"] == f"eq.{OFFICER_ORG}"
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: [{"id": 1}] if officer else [])
+
+
 class Env:
     def __init__(self, *, with_catalog_learn: bool = True, settings: ApiSettings | None = None) -> None:
         self.engine = FakeEngine()
         self.receipts = FakeReceipts()
+        catalog = SimpleNamespace(org_id=None)  # one store for reading and learning, as get_user_stores makes it
         self.stores = UserStores(
-            catalog_read=cast(Any, object()),
+            catalog_read=cast(Any, catalog),
             receipts=cast(Any, self.receipts),
             storage=cast(Any, FakeStorage()),
-            catalog_learn=cast(Any, object()) if with_catalog_learn else None,
+            catalog_learn=cast(Any, catalog) if with_catalog_learn else None,
         )
         app = FastAPI()
         app.include_router(routes.router)
@@ -134,6 +151,7 @@ class Env:
         app.state.ocr_lock = self.engine.ocr_lock = asyncio.Lock()
         app.state.jpeg_slots = asyncio.Semaphore(MAX_PARALLEL_JPEG)
         app.state.settings = settings or ApiSettings("http://supabase.test", "pk", ocr_token_enforce=False, rate_limit_enabled=False)
+        app.state.http = self.roster = RosterHttp()
         app.dependency_overrides[get_current_user] = lambda: USER
         app.dependency_overrides[get_user_stores] = lambda: self.stores
         self.client = TestClient(app)
@@ -473,7 +491,68 @@ class TestApiRoutes(unittest.TestCase):
         self.assertIs(kwargs["update_if_duplicate"], True)
         self.assertEqual(kwargs["source_file"], GOOD)
         self.assertIs(kwargs["upload_image"], True)
-        self.assertIs(env.engine.scoped_calls[0]["catalog_store"], env.stores.catalog_learn)
+        self.assertIsNone(env.engine.scoped_calls[0]["catalog_store"])  # no org_id: saved, nothing learned
+        self.assertEqual(env.roster.calls, [])
+
+    def test_confirm_with_org_id_learns_that_orgs_catalog(self) -> None:
+        env = self.env
+        catalog = env.stores.catalog_learn
+        self.assertEqual(self._confirm({**_PAYLOAD, "org_id": OFFICER_ORG}).status_code, 200)
+        self.assertIs(env.engine.scoped_calls[0]["catalog_store"], catalog)
+        self.assertEqual(cast(Any, catalog).org_id, OFFICER_ORG)
+        self.assertEqual([c[0] for c in env.roster.calls], ["fiscal_years", "memberships"])
+        for _, _, headers in env.roster.calls:  # as the caller, never with a stronger key
+            self.assertEqual(headers, {"apikey": "pk", "Authorization": "Bearer tok"})
+        self.assertEqual(env.roster.calls[1][1]["user_id"], "eq.user-1")
+
+    def test_confirm_by_someone_who_is_not_a_current_officer_saves_but_learns_nothing(self) -> None:
+        env = self.env
+        with self.assertLogs("api.service", "WARNING") as logs:
+            r = self._confirm({**_PAYLOAD, "org_id": OFFICER_ORG + 1})
+        self.assertEqual((r.status_code, r.json()["receipt_id"]), (200, 42))
+        self.assertIsNone(env.engine.scoped_calls[0]["catalog_store"])
+        self.assertIn("org=8", logs.output[0])
+
+    def test_learning_switched_off_asks_nothing_and_learns_nothing(self) -> None:
+        env = Env(with_catalog_learn=False)
+        self.assertEqual(self._confirm({**_PAYLOAD, "org_id": OFFICER_ORG}, env).status_code, 200)
+        self.assertIsNone(env.engine.scoped_calls[0]["catalog_store"])
+        self.assertEqual(env.roster.calls, [])
+
+    def test_ocr_and_batch_read_the_orgs_catalog(self) -> None:
+        for path, files, learns in (
+            ("/api/v1/receipts/ocr", {"file": ("a.png", GOOD)}, False),
+            ("/api/v1/receipts/batch", _files(("a.png", GOOD)), False),
+            ("/api/v1/receipts/batch?auto_save=true", _files(("a.png", GOOD)), True),
+        ):
+            env = Env()
+            url = f"{path}{'&' if '?' in path else '?'}org_id={OFFICER_ORG}"
+            self.assertEqual(env.client.post(url, files=files).status_code, 200, path)
+            catalog = env.stores.catalog_read
+            self.assertEqual((env.engine.scoped_calls[0]["catalog_store"], cast(Any, catalog).org_id), (catalog, OFFICER_ORG), path)
+            self.assertEqual(bool(env.roster.calls), learns, path)  # only a request that will write asks
+            if learns:
+                self.assertIs(env.engine.scoped_calls[1]["catalog_store"], catalog)
+
+    def test_batch_auto_save_without_a_current_office_or_an_org_learns_nothing(self) -> None:
+        for query in ("", f"&org_id={OFFICER_ORG + 1}"):
+            env = Env()
+            r = env.client.post(f"/api/v1/receipts/batch?auto_save=true{query}", files=_files(("a.png", GOOD)))
+            self.assertEqual(r.json()[0]["receipt_id"], 42, query)
+            self.assertIsNone(env.engine.scoped_calls[-1]["catalog_store"], query)
+
+    def test_stores_use_only_the_callers_token_and_the_publishable_key(self) -> None:
+        for enabled in (True, False):
+            settings = ApiSettings("http://supabase.test", "pk", catalog_learn_enabled=enabled)
+            request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(settings=settings)))
+            with mock.patch.dict("os.environ", {"SUPABASE_SECRET_KEY": "sb_secret_oops"}):
+                gen = cast(Any, get_user_stores(cast(Any, request), USER))
+                stores = next(gen)
+                self.assertIs(stores.catalog_learn, stores.catalog_read if enabled else None)
+                for store in (stores.catalog_read, stores.receipts, stores.storage):
+                    headers = cast(Any, store)._client.headers
+                    self.assertEqual((headers["apikey"], headers["authorization"]), ("pk", "Bearer tok"))
+                gen.close()
 
     def test_confirm_maps_learn_conflicts_to_409(self) -> None:
         for exc in (ValueError(FILE_CHANGED_MESSAGE), RuntimeError(DUPLICATE_RACE_MESSAGE)):
@@ -496,17 +575,12 @@ class TestApiRoutes(unittest.TestCase):
         self.assertIsNone(kwargs["source_file"])
         self.assertIs(kwargs["upload_image"], False)
 
-    def test_confirm_reject_is_422_unless_catalog_only(self) -> None:
+    def test_confirm_reject_is_422_and_teaches_nothing(self) -> None:
         env = self.env
-        rejected = {**_PAYLOAD, "receipt": {**_PAYLOAD["receipt"], "approval_number": ""}}
-        self.assertEqual(self._confirm(rejected).status_code, 422)
-        self.assertEqual(self._confirm({**rejected, "learn_catalog_only": True}).status_code, 200)
-        self.assertIs(env.engine.learn_calls[0][1]["save_receipt"], False)
-        self.assertEqual(len(env.engine.learn_calls), 1)
-
-        no_learn = Env(with_catalog_learn=False)
-        self.assertEqual(self._confirm({**rejected, "learn_catalog_only": True}, no_learn).status_code, 422)
-        self.assertEqual(no_learn.engine.learn_calls, [])
+        rejected = {**_PAYLOAD, "receipt": {**_PAYLOAD["receipt"], "approval_number": ""}, "org_id": OFFICER_ORG}
+        for payload in (rejected, {**rejected, "learn_catalog_only": True}):  # the old catalog-only bypass
+            self.assertEqual(self._confirm(payload).status_code, 422)
+        self.assertEqual((env.engine.learn_calls, env.engine.scoped_calls, env.roster.calls), ([], [], []))
 
     def test_confirm_invalid_payload_is_422(self) -> None:
         r = self.env.client.post("/api/v1/receipts/confirm", data={"payload": "{not json"})

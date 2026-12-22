@@ -110,6 +110,13 @@ storage_ok(name, cmd, qual, wcheck) as (values
   ('receipt_images_owner_insert', 'INSERT', null, $q$((bucket_id = 'receipt-images'::text) AND ((storage.foldername(name))[1] = (( SELECT auth.uid() AS uid))::text))$q$),
   ('receipt_images_owner_update', 'UPDATE', $q$((bucket_id = 'receipt-images'::text) AND ((storage.foldername(name))[1] = (( SELECT auth.uid() AS uid))::text) AND (NOT private.is_attached_evidence(name)))$q$, $q$((bucket_id = 'receipt-images'::text) AND ((storage.foldername(name))[1] = (( SELECT auth.uid() AS uid))::text) AND (NOT private.is_attached_evidence(name)))$q$),
   ('receipt_images_owner_delete', 'DELETE', $q$((bucket_id = 'receipt-images'::text) AND ((storage.foldername(name))[1] = (( SELECT auth.uid() AS uid))::text) AND (NOT private.is_attached_evidence(name)))$q$, null)),
+-- 카탈로그 3개 표(20261226)의 정책: SELECT = 전역 시드 + 내 조직, 쓰기 = 명단 권한(현직) 조직의 행만. 전역 시드는 아무도 쓰지 못한다
+catalog_ok(cmd, qual, wcheck) as (values
+  ('SELECT', '((org_id IS NULL) OR (org_id IN ( SELECT private.my_org_ids() AS my_org_ids)))', null),
+  ('INSERT', null, '((org_id IS NOT NULL) AND (org_id IN ( SELECT private.my_roster_org_ids() AS my_roster_org_ids)))'),
+  ('UPDATE', '((org_id IS NOT NULL) AND (org_id IN ( SELECT private.my_roster_org_ids() AS my_roster_org_ids)))',
+             '((org_id IS NOT NULL) AND (org_id IN ( SELECT private.my_roster_org_ids() AS my_roster_org_ids)))'),
+  ('DELETE', '((org_id IS NOT NULL) AND (org_id IN ( SELECT private.my_roster_org_ids() AS my_roster_org_ids)))', null)),
 -- public·private의 모든 함수(definer·invoker 모두)와 실효 권한. has_function_privilege는 PUBLIC 상속까지 본다.
 f as (
   select n.nspname || '.' || p.proname || '(' || pg_catalog.pg_get_function_arguments(p.oid) || ') returns '
@@ -206,11 +213,11 @@ from (select string_agg(format('%s: %s %s%s', r.tbl, g.role, k.priv,
                  else pg_catalog.has_table_privilege(g.role, 'public.' || r.tbl, k.priv) end) a
 union all
 -- 8b. 영수증·카탈로그 표 5개(20261220): RLS 켜짐, anon 권한 0, authenticated는 SELECT (영수증 두 표는 소유자 RLS 아래 쓰기도),
---     TRUNCATE·REFERENCES·TRIGGER는 없음. 카탈로그 쓰기는 secret key(RLS 우회)로만. (MAINTAIN은 PG17에만 있어 여기서 묻지 않음)
+--     TRUNCATE·REFERENCES·TRIGGER는 없음. 카탈로그 쓰기(20261226)는 호출자 JWT로 하고 행은 8c의 정책이 가른다. (MAINTAIN은 PG17에만 있어 여기서 묻지 않음)
 select 'legacy_tables', detail is null, detail
 from (select string_agg(format('%s: %s %s', r.tbl, g.role, k.priv), E'\n' order by r.tbl, g.role, k.priv) as detail
-      from (values ('receipts', true), ('receipt_items', true), ('catalog_merchants', false), ('catalog_items', false),
-                   ('catalog_aliases', false)) r(tbl, owner_writes)
+      from (values ('receipts', true), ('receipt_items', true), ('catalog_merchants', true), ('catalog_items', true),
+                   ('catalog_aliases', true)) r(tbl, owner_writes)
       cross join (values ('anon'), ('authenticated')) g(role)
       cross join (values ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) k(priv)
       where case when pg_catalog.to_regclass('public.' || r.tbl) is null then true -- a missing table lists every privilege (does not abort)
@@ -223,6 +230,21 @@ from (select string_agg(format('%s: %s %s', r.tbl, g.role, k.priv), E'\n' order 
                  else pg_catalog.has_table_privilege(g.role, 'public.' || r.tbl, k.priv) end
          or not coalesce((select c.relrowsecurity from pg_catalog.pg_class c
                           where c.oid = pg_catalog.to_regclass('public.' || r.tbl)), false)) a
+union all
+-- 8c. 카탈로그 3개 표: 정책이 표마다 정확히 4개이고 식 그대로. 남은 `using (true)` 정책 하나가 조직 격리를 없앤다
+select 'catalog_policies', detail is null, detail
+from (select string_agg(format('%s: %s', c.tbl, coalesce(
+               (select string_agg(format('%s [%s %s to %s] using %s check %s', p.policyname, p.permissive, p.cmd, p.roles::text,
+                                         coalesce(p.qual, '-'), coalesce(p.with_check, '-')), ', ' order by p.policyname)
+                from pg_catalog.pg_policies p where p.schemaname = 'public' and p.tablename = c.tbl), 'no policy')),
+             E'\n' order by c.tbl) as detail
+      from (values ('catalog_merchants'), ('catalog_items'), ('catalog_aliases')) c(tbl)
+      where (select count(*) from pg_catalog.pg_policies p where p.schemaname = 'public' and p.tablename = c.tbl) <> 4
+         or exists (select 1 from catalog_ok k
+                    where not exists (select 1 from pg_catalog.pg_policies p
+                                      where p.schemaname = 'public' and p.tablename = c.tbl and p.permissive = 'PERMISSIVE'
+                                        and p.cmd = k.cmd and p.roles = '{authenticated}'
+                                        and p.qual is not distinct from k.qual and p.with_check is not distinct from k.wcheck))) a
 union all
 -- 9. 잔액 뷰는 호출자 권한(RLS)으로 읽히고, 행사·증빙 열까지 담김
 select 'ledger_view',

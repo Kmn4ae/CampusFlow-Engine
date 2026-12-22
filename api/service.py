@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 from io import BytesIO
+import logging
 from pathlib import PurePath
 
 import pypdfium2 as pdfium
@@ -14,10 +15,13 @@ from fastapi.concurrency import run_in_threadpool
 from PIL import Image
 
 from api.auth import CurrentUser, get_current_user
+from api.settlement import _can_read_roster, _Rest
 from engine.config import EngineConfig
 from engine.converter import to_jpeg_bytes  # importing it also registers the HEIC reader for Image.open
 from engine.schemas import ReceiptData
 from engine.supabase_store import SupabaseCatalogStore, SupabaseReceiptStore, SupabaseStorageStore
+
+logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 ALLOWED_EXTENSIONS = frozenset({".pdf", ".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"})
@@ -29,7 +33,7 @@ _PDF_SCALE = EngineConfig().pdf_dpi / 72  # EngineConfig is slots=True: the defa
 
 @dataclass
 class UserStores:
-    """Stores acting with the caller's own JWT (RLS applies); catalog_learn uses the secret key, if configured."""
+    """Stores acting with the caller's own JWT (RLS applies). catalog_learn is catalog_read, or None to learn nothing."""
 
     catalog_read: SupabaseCatalogStore
     receipts: SupabaseReceiptStore
@@ -45,16 +49,31 @@ class UserStores:
 def get_user_stores(request: Request, user: CurrentUser = Depends(get_current_user)) -> Iterator[UserStores]:
     s = request.app.state.settings
     token = user.access_token
+    catalog = SupabaseCatalogStore(s.supabase_url, s.publishable_key, access_token=token)
     stores = UserStores(
-        catalog_read=SupabaseCatalogStore(s.supabase_url, s.publishable_key, access_token=token),
+        catalog_read=catalog,
         receipts=SupabaseReceiptStore(s.supabase_url, s.publishable_key, access_token=token),
         storage=SupabaseStorageStore(s.supabase_url, s.publishable_key, access_token=token),
-        catalog_learn=SupabaseCatalogStore(s.supabase_url, s.secret_key) if s.secret_key else None,
+        catalog_learn=catalog if s.catalog_learn_enabled else None,
     )
     try:
         yield stores
     finally:
         stores.close()
+
+
+async def use_org_catalog(
+    request: Request, user: CurrentUser, stores: UserStores, org_id: int | None, *, learning: bool
+) -> None:
+    """Point this request's catalog at org_id. Without one it reads the global seeds and learns nothing. A caller who is
+    not a current officer of the org (RLS would refuse the writes, and the receipt with them) learns nothing either."""
+    if org_id is None:
+        stores.catalog_learn = None
+        return
+    stores.catalog_read.org_id = org_id  # catalog_learn is the same store
+    if learning and stores.catalog_learn is not None and not await _can_read_roster(_Rest(request, user), user, org_id):
+        logger.warning("catalog: learning skipped, user=%s is not a current officer of org=%s", user.user_id, org_id)
+        stores.catalog_learn = None
 
 
 def _is_pdf(data: bytes, suffix: str) -> bool:
@@ -151,7 +170,7 @@ async def jpeg_of(request: Request, data: bytes) -> bytes:
 
 
 async def run_learn(request: Request, stores: UserStores, receipt: ReceiptData, **kwargs):
-    """engine.learn() in a worker thread, catalog-learning through the secret-key store (None: no catalog learning)."""
+    """engine.learn() in a worker thread, catalog-learning with the caller's JWT (catalog_learn None: no learning)."""
 
     def _learn():
         engine = request.app.state.engine.scoped(

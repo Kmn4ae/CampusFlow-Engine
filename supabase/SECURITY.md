@@ -3,7 +3,7 @@
 장부 DB의 권한 경계와, 그 경계를 지키는 테스트를 한곳에 정리한다. 새 RPC나 정책을 추가하는 PR은 이 문서, `verify/live_check.sql`의 허용 목록, 실패 경로 테스트, 변이 테스트를 함께 갱신한다.
 
 ## 원칙
-- **쓰기는 security definer RPC 34개와 승인된 변경 요청으로만 한다.** 업무 테이블에는 쓰기 grant도 쓰기 정책도 없다. 직접 쓰기는 42501로 막힌다(`ledger_approval §3·§9`, `change_requests §9`, `evidence §9`, `students_fees §7`, `bank_rows §4`, `event_fees §3·§8`, `refund_engine §9`, `fiscal_year_close §1`, `public_settlement §1`, `budgets §1`).
+- **쓰기는 security definer RPC 34개와 승인된 변경 요청으로만 한다.** 업무 테이블에는 쓰기 grant도 쓰기 정책도 없다. 직접 쓰기는 42501로 막힌다(`ledger_approval §3·§9`, `change_requests §9`, `evidence §9`, `students_fees §7`, `bank_rows §4`, `event_fees §3·§8`, `refund_engine §9`, `fiscal_year_close §1`, `public_settlement §1`, `budgets §1`). 예외는 영수증 2개 표(소유자 RLS)와 카탈로그 3개 표(조직 RLS, 아래 "카탈로그 조직 격리")뿐이다.
 - **읽기는 RLS SELECT 정책이 정한다.** 업무 테이블 27개에 SELECT 정책이 하나씩 있고, 정책은 `private` 헬퍼만 부른다(42P17 방지).
 - **anon이 실행할 수 있는 함수는 `get_public_settlement(p_share_slug text)` 하나뿐이다.** 나머지 public·private 전체는 막혀 있다(`security_baseline §1`: 나머지는 42501, 이 하나는 호출해 NULL을 확인하고 anon 실행 가능 함수가 정확히 1개임을 센다, `live_check`의 `anon_execute_none` + `anon_ok` 예외 목록). 이유와 범위는 아래 "공개 결산" 절.
 - **로그인했지만 사용자가 없는 세션**(`auth.uid()` = null)은 34개 RPC 모두에서 첫 가드에 막히고, 아무것도 쓰지 않는다(`security_baseline §2`).
@@ -181,6 +181,14 @@
 - 동시 쓰기: 요청·승인은 연도 행을 `for update`로 잠가서, 아직 커밋하지 않은 쓰기(외래 키가 연도 행에 거는 key-share 잠금)를 기다린 뒤 검사한다. 알려진 틈(`shortcut:` 주석): `can_write_year`를 통과했지만 아직 INSERT 전인 쓰기는 기다리지 않는다. 요청 중에 그런 쓰기가 들어오면 승인 때 다시 검사로 걸러지지만, 승인 뒤에 들어오면 닫힌 연도에 남는다. 막으려면 모든 쓰기 RPC가 연도를 먼저 잠가야 한다. 연도 마감의 이월 잔액이 0 미만이거나 1억 초과이면 요청이 거부된다(`transactions.amount` 범위).
 - 로컬 스텁에는 기본 권한이 없어서 "authenticated에 쓰기 grant", "private 헬퍼에 authenticated 실행 권한", "definer의 `search_path` 제거"는 `live_check`가 잡는다(`authenticated_allowlist`·`table_grants`·`definer_empty_search_path`). 명시적 grant를 넣은 변이로 테스트도 확인했다.
 
+## 카탈로그 조직 격리 (6-3B-2, `20261226_org_scoped_catalog.sql`)
+- `catalog_merchants`·`catalog_items`·`catalog_aliases`의 `org_id`: null = 전역 시드(그 전부터 있던 행), 값 = 그 조직의 카탈로그.
+- **읽기**: 전역 시드 + 내가 멤버였던 조직의 행(`my_org_ids`, 지난 임원 포함). **쓰기**: 열린·인계 대기 연도의 활성 임원이 자기 조직 행만(`my_roster_org_ids`). 전역 시드는 authenticated 누구도 쓰지 못하고, 행을 null이나 다른 조직으로 옮길 수도 없다: `org_scoped_catalog §2·§3`. anon·TRUNCATE는 42501.
+- API는 호출자 JWT로 읽고 배운다. `SUPABASE_SECRET_KEY`를 읽지 않는다. `org_id`의 현직 임원이 아니면 영수증은 저장하고 카탈로그 학습만 건너뛴다(경고 로그). 롤백 스위치는 `CATALOG_LEARN_ENABLED=false`.
+- secret key는 RLS를 우회하므로 데스크톱·배치 저장소는 `org_id`가 없으면 전역 시드만 읽고 아무것도 쓰지 않는다.
+- 조직 임원은 자기 조직 카탈로그의 행을 직접 고칠 수 있다(변경 요청·감사 로그 없음). 카탈로그는 OCR 제안용이고 장부 값이 아니다.
+- `org_id`가 있는 조직은 삭제할 수 없다(외래 키). 1210·1220을 다시 돌리면 열린 읽기 정책이 살아나거나 쓰기 권한이 회수되므로 돌리지 않는다.
+
 ## 변이 기록
 변이는 해당 PR 설명에 기록한다(#22 21개, #23 30개, #24 5개, #25 23개, 모두 테스트가 잡음; #23의 1개는 동등 변이); 6-3A 예산 134개: 처음 8개가 살아남아 테스트 1건(수입 원본의 지출 수정본)을 보강한 뒤 127개 검출, 나머지 7개는 로컬에서 동등). 이 기준선 PR에서 확인한 변이는 다음과 같다.
 
@@ -231,4 +239,4 @@
 5. 이 문서의 표를 갱신한다.
 
 ## 새 테이블을 추가할 때
-Supabase 기본 권한(`default_acl` 행) 때문에 public의 새 테이블에는 anon·authenticated 전체 권한이 붙는다(2026-12-13 라이브 확인). 같은 마이그레이션에서 `revoke`하고, `verify/live_check.sql`의 `t` 목록에 넣는다. 목록에 없는 표는 `tables_rls_on`·`policies_one_select_each`·`table_grants`가 보지 않는다. 영수증·카탈로그 5개 표는 정책이 표마다 달라 `t` 목록에 넣지 않고 `legacy_tables` 검사가 따로 본다(20261220에서 권한 회수: anon 0, authenticated는 읽기(영수증 두 표는 소유자 RLS 아래 쓰기도), TRUNCATE·REFERENCES·TRIGGER 없음). 참고: PG17의 `MAINTAIN` 권한은 다른 업무 표에 아직 남아 있다(PostgREST로는 쓸 수 없음).
+Supabase 기본 권한(`default_acl` 행) 때문에 public의 새 테이블에는 anon·authenticated 전체 권한이 붙는다(2026-12-13 라이브 확인). 같은 마이그레이션에서 `revoke`하고, `verify/live_check.sql`의 `t` 목록에 넣는다. 목록에 없는 표는 `tables_rls_on`·`policies_one_select_each`·`table_grants`가 보지 않는다. 영수증·카탈로그 5개 표는 정책이 표마다 달라 `t` 목록에 넣지 않고 `legacy_tables` 검사가 따로 본다(anon 0, authenticated는 읽기·쓰기를 RLS 아래에서, TRUNCATE·REFERENCES·TRIGGER 없음). 카탈로그 3개 표의 정책 식은 `catalog_policies`가 본다. 참고: PG17의 `MAINTAIN` 권한은 다른 업무 표에 아직 남아 있다(PostgREST로는 쓸 수 없음).

@@ -29,10 +29,10 @@ def env_flag(name: str, default: bool) -> bool:
 class ApiSettings:
     supabase_url: str
     publishable_key: str
-    secret_key: str = ""  # optional: only the shared-catalog learning store needs it
     ocr_token_secret: str = ""  # HMAC key of the OCR tokens (api/ocr_token.py)
     ocr_token_enforce: bool = True  # False = log a warning instead of answering 403 (a switch for rolling the tokens out)
     rate_limit_enabled: bool = True
+    catalog_learn_enabled: bool = True  # CATALOG_LEARN_ENABLED=false: a rollback switch, confirm teaches nothing
 
     @classmethod
     def from_env(cls, env_path: str = ".env") -> "ApiSettings":
@@ -40,10 +40,6 @@ class ApiSettings:
         if creds is None:
             raise RuntimeError("SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY must be set")
         url, publishable = creds
-        secret = (
-            os.environ.get("SUPABASE_SECRET_KEY", "").strip()
-            or os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-        )
         ocr_secret = os.environ.get("OCR_TOKEN_SECRET", "").strip()
         enforce = env_flag("OCR_TOKEN_ENFORCE", True)
         if enforce and len(ocr_secret.encode()) < OCR_TOKEN_MIN_SECRET_BYTES:
@@ -52,7 +48,14 @@ class ApiSettings:
                 f"OCR_TOKEN_SECRET must be at least {OCR_TOKEN_MIN_SECRET_BYTES} bytes while OCR_TOKEN_ENFORCE is on "
                 "(generate one with: python -c 'import secrets; print(secrets.token_urlsafe(48))')"
             )
-        return cls(url, publishable, secret, ocr_secret, enforce, env_flag("RATE_LIMIT_ENABLED", True))
+        return cls(
+            url,
+            publishable,
+            ocr_token_secret=ocr_secret,
+            ocr_token_enforce=enforce,
+            rate_limit_enabled=env_flag("RATE_LIMIT_ENABLED", True),
+            catalog_learn_enabled=env_flag("CATALOG_LEARN_ENABLED", True),
+        )
 
 
 @dataclass(frozen=True)
