@@ -889,6 +889,30 @@ as $$
     );
 $$;
 
+-- Before a write is refused: names the freeze as the reason, but only to an active officer of that year. Anyone else
+-- gets the refusal they always got, so nobody learns from it that another organization is closing its year.
+create or replace function private.refuse_if_frozen(p_year bigint)
+returns void
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+begin
+    if exists (
+        select 1
+        from public.fiscal_year_closings c
+        join public.memberships m on m.fiscal_year_id = c.fiscal_year_id
+        where c.fiscal_year_id = p_year
+          and c.status = 'requested'
+          and m.user_id = auth.uid()
+          and m.status = 'active'
+    ) then
+        raise exception '마감 요청 중에는 장부를 바꿀 수 없습니다';
+    end if;
+end;
+$$;
+
 -- Active holder of a seat in a year: confirm = 총무, approve = 학회장, proxy = 부학회장
 create or replace function private.seat_holder(p_year bigint, p_seat text)
 returns uuid
@@ -1047,6 +1071,7 @@ begin
         raise exception '거래를 찾을 수 없습니다';
     end if;
     if not private.can_write_year(v_tx.fiscal_year_id) then
+        perform private.refuse_if_frozen(v_tx.fiscal_year_id);
         raise exception '이 연도 장부에 기록할 권한이 없습니다';
     end if;
     return v_tx;
@@ -1113,6 +1138,7 @@ declare
 begin
     select * into v_orig from public.transactions where id = p_id for update;
     if not found or not private.can_revise(v_orig) then
+        perform private.refuse_if_frozen(v_orig.fiscal_year_id);
         raise exception '승인된 거래의 작성자(또는 작성자가 물러난 경우 그 연도 임원)만 수정·취소를 요청할 수 있습니다';
     end if;
     update public.transactions r
@@ -1169,6 +1195,7 @@ begin
 
     select * into v_year from public.fiscal_years where id = p_fiscal_year_id;
     if not found or not private.can_write_year(p_fiscal_year_id) then
+        perform private.refuse_if_frozen(p_fiscal_year_id);
         raise exception '이 연도 장부에 기록할 권한이 없습니다';
     end if;
 
@@ -1607,6 +1634,7 @@ revoke all on function private.is_org_member(bigint) from public, anon;
 revoke all on function private.can_read_year(bigint) from public, anon;
 revoke all on function private.shares_org_with(uuid) from public, anon;
 revoke all on function private.can_write_year(bigint) from public, anon;
+revoke all on function private.refuse_if_frozen(bigint) from public, anon, authenticated;
 revoke all on function private.seat_holder(bigint, text) from public, anon, authenticated;
 revoke all on function private.caller_step(public.transactions) from public, anon;
 revoke all on function private.lock_transaction(bigint) from public, anon, authenticated;
@@ -2048,6 +2076,7 @@ begin
         raise exception '변경 요청을 찾을 수 없습니다';
     end if;
     if not private.can_write_year(v_req.fiscal_year_id) then
+        perform private.refuse_if_frozen(v_req.fiscal_year_id);
         raise exception '이 연도 장부에 기록할 권한이 없습니다';
     end if;
     return v_req;
@@ -2067,6 +2096,7 @@ declare
 begin
     select y.org_id into v_req.org_id from public.fiscal_years y where y.id = p_fiscal_year_id;
     if not found or v_uid is null or not private.can_write_year(p_fiscal_year_id) then
+        perform private.refuse_if_frozen(p_fiscal_year_id);
         raise exception '이 연도 장부에 기록할 권한이 없습니다';
     end if;
     v_req.fiscal_year_id := p_fiscal_year_id;
@@ -2266,14 +2296,16 @@ declare
 begin
     select y.org_id into v_org from public.fiscal_years y where y.id = p_fiscal_year_id;
     if not found or auth.uid() is null or not private.can_write_year(p_fiscal_year_id) then
+        perform private.refuse_if_frozen(p_fiscal_year_id);
         raise exception '이 연도 장부에 기록할 권한이 없습니다';
     end if;
     if p_kind is null or p_kind not in ('income', 'expense') then
         raise exception '알 수 없는 항목 종류입니다';
     end if;
-    -- Lock in id order so two concurrent reorders queue instead of deadlocking.
+    -- Lock in id order so two concurrent reorders queue instead of deadlocking. Not for update: that also waits for the
+    -- key-share lock a budget line takes on its category (foreign key), and a budget save takes those in any order.
     select coalesce(array_agg(c.id order by c.id), '{}') into v_all
-    from (select id from public.categories where org_id = v_org and kind = p_kind order by id for update) c;
+    from (select id from public.categories where org_id = v_org and kind = p_kind order by id for no key update) c;
     -- Same ids as a set: a gap, a repeat, a null or another org's id makes the sorted arrays differ.
     if (select coalesce(array_agg(x order by x), '{}') from unnest(p_ids) x) is distinct from v_all then
         raise exception '항목 목록이 바뀌었습니다. 화면을 새로고침해 주세요';
@@ -2554,6 +2586,7 @@ begin
         select 1 from public.fiscal_years y
         where y.org_id = p_org and y.status = 'open' and private.can_write_year(y.id)
     ) then
+        perform private.refuse_if_frozen((select y.id from public.fiscal_years y where y.org_id = p_org and y.status = 'open'));
         raise exception '학생 명단을 고칠 권한이 없습니다';
     end if;
     -- An empty list would turn every enrolled student into unknown
@@ -2640,6 +2673,7 @@ begin
         select 1 from public.fiscal_years y
         where y.org_id = v_s.org_id and y.status = 'open' and private.can_write_year(y.id)
     ) then
+        perform private.refuse_if_frozen((select y.id from public.fiscal_years y where y.org_id = v_s.org_id and y.status = 'open'));
         raise exception '학생 명단을 고칠 권한이 없습니다';
     end if;
     if v_s.updated_at is distinct from p_expected_updated_at then
@@ -2821,6 +2855,7 @@ begin
         select 1 from public.fiscal_years y
         where y.org_id = p_org and y.status = 'open' and private.can_write_year(y.id)
     ) then
+        perform private.refuse_if_frozen((select y.id from public.fiscal_years y where y.org_id = p_org and y.status = 'open'));
         raise exception '은행 거래내역을 가져올 권한이 없습니다';
     end if;
     if jsonb_typeof(p_rows) is distinct from 'array' or jsonb_array_length(p_rows) not between 1 and 5000 then
@@ -2950,6 +2985,7 @@ begin
     -- The share lock makes a cancel or revision of the transaction wait for this pairing instead of slipping in between
     select * into t from public.transactions where id = p_tx for share;
     if not found or t.org_id <> r.org_id or not private.can_write_year(t.fiscal_year_id) then
+        perform private.refuse_if_frozen(t.fiscal_year_id);
         raise exception '거래를 찾을 수 없습니다';
     end if;
     select * into r from public.bank_rows where id = p_row for update;
@@ -2985,6 +3021,7 @@ begin
         select 1 from public.fiscal_years y
         where y.org_id = r.org_id and y.status = 'open' and private.can_write_year(y.id)
     ) then
+        perform private.refuse_if_frozen((select y.id from public.fiscal_years y where y.org_id = r.org_id and y.status = 'open'));
         raise exception '은행 내역을 고칠 권한이 없습니다';
     end if;
     update public.bank_rows set transaction_id = null where id = p_row and transaction_id is not null;
@@ -3148,6 +3185,7 @@ declare
 begin
     select * into v_event from public.events e where e.id = p_event_id;
     if not found or not private.can_write_year(v_event.fiscal_year_id) then
+        perform private.refuse_if_frozen(v_event.fiscal_year_id);
         raise exception '행사 참가자를 고칠 권한이 없습니다';
     end if;
     if v_event.hidden then
@@ -3196,6 +3234,7 @@ begin
     -- The lock makes a concurrent set_event_payments (which share-locks the row) wait
     select * into v_p from public.event_participants p where p.id = p_id for update;
     if not found or not private.can_write_year(v_p.fiscal_year_id) then
+        perform private.refuse_if_frozen(v_p.fiscal_year_id);
         raise exception '행사 참가자를 고칠 권한이 없습니다';
     end if;
     if exists (
@@ -4901,8 +4940,12 @@ begin
                                                                        private.seat_holder(b.fiscal_year_id, 'proxy')) then
         raise exception '예산 승인은 학회장(공석이면 부학회장)만 할 수 있습니다';
     end if;
-    -- shortcut: the seat was checked before this wait; a seat change an operator commits during the wait is not seen (same gap as the other write RPCs, supabase/SECURITY.md), re-check the seat here if membership changes ever move into the app
+    -- the seat again after the lock: this may have waited for an invite that filled it
     perform 1 from public.fiscal_years y where y.id = b.fiscal_year_id for no key update;
+    if v_uid is distinct from coalesce(private.seat_holder(b.fiscal_year_id, 'approve'),
+                                       private.seat_holder(b.fiscal_year_id, 'proxy')) then
+        raise exception '예산 승인은 학회장(공석이면 부학회장)만 할 수 있습니다';
+    end if;
     if not private.can_write_year(b.fiscal_year_id) then
         raise exception '이 연도 예산은 지금 승인할 수 없습니다(열려 있고 마감 요청이 없는 연도만)';
     end if;

@@ -18,7 +18,8 @@
 --        -f ../migrations/20261220_pre_step6_hardening.sql -f ../migrations/20261221_rls_initplan_and_indexes.sql \
 --        -f ../migrations/20261223_fiscal_year_close_and_handover.sql -f ../migrations/20261224_settlement_public_view.sql \
 --        -f ../migrations/20261225_budgets.sql -f ../migrations/20261226_org_scoped_catalog.sql \
---        -f ../migrations/20261227_officer_invites.sql -f security_baseline_test.sql
+--        -f ../migrations/20261227_officer_invites.sql -f ../migrations/20261228_db_concurrency_and_freeze_messages.sql \
+--        -f security_baseline_test.sql
 -- Same fixture as evidence_test.sql (dept-a 2026 open: 1 학회장, 2 총무, 3 부학회장; dept-b 2026 open: 4, 5, 7;
 -- 8 has no membership).
 \set ON_ERROR_STOP 1
@@ -414,14 +415,16 @@ begin
     perform pg_temp.check(pg_temp.footprint() = before, 'refused and undone calls leave every table as it was');
 end $$;
 
--- 2b. The freeze (20261223): while dept-a 2026 has a requested close, each of the 25 ledger write RPCs is refused and
---     writes nothing. The same calls work before (2) and after the request is withdrawn (the loop below), so the
+-- 2b. The freeze (20261223): while dept-a 2026 has a requested close, each of the 27 ledger write RPCs is refused,
+--     says that the freeze is the reason (20261228) and writes nothing. Only the year's active officers are told: anyone
+--     else gets the refusal they get in any other year. The same calls work before (2) and after the request is withdrawn (the loop below), so the
 --     refusal comes from the freeze alone.
 do $$
 declare
     c record;
     v_close bigint;
     v_frozen text;
+    v_said text;
     n int := 0;
 begin
     reset role;
@@ -429,14 +432,32 @@ begin
                                              duplicate_suspect_count, unlinked_bank_row_count, requested_by)
     select org_id, id, 0, 0, 0, 0, pg_temp.u(2) from public.fiscal_years where id = pg_temp.year_id('dept-a', 2026)
     returning id into v_close;
+    insert into public.memberships (org_id, fiscal_year_id, role_id, user_id, appointed_via, status, revoked_at, revoked_reason)
+    select org_id, fiscal_year_id, role_id, pg_temp.u(9), 'operator', 'revoked', now(), '테스트' from public.memberships
+    where fiscal_year_id = pg_temp.year_id('dept-a', 2026) and user_id = pg_temp.u(3);
     v_frozen := pg_temp.footprint();
     for c in select * from calls where sql !~ 'fiscal_year' and sql !~ 'settlement_snapshot' and sql !~ 'officer_invite' loop
         perform pg_temp.as_user(c.who);
-        perform pg_temp.fails(c.sql, '%');
+        perform pg_temp.fails(c.sql, case when c.sql ~ 'budget' then 'P0001: 이 연도 예산은 지금 %(열려 있고 마감 요청이 없는 연도만)'
+                                          else 'P0001: 마감 요청 중에는 장부를 바꿀 수 없습니다' end);
         reset role;
         n := n + 1;
     end loop;
     perform pg_temp.check(n = 28, format('the freeze was tried on every ledger call: 27 RPCs, save_draft twice (%s)', n));
+    -- another organization (4; 11: one that is frozen too), next year's officer (6), no membership (8), removed officer (9)
+    for c in select k.sql, u.n as who from calls k, unnest(array[4, 6, 8, 9, 11]) u(n)
+             where k.sql !~ 'fiscal_year' and k.sql !~ 'settlement_snapshot' and k.sql !~ 'officer_invite' loop
+        perform pg_temp.as_user(c.who);
+        v_said := null;
+        begin
+            execute c.sql;
+        exception when others then
+            v_said := sqlerrm;
+        end;
+        reset role;
+        perform pg_temp.check(v_said ~ '(권한이 없습니다|찾을 수 없습니다|할 수 있습니다)$',
+                              format('user %s is not told about the freeze: [%s] said "%s"', c.who, c.sql, v_said));
+    end loop;
     perform pg_temp.check(pg_temp.footprint() = v_frozen, 'a frozen year: refused calls write nothing');
     -- publishing and withdrawing a public settlement are not ledger writes: they stay open during the freeze (by design)
     for c in select * from calls where sql ~ 'settlement_snapshot' loop
