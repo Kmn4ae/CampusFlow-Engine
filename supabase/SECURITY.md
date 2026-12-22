@@ -56,6 +56,7 @@
 | | **반려할 차례, 낡은 화면 거부** | **security_baseline §4**: 지금 이 요청을 반려할 차례가 아닙니다, 변경 요청이 바뀌었습니다 |
 | `cancel_request` (`cancelRequest`) | 읽을 수 있는 요청, 작성자이고 결정 전 | change_requests §7: 찾을 수 없습니다 / §3: 작성자 |
 | `reorder_categories` (`reorderCategories`) | 열린 연도의 active 임원(다른 조직·닫힌 연도·비임원 거부) | category_reorder §3: 권한이 없습니다 |
+| | 항목 행을 id 순서로 `for no key update` 잠금: 순서 변경끼리는 차례로 처리되고, 예산 저장(예산 항목의 외래 키가 항목 행에 거는 key-share 잠금)과는 서로 기다리지 않는다(20261228 전에는 교착) | concurrency §1·§2 |
 | | ids가 그 조직·종류의 항목 전체와 같음, 알려진 종류 | category_reorder §2·§4: 항목 목록이 바뀌었습니다 / §2: 알 수 없는 항목 종류 |
 | `attach_evidence` (`attachEvidence`) | 경로가 `<내 uid>/evidence/<파일>`이거나 원본 증빙 이어받기, `..` 금지 | evidence §2: 내가 올린 증빙 파일만 |
 | `attach_evidence` (환불 항목) | 학생 환불 거래에는 일반 증빙을 붙일 수 없음(추가 증빙으로만). 떼기(빈 경로)는 가능. 환불 항목으로 바뀐 행·이어받은 증빙은 트리거 `blank_refund_evidence`가 비움 | refund_engine §6(거부)·§9(트리거), 변이: 거부 제거·트리거 제거·카테고리 변경 무시 |
@@ -98,7 +99,7 @@
 | `open_next_fiscal_year` (6-1 Web PR) | 마감된 앞 연도의 학회장 자리(없으면 부학회장), 다음 연도 `pending`, 앞 연도 `closed`와 확정된 마감 요청. 같은 트랜잭션에서 연도를 열고 승인된 이월 거래와 서명(`자동 이월`)을 만든다 | fiscal_year_close §8~§10: 마감된 연도의 학회장이 열 수 있습니다 / 앞 연도의 마감이 확정되어야 / 준비 중인 연도만 |
 | `publish_settlement_snapshot` (6-2A) | 로그인, 그 연도의 활성 임원이면서 역할에 `can_confirm`·`can_approve`·`can_proxy_approve` 중 하나(자리 첫 보유자가 아니라 **그 역할의 활성 임원 누구나**), 연도 `open` 또는 `closed`(`pending` 불가), 기간 시작 ≤ 끝이고 회계연도 안, 제목 1~100자(앞뒤 공백 제거), 기한은 지금보다 뒤. **마감 동결 중에도 허용**(아래 "공개 결산" 절) | public_settlement §2: 결산 공개는 총무·학회장·부학회장만 / 열려 있거나 마감된 연도만 / 기간의 시작일이 / 결산 기간은 회계연도 안 / 제목은 1~100자 / 공개 기한은. 동결 중 허용: security_baseline §2b·public_settlement §3 |
 | `upsert_budget_draft` (6-3A) | 로그인, 그 연도의 활성 임원이면서 역할에 `can_confirm`·`can_approve`·`can_proxy_approve` 중 하나, 연도 `open`이고 마감 요청(동결) 없음(`can_write_year`). **연도 행 잠금 뒤에 동결을 본다.** 제목 1~100자, 메모 ≤1000자, 항목 목록 ≤500개: 각 항목은 **이 조직의 숨기지 않은 지출 항목**, 행사는 **이 연도의 숨기지 않은 행사**, 금액은 0~1000억 정수, 근거 ≤500자, 알 수 없는 칸 거부, 같은 (항목, 행사) 중복 거부(행사 없음도 하나). 오류는 줄 번호만 | budgets §2: 예산 편성은 총무·학회장·부학회장만 / 이 연도 예산은 지금 편성할 수 없습니다(닫힘·준비 중·동결) / 제목은 1~100자 / 메모는 1000자 / 목록이어야 / 500개까지 / 알 수 없는 칸 / 항목 번호 / 행사 번호 / 금액은 0 이상의 정수 / 1000억원까지 / 산출 근거 / 이 조직의 항목이 아닙니다 / 지출 항목만 / 숨긴 항목 / 이 연도의 행사가 아닙니다 / 숨긴 행사 / 같은 항목·행사. 실패한 호출은 아무것도 남기지 않음(footprint) |
-| `approve_budget` (6-3A) | 로그인, **학회장 자리**(`approve` 좌석 첫 보유자, 비면 `proxy` 좌석 = 부학회장; 본인이 쓴 초안도 승인 가능), 연도 `open`이고 동결 없음, 대상은 `draft`이고 항목이 1개 이상. **없는 id와 권한 없음은 같은 오류.** `p_expected_updated_at`을 주면 그 뒤에 고친 초안은 거부(생략하면 검사 안 함). 같은 트랜잭션에서 이전 `approved`를 `superseded`로 | budgets §3: 예산 승인은 학회장(공석이면 부학회장)만 / 지금 승인할 수 없습니다 / 임시 예산만 / 예산 내용이 변경되었습니다 / 항목이 없는 예산은. 동결: security_baseline §2b |
+| `approve_budget` (6-3A) | 로그인, **학회장 자리**(`approve` 좌석 첫 보유자, 비면 `proxy` 좌석 = 부학회장; 본인이 쓴 초안도 승인 가능; 연도 행 잠금 앞뒤에서 확인), 연도 `open`이고 동결 없음, 대상은 `draft`이고 항목이 1개 이상. **없는 id와 권한 없음은 같은 오류.** `p_expected_updated_at`을 주면 그 뒤에 고친 초안은 거부(생략하면 검사 안 함). 같은 트랜잭션에서 이전 `approved`를 `superseded`로 | budgets §3: 예산 승인은 학회장(공석이면 부학회장)만 / 지금 승인할 수 없습니다 / 임시 예산만 / 예산 내용이 변경되었습니다 / 항목이 없는 예산은. 동결: security_baseline §2b. 잠금 뒤 자리 확인: concurrency §3 |
 | `revoke_settlement_snapshot` (6-2A) | 로그인, 그 연도의 활성 임원 중 확인·승인·대행 권한 역할이거나 발행자 본인(아직 활성 임원일 때). **없는 id와 권한 없음은 같은 오류**(존재 유추 차단). 한 번만(이미 폐기면 거부), 같은 트랜잭션에서 즉시 효력 | public_settlement §7: 이 공개 결산을 폐기할 권한이 없습니다 / 이미 폐기된 |
 | `create_officer_invite` (7-1) | 로그인, **초대 관리자**(`private.invite_manager`: 열린 연도는 그 연도의 학회장 자리(없으면 부학회장), **둘 다 비었을 때만** 직전 연도의 같은 자리; 준비 중 연도는 직전 `open`·`closed` 연도의 같은 자리; 닫힌 연도는 없음). 연도 행 잠금 앞뒤에서 확인. 그 연도에 마감 요청(동결) 없음, 이메일 형식·254자 이하(앞뒤 공백 제거·소문자), 같은 조직 역할, 비어 있는 역할, 대기 초대 없음(만료된 것은 취소하고 새로 발급) | officer_invites §1·§7: 초대할 권한이 없습니다 / 이메일 형식 / 이 조직의 역할이 아닙니다 / 이미 담당 임원 / 이미 대기 중 / 마감 요청 중 |
 | `cancel_officer_invite` (7-1) | 로그인, 초대 관리자 **또는** 만든 사람(그 연도를 관리하는 연도의 활성 임원일 때: 열린 연도는 그 연도, 준비 중은 직전 연도). 없는 id와 권한 없음은 같은 오류. 대기 중인 것만. 동결 중에도 가능 | officer_invites §5·§7: 취소할 수 있는 초대가 없습니다 / 대기 중인 초대만 |
@@ -114,7 +115,7 @@
 - private 헬퍼 16개(정책·Storage 정책·`allowed_actions`가 부름): `is_org_member`·`can_read_year`·`shares_org_with`·`can_write_year`·`flow_step`·`caller_step`·`can_revise`·`has_open_revision`·`sign_outcome`·`can_read_evidence`·`is_attached_evidence`·`can_read_roster`와 인자 없는 집합 헬퍼 `my_org_ids`·`my_readable_year_ids`·`my_roster_org_ids`(20261221).
   - 결과는 boolean·단계 이름, 또는 호출자 자신이 읽을 수 있는 조직·연도 번호 집합뿐이다. 호출자 자신의 권한만 판정하며, 행 내용을 돌려주지 않는다.
   - **집합 헬퍼 4개는 정책 전용이다**(`my_handover_year_ids`는 초대·이름 정책용). 정책이 `col in (select private.my_*_ids())`로 쓰면 행마다 `security definer` 함수를 부르지 않고 문장당 한 번만 계산한다(InitPlan). 각각 같은 이름의 스칼라 헬퍼의 집합 형태이고(`my_org_ids` = `is_org_member`, `my_readable_year_ids` = `can_read_year`, `my_roster_org_ids` = `can_read_roster`) 접근 범위는 같다: `security_baseline §9`가 모든 사용자에 대해 두 형태가 같음을 확인한다. 쓰기 RPC·Storage 정책·`shares_org_with`는 스칼라 헬퍼를 그대로 부른다.
-- 운영자용·내부용 private 함수 38개는 authenticated도 실행하지 못한다. `seed_default_categories`, 잠금·적용 헬퍼, 트리거 함수 등이 여기에 해당한다.
+- 운영자용·내부용 private 함수 39개는 authenticated도 실행하지 못한다. `seed_default_categories`, 잠금·적용 헬퍼, 트리거 함수 등이 여기에 해당한다.
 - 정확한 호출 계약(인자 이름·기본값·반환형)은 `verify/live_check.sql`의 `allow` 목록이 원본이다.
 
 ## 학생 명단 읽기 범위 (3계단)
@@ -174,7 +175,7 @@
 - **불변성**: 승인·대체된 예산과 그 항목은 트리거가 막는다(승인됨 → 대체됨 한 번만, 그때 다른 열은 그대로). 임시 예산의 항목만 통째로 바뀌고(삭제 후 삽입, UPDATE는 항상 거부) 예산 행 삭제·TRUNCATE는 항상 거부: `budgets §1`. **알려진 한계(`shortcut:` 주석)**: 임시 예산의 항목 삭제(교체)는 감사 로그에 남지 않는다(`write_audit_log()`는 `new.id`를 기록하는데 삭제에는 없다). 승인본은 불변이고 삽입이 기록되므로 승인된 내용은 모두 추적된다.
 - **집행률** `get_budget_execution`은 호출자의 `can_read_year`를 확인한 뒤 definer로 승인·진행 중인 `expense`·`record` 거래의 금액 합만 돌려준다(행·거래 번호·작성자는 응답에 없다). 결재 진행액은 음수일 수 있다(수정본이 원본보다 작을 때, 다른 항목으로 옮길 때): `budgets §4`가 모든 매칭 규칙을 정확한 숫자로 확인한다.
 - **승인 화면 보호**: `approve_budget`의 `p_expected_updated_at`은 선택이다. 화면이 보낸 시각이 지금 값과 다르면(그 사이 초안이 고쳐짐) 거부한다. 생략하면 검사하지 않으므로 Web은 항상 보내야 한다.
-- 동시 쓰기: 두 RPC 모두 연도 행을 `for no key update`로 잠근 뒤(마감 요청의 `for update`가 이를 기다린다) 동결·권한을 다시 본다. 같은 연도의 편성과 승인은 서로 직렬화된다. 알려진 틈(`shortcut:` 주석): 권한(좌석·역할)은 연도 잠금을 기다리기 전에 확인하므로, 기다리는 사이 운영자가 커밋한 임원 변경은 그 호출에 반영되지 않는다(다른 쓰기 RPC와 같은 틈, 임원 변경이 앱 안으로 들어오면 잠금 뒤에 다시 확인). 초안 저장은 `clock_timestamp()`로 `updated_at`을 갱신해 한 트랜잭션 안의 연속 저장도 낡은 승인 토큰을 거부한다.
+- 동시 쓰기: 두 RPC 모두 연도 행을 `for no key update`로 잠근 뒤(마감 요청의 `for update`가 이를 기다린다) 동결·권한을 다시 본다. 같은 연도의 편성과 승인은 서로 직렬화된다. 승인은 잠금 뒤에 학회장 자리도 다시 본다: 기다리는 사이 초대를 수락한 새 학회장이 취임했으면 부학회장의 대행 승인은 거부된다(`concurrency §3`). 편성의 역할 확인은 잠금 앞에서 한 번뿐이라, 기다리는 사이 운영자가 그 임원의 역할을 바꾸면 그 호출에는 반영되지 않는다(활성 임원인지는 잠금 뒤 `can_write_year`가 다시 본다). 초안 저장은 `clock_timestamp()`로 `updated_at`을 갱신해 한 트랜잭션 안의 연속 저장도 낡은 승인 토큰을 거부한다.
 
 ## 임원 초대 (7-1, `20261227_officer_invites.sql`)
 - **토큰**: `gen_random_uuid()` 두 개를 이은 64자 hex(244비트). DB와 감사 로그에는 SHA-256(`token_hash`)만 남고, 원문은 `create_officer_invite` 응답에 한 번 나간다. 24시간, 1회용.
@@ -188,7 +189,7 @@
 
 ## 연도 마감과 동결 (6-1)
 - `fiscal_year_closings`(요청 이력)는 `my_readable_year_ids()` 정책 하나로만 읽고(그 연도 또는 이후 연도 임원), 쓰기 grant가 없다. 요청은 삭제할 수 없고(`forbid_change`), 결정된 요청(`closed`·`cancelled`)과 요청의 내용(잔액·경고 스냅샷)은 트리거가 바꾸지 못하게 한다. 연도당 `requested`·`closed` 요청은 부분 고유 인덱스로 하나, 승인자는 요청자와 다른 사람이어야 한다(CHECK): `fiscal_year_close §1·§6·§7`.
-- **동결은 `can_write_year`의 조건 하나다.** 거래·증빙·변경 요청·항목 순서·명단·학생 수정·은행 가져오기와 연결·행사 참가자 쓰기 RPC가 모두 이 함수로 끝나므로(직접 또는 `lock_*` 경유) 한 곳에서 막힌다. 연도 상태 값은 새로 만들지 않았다(`closing`을 넣으면 명단 읽기 정책·open 하나만 허용하는 인덱스·`y.status = 'open'` 검사가 깨진다). 27개 쓰기 RPC(28개 호출)가 모두 동결 중 거부되고 철회 뒤 같은 호출이 성공하는 것을 `security_baseline §2b`가 확인한다.
+- **동결은 `can_write_year`의 조건 하나다.** 거래·증빙·변경 요청·항목 순서·명단·학생 수정·은행 가져오기와 연결·행사 참가자 쓰기 RPC가 모두 이 함수로 끝나므로(직접 또는 `lock_*` 경유) 한 곳에서 막힌다. 연도 상태 값은 새로 만들지 않았다(`closing`을 넣으면 명단 읽기 정책·open 하나만 허용하는 인덱스·`y.status = 'open'` 검사가 깨진다). 27개 쓰기 RPC(28개 호출)가 모두 동결 중 거부되고 철회 뒤 같은 호출이 성공하는 것을 `security_baseline §2b`가 확인한다. 거부는 이유를 말한다: 장부·명단·은행·참가자 쓰기는 권한 오류를 내기 직전에 `private.refuse_if_frozen(연도)`를 불러 "마감 요청 중에는 장부를 바꿀 수 없습니다"로, 예산 RPC 2개는 자기 문구로 답한다. 이 이유는 그 연도의 활성 임원에게만 알린다. 다른 조직·차기 임원·회수된 임원은 평소와 같은 거부를 받아 남의 마감 여부를 알 수 없다(같은 §2b).
 - 마감 검사(`private.year_close_checks`) 하나를 준비 상태 조회·요청·승인이 함께 쓴다. 개수만 돌려주고 행은 돌려주지 않는다(남의 초안은 보이지 않음). 막는 것(CHK-01 진행 중 거래·초안·반려, CHK-02 진행 중 변경 요청, CHK-06 마감 잔액)과 소명이 필요한 것(CHK-03 증빙 없는 승인 지출, CHK-04 중복 의심·미연결 은행 행, CHK-05 통장 잔액 차이)은 마이그레이션 머리말에 있다. 그 해 활성 멤버십이 없는 작성자의 초안·반려는 아무도 치울 수 없어서 세지 않는다.
 - 마지막 은행 행(CHK-05)은 마지막 시각의 행 중 뒤따르는 행이 없는(잔액 연쇄의 끝) 행이다. 20261222 이전에 가져온 행은 같은 초에서 id가 금액 순이라 id로 고르면 틀린다. 같은 초의 +X/-X 순환은 연쇄 끝이 없어 `id desc`로 돌아간다(1222 이후 가져온 행에는 맞다, `shortcut:` 주석).
 - 동시 쓰기: 요청·승인은 연도 행을 `for update`로 잠가서, 아직 커밋하지 않은 쓰기(외래 키가 연도 행에 거는 key-share 잠금)를 기다린 뒤 검사한다. 알려진 틈(`shortcut:` 주석): `can_write_year`를 통과했지만 아직 INSERT 전인 쓰기는 기다리지 않는다. 요청 중에 그런 쓰기가 들어오면 승인 때 다시 검사로 걸러지지만, 승인 뒤에 들어오면 닫힌 연도에 남는다. 막으려면 모든 쓰기 RPC가 연도를 먼저 잠가야 한다. 연도 마감의 이월 잔액이 0 미만이거나 1억 초과이면 요청이 거부된다(`transactions.amount` 범위).
@@ -245,7 +246,7 @@
 `live_check.sql` 변이(로컬, 모두 해당 행이 false): anon 권한 부여, PUBLIC 권한 부여, ACL NULL인 새 함수, 기본 권한으로 생긴 새 public 함수, definer의 search_path 변경·제거, authenticated 권한 회수, 오버로드 추가, 인자 기본값 변경, 테이블 권한 PUBLIC 경유 부여(TRUNCATE)·뷰 anon 조회, 열 하나만 anon 조회 부여, Storage 정책 식 NULL·조건 부정 뒤집기·대상 역할에 anon 추가, 목록 밖 Storage 정책 추가, 한 표의 정책을 지우고 다른 표에 정책 추가, 업무 테이블에 쓰기 정책 추가, authenticated의 SELECT 회수, storage.objects RLS 끄기, 학생회비 항목 숨김·표시 해제. 확장 함수는 `ext=<이름>`으로 분류되어 나온다.
 
 ## 새 RPC를 추가할 때
-1. 행을 읽는 헬퍼(`lock_*`)나 `can_write_year`를 먼저 부르고, `revoke all ... from public, anon` 뒤 `grant execute ... to authenticated`를 둔다. definer는 `set search_path = ''`.
+1. 행을 읽는 헬퍼(`lock_*`)나 `can_write_year`를 먼저 부르고, `revoke all ... from public, anon` 뒤 `grant execute ... to authenticated`를 둔다. definer는 `set search_path = ''`. 장부 쓰기라면 `can_write_year`가 거부했을 때 권한 오류를 내기 직전에 `private.refuse_if_frozen(연도)`를 부른다(`lock_*`는 이미 부른다).
 2. `verify/live_check.sql`의 `allow` 목록에 호출 계약 문자열을 넣는다.
 3. 조건마다 실패 경로 테스트를 쓰고, 그 조건을 지운 변이가 테스트를 실패시키는지 확인한다.
 4. `security_baseline §2`의 세션 없는 호출 표에 추가한다(지금 37개, 검사 개수 갱신).

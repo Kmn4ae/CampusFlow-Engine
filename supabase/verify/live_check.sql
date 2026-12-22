@@ -14,10 +14,10 @@
 --   같은 뜻인데 표기만 다르면 storage_ok를 그 표기로 고치는 PR을, 뜻이 다르면 정책을 고치는 마이그레이션을 연다.
 --   라이브 보안 확인 완료 = 이 파일 통과, 또는 실패 행이 모두 위 절차로 분류·처리됨.
 --
--- 측정 기준(20261227 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
---   public·private 함수 101개(public 47, private 54), security definer 83개, authenticated 실행 63개, anon 실행 1개(get_public_settlement 하나, anon_ok),
+-- 측정 기준(20261228 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
+--   public·private 함수 102개(public 47, private 55), security definer 84개, authenticated 실행 63개, anon 실행 1개(get_public_settlement 하나, anon_ok),
 --   PUBLIC 실행 0개.
---   숫자는 function_counts 행이 매번 다시 센다. (20261224까지: 87개 = public 40, private 47, definer 72, authenticated 55, anon 1; 20261223까지: 82개 = public 37, private 45, definer 68, authenticated 52, anon 0;
+--   숫자는 function_counts 행이 매번 다시 센다. (20261227까지: 101개 = public 47, private 54, definer 83; 20261224까지: 87개 = public 40, private 47, definer 72, authenticated 55, anon 1; 20261223까지: 82개 = public 37, private 45, definer 68, authenticated 52, anon 0;
 --   20261215까지: 42·35·30, 라이브 2026-12-13 일치)
 -- 새 함수를 추가하면 같은 PR에서 이 목록 + 실패 경로 테스트 + 변이 테스트를 함께 갱신한다(supabase/SECURITY.md).
 

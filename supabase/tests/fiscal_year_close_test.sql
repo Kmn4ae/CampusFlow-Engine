@@ -453,7 +453,7 @@ begin
     perform pg_temp.as_user(2);
     perform pg_temp.fails(format('select public.request_fiscal_year_close(%s, ''메모'')', y), 'P0001: 이미 마감을 요청했거나 마감된 연도입니다');
     -- frozen: a few of the ledger writes (security_baseline_test §2b tries all 26)
-    perform pg_temp.fails(format('select pg_temp.draft(''dept-a'', ''expense'', 1)'), 'P0001: 이 연도 장부에 기록할 권한이 없습니다');
+    perform pg_temp.fails(format('select pg_temp.draft(''dept-a'', ''expense'', 1)'), 'P0001: 마감 요청 중에는 장부를 바꿀 수 없습니다');
     perform pg_temp.check(private.can_write_year(y) = false, 'can_write_year is false while requested');
     perform pg_temp.check(private.can_write_year(pg_temp.year_id('dept-a', 2027)) = false, 'the pending year was never writable');
     -- reading and the readiness view keep working
