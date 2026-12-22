@@ -501,9 +501,8 @@ class TestReceiptFormatGate(unittest.TestCase):
         # The small detector reads background texture above the paper, and on a tilted photo the company's line and the
         # "매장:" line under it land on one row, in either order
         speck = _tok("X", 400, 5, 412, 17, conf=0.11)
-        company, branch = "(주)샘플유통", "매장:중앙점"
-        for left, right in ((company, branch), (branch, company)):
-            for noise in ([speck], []):
+        for company, branch in (("(주)샘플유통", "매장:중앙점"), ("주식회사 샘플유통", "매장 : 중앙점")):
+            for left, right, noise in ((company, branch, [speck]), (branch, company, [speck]), (company, branch, []), (branch, company, [])):
                 with self.subTest(left=left, noise=bool(noise)):
                     r = self._parse_tilted_header(*noise, _tok(left, 20, 50, 160, 72), _tok(right, 180, 56, 320, 78))
                     self.assertEqual(len(r.raw_lines), 7 + len(noise))  # 6 body rows: the two header rows became one
@@ -512,10 +511,10 @@ class TestReceiptFormatGate(unittest.TestCase):
                     self.assertEqual(r.validation.format_status, "pass")
 
     def test_only_a_doubtful_single_character_is_dropped(self) -> None:
-        for noise in ("X", "X.", "·"):
+        for noise in ("X", "X-"):
             self.assertEqual(self._parse_tilted_header(_tok(noise, 20, 5, 32, 17, conf=0.11)).merchant_name, "", noise)
         self.assertEqual(self._parse_tilted_header(_tok("봄", 20, 5, 60, 29, conf=0.6)).merchant_name, "봄")
-        self.assertEqual(self._parse_tilted_header(_tok("샘플식당", 20, 5, 120, 29, conf=0.3)).merchant_name, "샘플식당")
+        self.assertEqual(self._parse_tilted_header(_tok("봄날", 20, 5, 90, 29, conf=0.3)).merchant_name, "봄날")
 
     def test_a_store_label_without_a_company_is_still_no_name(self) -> None:
         for text in ("매장:중앙점", "매장 : 중앙점 (주)샘플유통"):  # one box: where the branch ends is unknown

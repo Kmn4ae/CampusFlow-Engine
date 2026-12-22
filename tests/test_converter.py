@@ -2,6 +2,7 @@ from io import BytesIO
 from pathlib import Path
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from unittest.mock import patch
 
@@ -102,6 +103,18 @@ class TestPhotoToPage(unittest.TestCase):
                 page = self.check(_receipt_on_a_desk((3000, 4000), (900, 1100, 2100, 2900), orientation=orientation))
                 self.assertEqual(max(page.shape), 1600)
                 self.assertGreater(float(np.median(page)), 200)  # mostly paper
+
+    def test_a_photo_is_never_copied_whole(self) -> None:
+        w, h = 3000, 2000
+        raw = _receipt_on_a_desk((w, h), (250, 150, 2750, 1850))  # large on the photo: a copy of the cut-out would show too
+        load_images(raw)  # the first call also imports OpenCV
+        tracemalloc.start()  # counts arrays and bytes, not the picture inside PIL
+        try:
+            load_images(raw, normalize_lighting=False)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 1.5 * w * h * 3)  # one BGR array and a strip; it used to be three times the photo
 
     def test_the_desk_stays_when_cropping_is_off_or_nothing_looks_like_paper(self) -> None:
         raw = _receipt_on_a_desk((900, 1200), (270, 330, 630, 870))
