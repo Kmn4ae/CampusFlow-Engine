@@ -428,6 +428,17 @@ class ApiCommon(unittest.TestCase):
         self.assertTrue(loop_thread and built_on)
         self.assertNotIn(built_on[0], loop_thread)
 
+    def test_a_document_with_too_many_rows_is_413_and_is_not_compiled(self) -> None:
+        expenses = [entry(i, "expense", 1, "2026-03-01", 3) for i in range(1, 52)]  # no photo: the evidence sheet lists them all
+        bank_rows = [{**ApiBank.ROWS[0], "id": i, "balance": 1000 * i} for i in range(1, 52)]
+        full = PdfFake(pdf_tables(ledger_entries=expenses, bank_rows=bank_rows))
+        with mock.patch.object(settlement_pdf, "MAX_PDF_ROWS", 50), mock.patch.object(settlement_pdf, "render_pdf", return_value=b"%PDF") as render:
+            for kind in ["report", "bank", "evidence"]:
+                self.assertEqual(post(full, kind).status_code, 413, kind)
+            render.assert_not_called()
+            for kind in ["report", "bank", "evidence"]:
+                self.assertEqual(post(PdfFake(pdf_tables()), kind).status_code, 200, kind)
+
     def test_at_most_two_evidence_exports_hold_photos_at_a_time(self) -> None:
         ents = [entry(i, "expense", 1, "2026-03-01", 3, evidence_path=f"u/evidence/{i}.jpg") for i in range(1, 4)]
         fake = PdfFake(pdf_tables(ledger_entries=ents), {f"u/evidence/{i}.jpg": jpeg(size=(100, 100)) for i in range(1, 4)})

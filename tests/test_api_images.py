@@ -137,6 +137,13 @@ class ToJpegEndpoint(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
         self.assertIsInstance(r.json()["detail"], str)
 
+    def test_a_phone_jpeg_with_a_second_picture_inside_is_accepted(self) -> None:
+        raw = BytesIO()
+        Image.new("RGB", (30, 20)).save(raw, "MPO", save_all=True, append_images=[Image.new("L", (15, 10))])  # an HDR gain map, say
+        self.assertEqual(Image.open(BytesIO(raw.getvalue())).format, "MPO")
+        img = Image.open(BytesIO(_post(self.client, raw.getvalue(), "a.jpg").content))
+        self.assertEqual((img.format, img.size), ("JPEG", (30, 20)))  # the main picture
+
     def test_every_refusal_has_a_text_detail(self) -> None:
         for r in (_post(self.client, b"%PDF-1", "a.pdf"), _post(self.client, b"junk"),
                   _post(self.client, b"x" * (service.MAX_UPLOAD_BYTES + 1), "a.png")):
@@ -187,9 +194,9 @@ class HeicReading(unittest.TestCase):
         self.assertEqual(pages[0].shape[:2], (200, 100))  # rotated upright: height 200, width 100
 
     def test_heic_headers_are_read_for_the_pixel_budget(self) -> None:
-        service._check_decode_budget(heic_bytes((64, 48)), ".heic")
+        service.check_image_bytes(heic_bytes((64, 48)))
         with mock.patch.object(service, "MAX_DECODED_PIXELS", 100), self.assertRaises(Exception) as cm:
-            service._check_decode_budget(heic_bytes((64, 48)), ".heic")
+            service.check_image_bytes(heic_bytes((64, 48)))
         self.assertEqual(getattr(cm.exception, "status_code", None), 400)
 
     def test_the_converter_handles_every_color_mode_and_leaves_the_input_alone(self) -> None:
@@ -208,9 +215,6 @@ class HeicReading(unittest.TestCase):
              mock.patch.object(ImageOps, "exif_transpose", wraps=ImageOps.exif_transpose) as transpose:
             to_jpeg_bytes(rgb.getvalue())  # already RGB: no convert()
         self.assertIs(transpose.call_args.kwargs.get("in_place"), True)  # and no second copy for the rotation
-
-    def test_heic_extensions_are_allowed(self) -> None:
-        self.assertTrue({".heic", ".heif"} <= service.ALLOWED_EXTENSIONS)
 
 
 if __name__ == "__main__":

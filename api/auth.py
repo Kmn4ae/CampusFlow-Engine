@@ -8,9 +8,6 @@ import httpx
 from engine.supabase_store import get_supabase_publishable_key
 
 
-OCR_TOKEN_MIN_SECRET_BYTES = 32
-
-
 def env_flag(name: str, default: bool) -> bool:
     """A boolean environment variable: 1/true/yes/on or 0/false/no/off (case-insensitive). Unset or empty = default; any
     other value is a RuntimeError, so a typo in a security switch (`ENABLE_HSTS=treu`) stops the start instead of quietly
@@ -29,10 +26,7 @@ def env_flag(name: str, default: bool) -> bool:
 class ApiSettings:
     supabase_url: str
     publishable_key: str
-    ocr_token_secret: str = ""  # HMAC key of the OCR tokens (api/ocr_token.py)
-    ocr_token_enforce: bool = True  # False = log a warning instead of answering 403 (a switch for rolling the tokens out)
     rate_limit_enabled: bool = True
-    catalog_learn_enabled: bool = True  # CATALOG_LEARN_ENABLED=false: a rollback switch, confirm teaches nothing
 
     @classmethod
     def from_env(cls, env_path: str = ".env") -> "ApiSettings":
@@ -40,22 +34,7 @@ class ApiSettings:
         if creds is None:
             raise RuntimeError("SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY must be set")
         url, publishable = creds
-        ocr_secret = os.environ.get("OCR_TOKEN_SECRET", "").strip()
-        enforce = env_flag("OCR_TOKEN_ENFORCE", True)
-        if enforce and len(ocr_secret.encode()) < OCR_TOKEN_MIN_SECRET_BYTES:
-            # Fail at startup: a short or missing key would sign tokens anyone could forge
-            raise RuntimeError(
-                f"OCR_TOKEN_SECRET must be at least {OCR_TOKEN_MIN_SECRET_BYTES} bytes while OCR_TOKEN_ENFORCE is on "
-                "(generate one with: python -c 'import secrets; print(secrets.token_urlsafe(48))')"
-            )
-        return cls(
-            url,
-            publishable,
-            ocr_token_secret=ocr_secret,
-            ocr_token_enforce=enforce,
-            rate_limit_enabled=env_flag("RATE_LIMIT_ENABLED", True),
-            catalog_learn_enabled=env_flag("CATALOG_LEARN_ENABLED", True),
-        )
+        return cls(url, publishable, rate_limit_enabled=env_flag("RATE_LIMIT_ENABLED", True))
 
 
 @dataclass(frozen=True)

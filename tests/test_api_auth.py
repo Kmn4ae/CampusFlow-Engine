@@ -14,7 +14,8 @@ from fastapi.testclient import TestClient
 import httpx
 
 from api.auth import ApiSettings, CurrentUser, get_current_user, new_http_client
-from api.schemas import ReceiptIn, ReceiptOut, receipt_from_row, receipt_to_out
+from api.schemas import ReceiptOut, receipt_from_row, receipt_to_out
+from engine.schemas import LineItem, ReceiptData, ReceiptValidation
 from engine.supabase_store import SupabaseReceiptStore, SupabaseStorageStore, get_supabase_publishable_key
 
 _SETTINGS = ApiSettings("https://proj.supabase.co", "sb_publishable_x")
@@ -129,47 +130,23 @@ class ApiSettingsTests(unittest.TestCase):
     def test_from_env(self) -> None:
         from unittest import mock
 
-        env = {"SUPABASE_URL": "https://p.supabase.co/", "SUPABASE_PUBLISHABLE_KEY": "pub", "SUPABASE_SERVICE_ROLE_KEY": "svc", "OCR_TOKEN_SECRET": "s" * 32}
+        env = {"SUPABASE_URL": "https://p.supabase.co/", "SUPABASE_PUBLISHABLE_KEY": "pub", "SUPABASE_SERVICE_ROLE_KEY": "svc"}
         with mock.patch.dict("os.environ", env, clear=True):
             s = ApiSettings.from_env("/nonexistent/.env")
             self.assertEqual((s.supabase_url, s.publishable_key), ("https://p.supabase.co", "pub"))
             self.assertNotIn("svc", repr(s))  # the API never reads the secret key
-            self.assertEqual((s.ocr_token_secret, s.ocr_token_enforce, s.rate_limit_enabled), ("s" * 32, True, True))
-            self.assertIs(s.catalog_learn_enabled, True)
+            self.assertIs(s.rate_limit_enabled, True)
             self.assertEqual(get_supabase_publishable_key("/nonexistent/.env"), ("https://p.supabase.co", "pub"))
-        with mock.patch.dict("os.environ", {**env, "CATALOG_LEARN_ENABLED": "false"}, clear=True):
-            self.assertIs(ApiSettings.from_env("/nonexistent/.env").catalog_learn_enabled, False)
-        with mock.patch.dict("os.environ", {"SUPABASE_URL": "https://p.supabase.co", "OCR_TOKEN_SECRET": "s" * 32}, clear=True):
+        with mock.patch.dict("os.environ", {"SUPABASE_URL": "https://p.supabase.co"}, clear=True):
             with self.assertRaises(RuntimeError):
                 ApiSettings.from_env("/nonexistent/.env")
             self.assertIsNone(get_supabase_publishable_key("/nonexistent/.env"))
-
-    def test_ocr_token_secret_is_checked_at_startup(self) -> None:
-        from unittest import mock
-
-        base = {"SUPABASE_URL": "https://p.supabase.co", "SUPABASE_PUBLISHABLE_KEY": "pub"}
-        for secret in (None, "", "x" * 31, "한" * 10):  # unset, empty, one byte short, 30 bytes in 10 characters
-            env = dict(base) if secret is None else {**base, "OCR_TOKEN_SECRET": secret}
-            with self.subTest(secret=secret), mock.patch.dict("os.environ", env, clear=True):
-                with self.assertRaises(RuntimeError) as ctx:
-                    ApiSettings.from_env("/nonexistent/.env")
-                self.assertNotIn(secret or "\0", str(ctx.exception))  # the message never repeats the value
-        with mock.patch.dict("os.environ", {**base, "OCR_TOKEN_SECRET": "x" * 32}, clear=True):
-            self.assertEqual(ApiSettings.from_env("/nonexistent/.env").ocr_token_secret, "x" * 32)
-        with mock.patch.dict("os.environ", {**base, "OCR_TOKEN_SECRET": "한" * 11}, clear=True):  # 33 bytes: counted in bytes, not characters
-            ApiSettings.from_env("/nonexistent/.env")
-        # The switch: with enforcement off a missing secret only means no tokens
-        off = {**base, "OCR_TOKEN_ENFORCE": "false", "RATE_LIMIT_ENABLED": "0"}
-        with mock.patch.dict("os.environ", off, clear=True):
-            s = ApiSettings.from_env("/nonexistent/.env")
-            self.assertEqual((s.ocr_token_secret, s.ocr_token_enforce, s.rate_limit_enabled), ("", False, False))
-        for name in ("OCR_TOKEN_ENFORCE", "RATE_LIMIT_ENABLED"):  # a typo in a switch stops the start; it does not pick a default
-            with mock.patch.dict("os.environ", {**base, "OCR_TOKEN_SECRET": "x" * 32, name: "flase"}, clear=True):
-                with self.assertRaisesRegex(RuntimeError, name):
-                    ApiSettings.from_env("/nonexistent/.env")
-        for value in ("TRUE", " On ", "1", "Yes"):
-            with mock.patch.dict("os.environ", {**base, "OCR_TOKEN_SECRET": "x" * 32, "RATE_LIMIT_ENABLED": "0", "OCR_TOKEN_ENFORCE": value}, clear=True):
-                self.assertTrue(ApiSettings.from_env("/nonexistent/.env").ocr_token_enforce, value)
+        for value, expected in (("0", False), (" Off ", False), ("TRUE", True), ("Yes", True)):
+            with mock.patch.dict("os.environ", {**env, "RATE_LIMIT_ENABLED": value}, clear=True):
+                self.assertIs(ApiSettings.from_env("/nonexistent/.env").rate_limit_enabled, expected, value)
+        with mock.patch.dict("os.environ", {**env, "RATE_LIMIT_ENABLED": "flase"}, clear=True):  # a typo in a switch stops the start; it does not pick a default
+            with self.assertRaisesRegex(RuntimeError, "RATE_LIMIT_ENABLED"):
+                ApiSettings.from_env("/nonexistent/.env")
 
 
 class AccessTokenHeaderTests(unittest.TestCase):
@@ -268,8 +245,8 @@ class ReceiptStoreReadDeleteTests(unittest.TestCase):
 
 
 class SchemaRoundTripTests(unittest.TestCase):
-    def test_receipt_in_to_data_to_out(self) -> None:
-        body = {
+    def test_receipt_to_out(self) -> None:
+        fields: dict[str, Any] = {
             "merchant_name": "카페",
             "raw_merchant_name": "카폐",
             "business_number": "220-81-62517",
@@ -281,33 +258,21 @@ class SchemaRoundTripTests(unittest.TestCase):
             "representative": "홍길동",
             "approval_number": "12345678",
             "file_hash": "abc",
-            "items": [
-                {"name": "라떼", "quantity": 2, "unit_price": 4000, "amount": 8000, "raw_name": "라떼x"},
-                {"name": "쿠키", "amount": 2000},
-            ],
         }
-        data = ReceiptIn.model_validate(body).to_receipt_data()
-        self.assertEqual(data.items[0].raw_name, "라떼x")
-        assert data.validation is not None
-        self.assertTrue(data.validation.is_balanced)
-        self.assertTrue(data.validation.business_number_valid)
-
-        out = receipt_to_out(data)
+        out = receipt_to_out(ReceiptData(
+            **fields,
+            items=[LineItem("라떼", quantity=2, unit_price=4000, amount=8000, raw_name="라떼x"), LineItem("쿠키", amount=2000)],
+            validation=ReceiptValidation(items_sum=10000, expected_total=10000, diff_amount=0, is_balanced=True, has_low_confidence=False),
+        ))
         self.assertIsInstance(out, ReceiptOut)
         dumped = json.loads(out.model_dump_json())
-        for key, val in body.items():
-            if key != "items":
-                self.assertEqual(dumped[key], val)
+        for key, val in fields.items():
+            self.assertEqual(dumped[key], val)
         self.assertEqual([i["name"] for i in dumped["items"]], ["라떼", "쿠키"])
         self.assertEqual(dumped["items"][0]["raw_name"], "라떼x")
         self.assertTrue(dumped["validation"]["is_balanced"])
         self.assertNotIn("raw_lines", dumped)
         self.assertNotIn("bbox", dumped["items"][0])
-
-        # Round trip: the editable part of the output validates as input and yields the same data
-        again = ReceiptIn.model_validate(dumped).to_receipt_data()
-        self.assertEqual(again.items, data.items)
-        self.assertEqual(again.total_amount, data.total_amount)
 
     def test_receipt_from_row(self) -> None:
         row = {
