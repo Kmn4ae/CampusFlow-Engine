@@ -107,7 +107,7 @@ def _auto_crop_receipt_bgr(bgr: np.ndarray) -> np.ndarray:
                 y1 = max(0, int(y / scale) - pad)
                 x2 = min(w, int((x + cw) / scale) + pad)
                 y2 = min(h, int((y + ch) / scale) + pad)
-                return np.ascontiguousarray(bgr[y1:y2, x1:x2])
+                return bgr[y1:y2, x1:x2]  # a view: the caller scales it down before anything copies it
     except Exception:
         return bgr
     return bgr
@@ -164,6 +164,15 @@ def _enhance_bgr_contrast(bgr: np.ndarray) -> np.ndarray:
         return bgr
 
 
+def _to_bgr(img: Image.Image) -> np.ndarray:
+    """An RGB image as a BGR array, filled in strips: np.asarray(img) needs the whole photo two more times."""
+    bgr = np.empty((img.height, img.width, 3), dtype=np.uint8)
+    for top in range(0, img.height, 256):
+        strip = img.crop((0, top, img.width, min(top + 256, img.height)))
+        bgr[top : top + 256] = np.asarray(strip)[:, :, ::-1]
+    return bgr
+
+
 def _pil_to_bgr_array(
     img: Image.Image,
     *,
@@ -173,12 +182,12 @@ def _pil_to_bgr_array(
     enhance_contrast: bool = False,
 ) -> np.ndarray:
     """Convert PIL image to BGR uint8 ndarray (PaddleX/OpenCV expected format)."""
-    fixed = ImageOps.exif_transpose(img).convert("RGB")
-    rgb = np.asarray(fixed, dtype=np.uint8)
-    bgr = np.ascontiguousarray(rgb[:, :, ::-1])
+    # In place and only when needed, as in to_jpeg_bytes: one full-size copy of a 25 MP photo is 75-100 MB
+    ImageOps.exif_transpose(img, in_place=True)
+    bgr = _to_bgr(img if img.mode == "RGB" else img.convert("RGB"))
     if auto_crop_receipt:
-        bgr = _auto_crop_receipt_bgr(bgr)
-    bgr = _resize_bgr(bgr, max_side=max_side)
+        bgr = _auto_crop_receipt_bgr(bgr)  # before scaling: a receipt that is small in the photo keeps its detail
+    bgr = np.ascontiguousarray(_resize_bgr(bgr, max_side=max_side))
     if normalize_lighting:
         bgr = _normalize_lighting_bgr(bgr)
     if enhance_contrast:
