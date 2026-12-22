@@ -155,8 +155,10 @@ class ReceiptNormalizer:
         global_suggest_threshold: float = 0.75,
         merchant_typo_threshold: float = 0.9,
         merchant_keep_confidence: float = 0.9,
+        merchant_only: bool = False,
     ) -> None:
         self.store = store
+        self.merchant_only = merchant_only
         self.merchant_typo_threshold = merchant_typo_threshold
         self.merchant_keep_confidence = merchant_keep_confidence
         self.auto_apply_threshold = auto_apply_threshold
@@ -174,6 +176,12 @@ class ReceiptNormalizer:
         # 1. Merchant name
         self._normalize_merchant(receipt, biz, alias_cache)
 
+        for item in receipt.items:
+            if not item.raw_name:
+                item.raw_name = item.name
+        if self.merchant_only:
+            return receipt
+
         merchant_items = self.store.list_merchant_items(biz) if biz else []
         by_barcode: dict[str, CatalogItemEntry] = {}
         for entry in merchant_items:
@@ -190,8 +198,6 @@ class ReceiptNormalizer:
             return global_items
 
         for item in receipt.items:
-            if not item.raw_name:
-                item.raw_name = item.name
             self._normalize_item(item, biz, merchant_items, by_barcode, load_global_items, alias_cache)
 
         return receipt

@@ -35,8 +35,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.engine = ReceiptOcrEngine(EngineConfig(enable_normalizer=False))
     app.state.ocr_lock = asyncio.Lock()
     app.state.jpeg_slots = asyncio.Semaphore(MAX_PARALLEL_JPEG)
-    # Loads the unwarp model now: a first scoped() outside ocr_lock could otherwise load it twice
-    app.state.engine.scoped(catalog_store=None, receipt_store=None, storage_store=None)
     try:
         yield
     finally:
@@ -79,7 +77,7 @@ if _origins:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=_origins,
-        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
         expose_headers=["Content-Disposition"],  # so a browser can read the Excel file name
     )

@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 import httpx
 
 from api.auth import ApiSettings, CurrentUser, get_current_user, new_http_client
-from api.schemas import ReceiptOut, receipt_from_row, receipt_to_out
+from api.schemas import ReceiptOut, receipt_to_out
 from engine.schemas import LineItem, ReceiptData, ReceiptValidation
 from engine.supabase_store import SupabaseReceiptStore, SupabaseStorageStore, get_supabase_publishable_key
 
@@ -273,15 +273,6 @@ class SchemaRoundTripTests(unittest.TestCase):
         self.assertTrue(dumped["validation"]["is_balanced"])
         self.assertNotIn("raw_lines", dumped)
         self.assertNotIn("bbox", dumped["items"][0])
-
-    def test_receipt_from_row(self) -> None:
-        row = {
-            "merchant_name": "카페", "total_amount": 10000, "approval_number": None, "discount_amount": None,
-            "items": [{"line_order": 1, "name": "라떼", "quantity": 2, "unit_price": 4000, "amount": 8000, "confidence": 0.9}],
-        }
-        data = receipt_from_row(row)
-        self.assertEqual((data.merchant_name, data.approval_number, data.discount_amount), ("카페", "", None))
-        self.assertEqual((data.items[0].name, data.items[0].quantity, data.items[0].confidence), ("라떼", 2, 0.9))
 
 
 if __name__ == "__main__":

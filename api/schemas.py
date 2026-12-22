@@ -1,8 +1,6 @@
-from typing import Any
+from pydantic import BaseModel
 
-from pydantic import BaseModel, Field
-
-from engine.schemas import LineItem, ReceiptData
+from engine.schemas import ReceiptData
 
 
 class LineItemOut(BaseModel):
@@ -60,77 +58,3 @@ class ReceiptOut(BaseModel):
 
 def receipt_to_out(data: ReceiptData) -> ReceiptOut:
     return ReceiptOut.model_validate(data, from_attributes=True)
-
-
-class ReceiptSummaryOut(BaseModel):
-    id: int
-    source_filename: str = ""
-    merchant_name: str = ""
-    business_number: str = ""
-    transaction_date: str = ""
-    total_amount: int | None = None
-    is_balanced: bool = False
-    image_path: str = ""
-    created_at: str = ""
-
-
-class ReceiptDetailItemOut(BaseModel):
-    line_order: int = 1
-    name: str
-    barcode: str = ""
-    quantity: int = 1
-    unit_price: int | None = None
-    amount: int = 0
-    confidence: float = 1.0
-    raw_line: str = ""
-
-
-class ReceiptDetailOut(ReceiptSummaryOut):
-    file_hash: str = ""
-    receipt_fingerprint: str = ""
-    representative: str = ""
-    approval_number: str = ""
-    subtotal: int | None = None
-    tax: int | None = None
-    discount_amount: int | None = None
-    items_sum: int = 0
-    business_number_valid: bool | None = None
-    tax_consistent: bool | None = None
-    blur_score: float | None = None
-    warnings: list[str] = []
-    updated_at: str = ""
-    items: list[ReceiptDetailItemOut] = []
-
-
-class ExportExcelRequest(BaseModel):
-    receipt_ids: list[int] = Field(min_length=1, max_length=100)
-
-
-def receipt_from_row(row: dict[str, Any]) -> ReceiptData:
-    """DB row (with "items") back to ReceiptData for export; the exporter recomputes validation itself."""
-    return ReceiptData(
-        merchant_name=row.get("merchant_name") or "",
-        business_number=row.get("business_number") or "",
-        transaction_date=row.get("transaction_date") or "",
-        subtotal=row.get("subtotal"),
-        tax=row.get("tax"),
-        total_amount=row.get("total_amount"),
-        discount_amount=row.get("discount_amount"),
-        representative=row.get("representative") or "",
-        approval_number=row.get("approval_number") or "",
-        file_hash=row.get("file_hash") or "",
-        receipt_fingerprint=row.get("receipt_fingerprint") or "",
-        image_path=row.get("image_path") or "",
-        items=[
-            LineItem(
-                name=it.get("name") or "",
-                quantity=1 if it.get("quantity") is None else it["quantity"],
-                unit_price=it.get("unit_price"),
-                amount=it.get("amount") or 0,
-                barcode=it.get("barcode") or "",
-                confidence=it.get("confidence") if it.get("confidence") is not None else 1.0,
-                raw_line=it.get("raw_line") or "",
-            )
-            for it in row.get("items") or []
-        ],
-    )

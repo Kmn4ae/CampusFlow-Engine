@@ -5,8 +5,10 @@ from dataclasses import dataclass
 class EngineConfig:
     """Configuration for the receipt OCR engine."""
 
-    lang: str = "korean"
-    ocr_version: str | None = None
+    # Both are named: PaddleOCR ignores a language once one model is named. Left to itself it takes PP-OCRv5_server_det:
+    # 8.5-11.5 GB for one page on an ARM Mac, against 1.6 GB.
+    text_detection_model_name: str = "PP-OCRv5_mobile_det"
+    text_recognition_model_name: str = "korean_PP-OCRv5_mobile_rec"
     use_doc_orientation_classify: bool = False
     use_doc_unwarping: bool = False
     auto_retry_unwarping: bool = True

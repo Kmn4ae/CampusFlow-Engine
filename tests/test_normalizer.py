@@ -351,6 +351,25 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TestMerchantOnly(unittest.TestCase):
+    def test_the_store_name_is_corrected_in_two_lookups_and_the_items_stay_as_read(self) -> None:
+        store = SQLiteCatalogStore(":memory:")
+        self.addCleanup(store.close)
+        biz, barcode = "220-81-62517", "8801000000001"
+        known = LineItem(name="바베큐소시지", unit_price=10200, amount=10200, barcode=barcode)
+        ReceiptNormalizer(store).learn(ReceiptData(merchant_name="샘플마트 본점", business_number=biz, items=[known]))
+        misread = LineItem(name="바베구소시시", unit_price=10200, amount=10200, barcode=barcode)
+        receipt = ReceiptData(
+            merchant_name="샘플마드 본점", merchant_confidence=0.72, business_number=biz, items=[misread, LineItem(name="새 품목")]
+        )
+        lookups = mock.Mock(wraps=store)
+        ReceiptNormalizer(lookups, merchant_only=True).normalize(receipt)
+        self.assertEqual((receipt.merchant_name, receipt.raw_merchant_name), ("샘플마트 본점", "샘플마드 본점"))
+        self.assertEqual([i.name for i in receipt.items], ["바베구소시시", "새 품목"])
+        self.assertEqual([i.raw_name for i in receipt.items], ["바베구소시시", "새 품목"])
+        self.assertCountEqual([call[0] for call in lookups.method_calls], ["find_alias", "list_merchants"])
+
+
 class TestLazyGlobalCatalog(unittest.TestCase):
     """The global catalog is a network call in production: fetched once, and only when an item reaches Tier 3."""
 

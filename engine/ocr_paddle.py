@@ -276,25 +276,35 @@ class PaddleOcrBackend:
     def __init__(self, config: EngineConfig | None = None) -> None:
         self.config = config or EngineConfig()
         self._ocr: Any = None
+        self._unwarper: Any = None
 
     def _get_client(self) -> Any:
         if self._ocr is None:
             from paddleocr import PaddleOCR
 
-            kwargs: dict[str, Any] = {
-                "lang": self.config.lang,
-                "use_doc_orientation_classify": self.config.use_doc_orientation_classify,
-                "use_doc_unwarping": self.config.use_doc_unwarping,
-                "use_textline_orientation": self.config.use_textline_orientation,
-                "return_word_box": self.config.return_word_box,
-                "text_det_thresh": self.config.text_det_thresh,
-                "text_det_box_thresh": self.config.text_det_box_thresh,
-                "text_det_unclip_ratio": self.config.text_det_unclip_ratio,
-            }
-            if self.config.ocr_version is not None:
-                kwargs["ocr_version"] = self.config.ocr_version
-            self._ocr = PaddleOCR(**kwargs)
+            self._ocr = PaddleOCR(
+                text_detection_model_name=self.config.text_detection_model_name,
+                text_recognition_model_name=self.config.text_recognition_model_name,
+                use_doc_orientation_classify=self.config.use_doc_orientation_classify,
+                use_doc_unwarping=self.config.use_doc_unwarping,
+                use_textline_orientation=self.config.use_textline_orientation,
+                return_word_box=self.config.return_word_box,
+                text_det_thresh=self.config.text_det_thresh,
+                text_det_box_thresh=self.config.text_det_box_thresh,
+                text_det_unclip_ratio=self.config.text_det_unclip_ratio,
+            )
         return self._ocr
+
+    def unwarp(self, pages: "list[np.ndarray]") -> "list[np.ndarray]":
+        """Flatten crumpled pages (UVDoc): what PaddleOCR(use_doc_unwarping=True) does before it reads, but without the
+        second detector and recognizer such a client would keep loaded."""
+        if self._unwarper is None:
+            from paddleocr import DocPreprocessor
+
+            self._unwarper = DocPreprocessor(
+                use_doc_orientation_classify=self.config.use_doc_orientation_classify, use_doc_unwarping=True
+            )
+        return [self._unwarper.predict(page)[0]["output_img"] for page in pages]
 
     def recognize_pages(self, pages: "list[np.ndarray]") -> list[OcrLine]:
         """Run OCR across all pages, deskew coordinates per page, and group lines."""

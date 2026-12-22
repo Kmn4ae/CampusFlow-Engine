@@ -91,33 +91,34 @@ class TestEngineOffline(unittest.TestCase):
         self.assertEqual(receipt.file_hash, hashlib.sha256(data).hexdigest())
 
     def _retry_engine(self, sharpness: float, *, side_effect: Exception | None = None):
-        retry = mock.Mock()
-        if side_effect is not None:
-            retry.recognize_pages.side_effect = side_effect
-        else:
-            retry.recognize_pages.return_value = []
-        eng = object.__new__(ReceiptOcrEngine)
+        backend = mock.Mock()
+        backend.recognize_pages.return_value = []
+        backend.unwarp.return_value = ["the flattened page"]
+        backend.unwarp.side_effect = side_effect
+        eng: Any = object.__new__(ReceiptOcrEngine)
         eng.config = EngineConfig(auto_retry_unwarping=True, normalize_lighting=False)
-        eng.backend = _FakeBackend()
+        eng.backend = backend
         eng.parser = ReceiptParser()
         eng.normalizer = None
         eng.receipt_store = None
-        eng._unwarp_backend = retry
         with mock.patch("engine.converter.measure_sharpness", return_value=sharpness):
             receipt = eng.process(_pdf_bytes())
-        return receipt, retry
+        return receipt, backend
 
     def test_rejected_receipt_on_good_image_skips_retry(self) -> None:
-        receipt, retry = self._retry_engine(sharpness=500.0)
+        receipt, backend = self._retry_engine(sharpness=500.0)
         assert receipt.validation is not None
         self.assertEqual(receipt.validation.format_status, "reject")
-        retry.recognize_pages.assert_not_called()
+        backend.unwarp.assert_not_called()
+        backend.recognize_pages.assert_called_once()
 
     def test_poor_image_review_still_retries(self) -> None:
-        receipt, retry = self._retry_engine(sharpness=1.0)
+        receipt, backend = self._retry_engine(sharpness=1.0)
         assert receipt.validation is not None
         self.assertEqual(receipt.validation.format_status, "review")
-        retry.recognize_pages.assert_called_once()
+        first, second = backend.recognize_pages.call_args_list
+        backend.unwarp.assert_called_once_with(*first.args)  # the page as it was read the first time...
+        self.assertEqual(second.args, (["the flattened page"],))  # ...is flattened and read again by the same models
 
     def test_unwarp_retry_failure_adds_warning_without_raw_message(self) -> None:
         receipt, _ = self._retry_engine(
@@ -148,22 +149,20 @@ class TestEngineOffline(unittest.TestCase):
         base: Any = object.__new__(ReceiptOcrEngine)
         base.config = EngineConfig(auto_retry_unwarping=True, normalize_lighting=False)
         base.backend = _FakeBackend()
-        base._unwarp_backend = None
         base.parser = ReceiptParser()
         base.catalog_store = base.receipt_store = base.storage_store = base.normalizer = None
         base._owned_stores = []
-        loads = []
-        with mock.patch("engine.ocr_paddle.PaddleOcrBackend", side_effect=lambda cfg: loads.append(cfg) or _FakeBackend()):
-            catalog, receipts = mock.Mock(), mock.Mock()
-            a = base.scoped(catalog_store=catalog, receipt_store=receipts, storage_store=None)
-            b = base.scoped(catalog_store=None, receipt_store=None, storage_store=None)
-        self.assertEqual(len(loads), 1)  # the unwarp model is loaded once, on the shared engine
+        catalog, receipts = mock.Mock(), mock.Mock()
+        a = base.scoped(catalog_store=catalog, receipt_store=receipts, storage_store=None)
+        b = base.scoped(catalog_store=None, receipt_store=None, storage_store=None)
         self.assertIs(a.backend, base.backend)
-        self.assertIs(a._unwarp_backend, b._unwarp_backend)
+        self.assertIs(b.backend, base.backend)
         self.assertIs(a.receipt_store, receipts)
         self.assertIsNone(base.receipt_store)
-        self.assertIsNotNone(a.normalizer)
+        self.assertFalse(a.normalizer.merchant_only)
         self.assertIsNone(b.normalizer)
+        name_only = base.scoped(catalog_store=catalog, receipt_store=None, storage_store=None, merchant_only=True)
+        self.assertTrue(name_only.normalizer.merchant_only)
         a.close()
         receipts.close.assert_not_called()  # caller-owned stores stay open
 
@@ -183,12 +182,10 @@ class TestEngineOffline(unittest.TestCase):
 
         backend = mock.Mock()
         backend.recognize_pages.side_effect = [pass1_lines, pass2_lines]
-        unwarp = mock.Mock()
 
         eng: Any = object.__new__(ReceiptOcrEngine)
         eng.config = EngineConfig(auto_retry_unwarping=True, normalize_lighting=True)
         eng.backend = backend
-        eng._unwarp_backend = unwarp
         eng.parser = ReceiptParser()
         eng.normalizer = None
         eng.receipt_store = None
@@ -197,7 +194,7 @@ class TestEngineOffline(unittest.TestCase):
             receipt = eng.process(_pdf_bytes())
 
         self.assertEqual(backend.recognize_pages.call_count, 2)
-        unwarp.recognize_pages.assert_not_called()
+        backend.unwarp.assert_not_called()
         self.assertEqual(receipt.approval_number, "00112233")
         assert receipt.validation is not None
         self.assertEqual(receipt.validation.format_status, "pass")
@@ -218,7 +215,6 @@ class TestEngineOffline(unittest.TestCase):
             eng: Any = object.__new__(ReceiptOcrEngine)
             eng.config = EngineConfig(auto_retry_unwarping=False, normalize_lighting=True)
             eng.backend = backend
-            eng._unwarp_backend = None
             eng.parser = ReceiptParser()
             eng.normalizer = None
             eng.receipt_store = None
