@@ -1,9 +1,9 @@
 -- Security baseline (step 2.5): what the per-RPC tests leave implicit.
 --   1. anon cannot run any function in public or private (actually invoked, not only the catalog check), except the one
 --      published on purpose: get_public_settlement(text) (20261224), which is then called by anon and checked on its own
---   2. A signed-in role with no user (auth.uid() null) is refused by every write RPC (34), with arguments that would succeed
+--   2. A signed-in role with no user (auth.uid() null) is refused by every write RPC (37), with arguments that would succeed
 --      for the right officer, and nothing is written. 2b: a year with a requested close refuses the 27 ledger write RPCs
---      (20261223 freeze), and the same calls work again after the request is withdrawn
+--      (20261223 freeze; the invite RPCs have their own freeze rules, officer_invites_test), and the same calls work again after the request is withdrawn
 --   3. audit_log follows the source row: other organizations see none of it (transactions, categories, events), a
 --      draft's history stays the author's until submitted, then the year's officers read all of it (intended)
 --   9. the set helpers behind the RLS policies (20261221) equal the scalar helpers for every user, and the guarded tables
@@ -16,7 +16,9 @@
 --        -f ../migrations/20261215_evidence_storage.sql -f ../migrations/20261216_students_fees.sql \
 --        -f ../migrations/20261217_bank_rows.sql -f ../migrations/20261218_event_fees.sql -f ../migrations/20261219_refund_engine.sql \
 --        -f ../migrations/20261220_pre_step6_hardening.sql -f ../migrations/20261221_rls_initplan_and_indexes.sql \
---        -f ../migrations/20261223_fiscal_year_close_and_handover.sql -f security_baseline_test.sql
+--        -f ../migrations/20261223_fiscal_year_close_and_handover.sql -f ../migrations/20261224_settlement_public_view.sql \
+--        -f ../migrations/20261225_budgets.sql -f ../migrations/20261226_org_scoped_catalog.sql \
+--        -f ../migrations/20261227_officer_invites.sql -f security_baseline_test.sql
 -- Same fixture as evidence_test.sql (dept-a 2026 open: 1 학회장, 2 총무, 3 부학회장; dept-b 2026 open: 4, 5, 7;
 -- 8 has no membership).
 \set ON_ERROR_STOP 1
@@ -169,6 +171,9 @@ create function pg_temp.footprint() returns text language sql security definer a
         (select string_agg(x::text, ',' order by x.seq) from public.public_settlement_snapshots x),
         (select string_agg(x::text, ',' order by x.id) from public.budgets x),
         (select string_agg(x::text, ',' order by x.id) from public.budget_lines x),
+        (select string_agg(x::text, ',' order by x.id) from public.officer_invites x),
+        (select string_agg(x::text, ',' order by x.id) from public.memberships x),
+        (select string_agg(x::text, ',' order by x.user_id) from public.profiles x),
         (select string_agg(x::text, ',' order by x.id) from public.fiscal_years x)))
 $$;
 
@@ -300,6 +305,20 @@ begin
                                                               where o.slug = 'dept-a' and c.name = '식비'), 'planned_amount_krw', 1)));
     reset role;
 end $$;
+-- A pending invite (dept-a 2027 학회장, to user 8) for the cancel and accept calls (made by the 2026 학회장, who may)
+update auth.users set email = 'u8@test.local', email_confirmed_at = now() where id = pg_temp.u(8);
+create temp table invite (id bigint, token text);
+do $$
+declare
+    r jsonb;
+begin
+    perform pg_temp.as_user(1);
+    r := public.create_officer_invite(pg_temp.year_id('dept-a', 2027),
+        (select id from public.org_roles where org_id = (select org_id from public.fiscal_years where id = pg_temp.year_id('dept-a', 2026))
+         and name = '학회장'), 'u8@test.local');
+    reset role;
+    insert into invite values ((r->>'id')::bigint, r->>'token');
+end $$;
 create temp table calls (who int, sql text, refused text);
 insert into calls
 select v.who, v.sql, v.refused
@@ -309,7 +328,10 @@ from (select pg_temp.year_id('dept-a', 2026) as y, pg_temp.cat('dept-a', 'expens
              pg_temp.get('event') as ev, pg_temp.get('participant') as pt, pg_temp.get('fee_deposit') as ed,
              pg_temp.get('refund') as rf, pg_temp.get('extra') as ex, pg_temp.get('closing') as cl,
              pg_temp.year_id('dept-c', 2026) as yc, (select org_id from public.fiscal_years where id = pg_temp.year_id('dept-b', 2026)) as ob,
-             pg_temp.year_id('dept-z', 2026) as zn) k
+             pg_temp.year_id('dept-z', 2026) as zn, (select id from invite) as iv, (select token from invite) as tk,
+             pg_temp.year_id('dept-a', 2027) as yn,
+             (select r.id from public.org_roles r join public.organizations o on o.id = r.org_id
+              where o.slug = 'dept-a' and r.name = '부학회장') as vice) k
 cross join lateral (values
     (2, format('select public.save_draft(null, %s, null, ''expense'', %s, ''2026-03-02'', 1, ''s'')', k.y, k.food),
         '이 연도 장부에 기록할 권한이 없습니다'),
@@ -370,15 +392,19 @@ cross join lateral (values
         '이 공개 결산을 폐기할 권한이 없습니다'),
     -- 20261225: budgets (the reading RPC get_budget_execution writes nothing and is not in this list)
     (2, format('select public.upsert_budget_draft(%s, ''예산'', '''', ''[]'')', k.y), '예산 편성은 총무·학회장·부학회장만 할 수 있습니다'),
-    (1, format('select public.approve_budget(%s)', (select b.id from public.budgets b limit 1)), '예산 승인은 학회장(공석이면 부학회장)만 할 수 있습니다')
+    (1, format('select public.approve_budget(%s)', (select b.id from public.budgets b limit 1)), '예산 승인은 학회장(공석이면 부학회장)만 할 수 있습니다'),
+    -- 20261227: officer invites (preview_officer_invite writes nothing and is not in this list)
+    (1, format('select public.create_officer_invite(%s, %s, ''a@b.co'')', k.yn, k.vice), '이 연도의 임원을 초대할 권한이 없습니다'),
+    (1, format('select public.cancel_officer_invite(%s)', k.iv), '취소할 수 있는 초대가 없습니다'),
+    (8, format('select public.accept_officer_invite(%L, ''이름'')', k.tk), '사용할 수 없는 초대입니다')
 ) v(who, sql, refused);
 do $$
 declare
     c record;
     before text := pg_temp.footprint();
 begin
-    perform pg_temp.check((select count(distinct substring(sql from 'public\.([a-z_]+)\(')) from calls) = 34,
-                          'all 34 write RPCs are called');
+    perform pg_temp.check((select count(distinct substring(sql from 'public\.([a-z_]+)\(')) from calls) = 37,
+                          'all 37 write RPCs are called');
     for c in select * from calls loop
         perform pg_temp.no_session();
         perform pg_temp.fails(c.sql, 'P0001: ' || c.refused);
@@ -404,7 +430,7 @@ begin
     select org_id, id, 0, 0, 0, 0, pg_temp.u(2) from public.fiscal_years where id = pg_temp.year_id('dept-a', 2026)
     returning id into v_close;
     v_frozen := pg_temp.footprint();
-    for c in select * from calls where sql !~ 'fiscal_year' and sql !~ 'settlement_snapshot' loop
+    for c in select * from calls where sql !~ 'fiscal_year' and sql !~ 'settlement_snapshot' and sql !~ 'officer_invite' loop
         perform pg_temp.as_user(c.who);
         perform pg_temp.fails(c.sql, '%');
         reset role;
@@ -537,7 +563,7 @@ do $$
 declare
     f text;
 begin
-    foreach f in array array['my_org_ids', 'my_readable_year_ids', 'my_roster_org_ids'] loop
+    foreach f in array array['my_org_ids', 'my_readable_year_ids', 'my_roster_org_ids', 'my_handover_year_ids'] loop
         reset role;
         set local role anon;
         perform pg_temp.fails(format('select * from private.%I()', f), '42501%');
@@ -547,6 +573,7 @@ begin
         perform pg_temp.check((select count(*) from private.my_org_ids()) = 0, 'no session: my_org_ids is empty');
         perform pg_temp.check((select count(*) from private.my_readable_year_ids()) = 0, 'no session: my_readable_year_ids is empty');
         perform pg_temp.check((select count(*) from private.my_roster_org_ids()) = 0, 'no session: my_roster_org_ids is empty');
+        perform pg_temp.check((select count(*) from private.my_handover_year_ids()) = 0, 'no session: my_handover_year_ids is empty');
     end loop;
     reset role;
 end $$;

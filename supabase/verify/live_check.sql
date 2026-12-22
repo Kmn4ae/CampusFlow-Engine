@@ -14,10 +14,10 @@
 --   같은 뜻인데 표기만 다르면 storage_ok를 그 표기로 고치는 PR을, 뜻이 다르면 정책을 고치는 마이그레이션을 연다.
 --   라이브 보안 확인 완료 = 이 파일 통과, 또는 실패 행이 모두 위 절차로 분류·처리됨.
 --
--- 측정 기준(20261224 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
---   public·private 함수 87개(public 40, private 47), security definer 72개, authenticated 실행 55개, anon 실행 1개(get_public_settlement 하나, anon_ok),
+-- 측정 기준(20261227 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
+--   public·private 함수 101개(public 47, private 54), security definer 83개, authenticated 실행 63개, anon 실행 1개(get_public_settlement 하나, anon_ok),
 --   PUBLIC 실행 0개.
---   숫자는 function_counts 행이 매번 다시 센다. (20261223까지: 82개 = public 37, private 45, definer 68, authenticated 52, anon 0;
+--   숫자는 function_counts 행이 매번 다시 센다. (20261224까지: 87개 = public 40, private 47, definer 72, authenticated 55, anon 1; 20261223까지: 82개 = public 37, private 45, definer 68, authenticated 52, anon 0;
 --   20261215까지: 42·35·30, 라이브 2026-12-13 일치)
 -- 새 함수를 추가하면 같은 PR에서 이 목록 + 실패 경로 테스트 + 변이 테스트를 함께 갱신한다(supabase/SECURITY.md).
 
@@ -31,11 +31,12 @@ with t(name) as (values ('organizations'),('org_roles'),('fiscal_years'),('membe
                         ('event_fees'),('event_participants'),('event_payments'),
                         ('fee_policies'),('student_refunds'),('transaction_evidences'),('fiscal_year_closings'),
                         ('public_settlement_snapshots'),
-                        ('budgets'),('budget_lines')),
+                        ('budgets'),('budget_lines'),
+                        ('officer_invites')),
 -- authenticated가 실행해도 되는 함수 전체 = 호출 계약(인자 이름·기본값·반환형 포함).
--- public: 쓰기 RPC(definer) 34개 + 마감 준비 상태 조회(definer) 1개 + 공개 결산 읽기(definer, anon도 실행) 1개 + 예산 집행 조회(definer) 1개 + 읽기 RPC(invoker) 4개 + 영수증 RPC(invoker) 2개.
--- private: RLS·Storage 정책과 allowed_actions(invoker)가 호출자 권한으로 부르는 헬퍼 15개(Data API 비노출 스키마).
---   그중 `my_*_ids()` 3개는 인자 없는 집합 헬퍼다(RLS가 `col in (select ...)`로 한 번만 평가).
+-- public: 쓰기 RPC(definer) 37개 + 마감 준비 상태 조회(definer) 1개 + 초대 미리보기(definer) 1개 + 공개 결산 읽기(definer, anon도 실행) 1개 + 예산 집행 조회(definer) 1개 + 읽기 RPC(invoker) 4개 + 영수증 RPC(invoker) 2개.
+-- private: RLS·Storage 정책과 allowed_actions(invoker)가 호출자 권한으로 부르는 헬퍼 16개(Data API 비노출 스키마).
+--   그중 `my_*_ids()` 4개는 인자 없는 집합 헬퍼다(RLS가 `col in (select ...)`로 한 번만 평가).
 allow(sig) as (values
   ('private.caller_step(p_tx public.transactions) returns text'),
   ('private.can_read_evidence(p_name text) returns boolean'),
@@ -47,11 +48,13 @@ allow(sig) as (values
   ('private.has_open_revision(p_id bigint) returns boolean'),
   ('private.is_attached_evidence(p_name text) returns boolean'),
   ('private.is_org_member(p_org bigint) returns boolean'),
+  ('private.my_handover_year_ids() returns SETOF bigint'),
   ('private.my_org_ids() returns SETOF bigint'),
   ('private.my_readable_year_ids() returns SETOF bigint'),
   ('private.my_roster_org_ids() returns SETOF bigint'),
   ('private.shares_org_with(p_user uuid) returns boolean'),
   ('private.sign_outcome(p_tx public.transactions, p_step text) returns text'),
+  ('public.accept_officer_invite(p_token text, p_full_name text) returns jsonb'),
   ('public.add_event_participants(p_event_id bigint, p_rows jsonb) returns integer'),
   ('public.add_transaction_evidence(p_transaction_id bigint, p_path text, p_hash text, p_label text DEFAULT ''''::text) returns bigint'),
   ('public.allowed_actions(p_id bigint) returns text[]'),
@@ -59,10 +62,12 @@ allow(sig) as (values
   ('public.approve_fiscal_year_close(p_closing_id bigint) returns void'),
   ('public.attach_evidence(p_id bigint, p_path text, p_hash text, p_fingerprint text, p_total bigint, p_allow_duplicate boolean DEFAULT false) returns boolean'),
   ('public.cancel_fiscal_year_close(p_closing_id bigint) returns void'),
+  ('public.cancel_officer_invite(p_invite_id bigint) returns void'),
   ('public.cancel_request(p_id bigint) returns void'),
   ('public.cancel_transaction(p_id bigint) returns void'),
   ('public.check_fiscal_year_close_readiness(p_year bigint) returns jsonb'),
   ('public.clear_duplicate(p_id bigint, p_expected_updated_at timestamp with time zone) returns void'),
+  ('public.create_officer_invite(p_year bigint, p_role_id bigint, p_target_email text) returns jsonb'),
   ('public.get_budget_execution(p_year bigint) returns jsonb'),
   ('public.get_public_settlement(p_share_slug text) returns jsonb'),
   ('public.import_bank_rows(p_org bigint, p_rows jsonb, p_allow_gap boolean DEFAULT false) returns jsonb'),
@@ -72,6 +77,7 @@ allow(sig) as (values
   ('public.my_request_inbox(p_fiscal_year_id bigint) returns SETOF public.change_requests'),
   ('public.open_next_fiscal_year(p_next_year_id bigint) returns bigint'),
   ('public.prepare_next_fiscal_year(p_org bigint) returns bigint'),
+  ('public.preview_officer_invite(p_token text) returns jsonb'),
   ('public.publish_settlement_snapshot(p_fiscal_year_id bigint, p_starts_on date, p_ends_on date, p_title text, p_expires_at timestamp with time zone DEFAULT NULL::timestamp with time zone) returns jsonb'),
   ('public.reject_request(p_id bigint, p_reason text, p_expected_updated_at timestamp with time zone) returns void'),
   ('public.reject_transaction(p_id bigint, p_reason text, p_expected_updated_at timestamp with time zone) returns void'),

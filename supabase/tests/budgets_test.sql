@@ -357,11 +357,13 @@ begin
     perform pg_temp.fails(format('select public.upsert_budget_draft(%s, ''t'', '''', %L)', yd, format('[{"category_id": %s, "event_id": "%s", "planned_amount_krw": 1}]', pg_temp.cat('dept-d', '식비'), pg_temp.ev('dept-d', 2026, 'MT'))), 'P0001:%1번: 행사 번호%');
     -- a member who stepped down (revoked) may not edit, though the role flag is still on the role
     reset role;
+    perform pg_temp.check(pg_temp.footprint() = v_before, 'refused calls so far leave everything as it was');
     update public.memberships set status = 'revoked', revoked_at = now(), revoked_reason = 'test'
     where fiscal_year_id = yd and user_id = pg_temp.u(9);
     perform pg_temp.fails_as(9, format('select public.upsert_budget_draft(%s, ''t'', '''', ''[]'')', yd), 'P0001:%총무·학회장·부학회장만%');
     update public.memberships set status = 'active', revoked_at = null, revoked_reason = ''
     where fiscal_year_id = yd and user_id = pg_temp.u(9);
+    v_before := pg_temp.footprint(); -- the two direct membership changes are logged themselves (20261227)
     perform pg_temp.as_user(2);
     perform pg_temp.fails(format('select public.upsert_budget_draft(%s, ''t'', '''', %L)', yd, format('[{"category_id": %s, "event_id": 1.5, "planned_amount_krw": 1}]', pg_temp.cat('dept-d', '식비'))), 'P0001:%1번: 행사 번호%');
     perform pg_temp.fails(format('select public.upsert_budget_draft(%s, ''t'', '''', %L)', yd, format('[{"category_id": %s}]', pg_temp.cat('dept-d', '식비'))), 'P0001:%1번: 금액은 0 이상의 정수%');
