@@ -3,11 +3,11 @@
 장부 DB의 권한 경계와, 그 경계를 지키는 테스트를 한곳에 정리한다. 새 RPC나 정책을 추가하는 PR은 이 문서, `verify/live_check.sql`의 허용 목록, 실패 경로 테스트, 변이 테스트를 함께 갱신한다.
 
 ## 원칙
-- **쓰기는 security definer RPC 41개와 승인된 변경 요청으로만 한다.** 업무 테이블에는 쓰기 grant도 쓰기 정책도 없다. 직접 쓰기는 42501로 막힌다(`ledger_approval §3·§9`, `change_requests §9`, `evidence §9`, `students_fees §7`, `bank_rows §4`, `event_fees §3·§8`, `refund_engine §9`, `fiscal_year_close §1`, `public_settlement §1`, `budgets §1`, `officer_invites §2`, `membership_governance §1`). 예외는 영수증 2개 표(소유자 RLS)와 카탈로그 3개 표(조직 RLS, 아래 "카탈로그 조직 격리")뿐이다.
-- **읽기는 RLS SELECT 정책이 정한다.** 업무 테이블 29개에 SELECT 정책이 하나씩 있고, 정책은 `private` 헬퍼만 부른다(42P17 방지).
+- **쓰기는 security definer RPC 42개와 승인된 변경 요청으로만 한다.** 업무 테이블에는 쓰기 grant도 쓰기 정책도 없다. 직접 쓰기는 42501로 막힌다(`ledger_approval §3·§9`, `change_requests §9`, `evidence §9`, `students_fees §7`, `bank_rows §4`, `event_fees §3·§8`, `refund_engine §9`, `fiscal_year_close §1`, `public_settlement §1`, `budgets §1`, `officer_invites §2`, `membership_governance §1`, `handover_acknowledgements §1`). 예외는 영수증 2개 표(소유자 RLS)와 카탈로그 3개 표(조직 RLS, 아래 "카탈로그 조직 격리")뿐이다.
+- **읽기는 RLS SELECT 정책이 정한다.** 업무 테이블 30개에 SELECT 정책이 하나씩 있고, 정책은 `private` 헬퍼만 부른다(42P17 방지).
 - **anon이 실행할 수 있는 함수는 `get_public_settlement(p_share_slug text)` 하나뿐이다.** 나머지 public·private 전체는 막혀 있다(`security_baseline §1`: 나머지는 42501, 이 하나는 호출해 NULL을 확인하고 anon 실행 가능 함수가 정확히 1개임을 센다, `live_check`의 `anon_execute_none` + `anon_ok` 예외 목록). 이유와 범위는 아래 "공개 결산" 절.
-- **로그인했지만 사용자가 없는 세션**(`auth.uid()` = null)은 41개 RPC 모두에서 첫 가드에 막히고, 아무것도 쓰지 않는다(`security_baseline §2`).
-- Security Advisor `authenticated_security_definer_function_executable`(0029)에 나올 것으로 예상하는 45건(라이브 적용 전 계산)은 아래 표의 의도된 RPC(쓰기 41개 + 초대 미리보기 1개 + 마감 준비 상태 조회 1개 + 공개 결산 읽기 1개 + 예산 집행 조회 1개)다. 공개 결산 읽기는 anon 쪽 경고(0028 `anon_security_definer_function_executable`)에도 1건 나온다. 의도된 예외다. 권한을 회수하지 않는다.
+- **로그인했지만 사용자가 없는 세션**(`auth.uid()` = null)은 42개 RPC 모두에서 첫 가드에 막히고, 아무것도 쓰지 않는다(`security_baseline §2`).
+- Security Advisor `authenticated_security_definer_function_executable`(0029)에 나올 것으로 예상하는 46건(라이브 적용 전 계산)은 아래 표의 의도된 RPC(쓰기 42개 + 초대 미리보기 1개 + 마감 준비 상태 조회 1개 + 공개 결산 읽기 1개 + 예산 집행 조회 1개)다. 공개 결산 읽기는 anon 쪽 경고(0028 `anon_security_definer_function_executable`)에도 1건 나온다. 의도된 예외다. 권한을 회수하지 않는다.
 - `private` 스키마는 Data API에 노출하지 않는다. 그래도 정책과 `allowed_actions`가 호출자 권한으로 부르기 때문에 authenticated에 USAGE와 EXECUTE가 필요하다. 이렇게 열어 둔 헬퍼 16개는 아래 목록에 있다.
 
 ## 확인 방법
@@ -15,7 +15,7 @@
 - 로컬: `supabase/tests/*_test.sql`을 임시 클러스터에서 돌린다(Engine CLAUDE.md의 "SQL 테스트" 참고). 각 파일이 `all checks passed`로 끝나면 통과다.
 - 아래 표의 "테스트" 칸은 `파일 §절: 기대 오류`를 뜻한다. 파일 이름에서 `_test.sql`은 뺐다.
 
-## 쓰기 RPC 41개 (security definer)
+## 쓰기 RPC 42개 (security definer)
 모든 RPC에 공통으로 적용되는 검사가 두 가지 있다.
 - 세션 없는 호출 거부: `security_baseline §2`. 같은 인자를 맞는 임원이 넣으면 성공하는 것까지 대조한다.
 - anon 거부(42501): `security_baseline §1`.
@@ -108,6 +108,7 @@
 | `request_membership_removal` (7-2) | 로그인, 대상과 **같은 연도의 활성 임원**(없는 id도 같은 오류), 대상은 활성이고 본인이 아님, 연도 `open`·`pending`, 동결 없음, 그 연도의 활성 임원이 **사람 수로 3명 이상**(겸직은 한 명), 사유 1~500자, 같은 멤버십에 진행 중인 요청 없음 | membership_governance §3·§6: 이 연도의 임원만 / 본인의 해임은 / 이미 물러난 / 3명 이상일 때만 / 사유는 / 이미 진행 중인 |
 | `cancel_membership_removal` (7-2) | 로그인, 그 연도의 활성 임원이면서 **요청자 본인**. 요청자가 더는 임원이 아닐 때만(운영자가 회수한 경우) 대상자를 뺀 다른 임원도 가능. **대상자는 항상 불가.** 없는 id와 권한 없음은 같은 오류. 진행 중인 것만. 아무의 자리도 바꾸지 않으므로 동결 중에도, 마감된 연도에서도 가능 | membership_governance §4·§6: 철회할 수 있는 해임 요청이 없습니다 / 진행 중인 해임 요청만 철회 |
 | `approve_membership_removal` (7-2) | 로그인, 같은 연도의 활성 임원이면서 요청자도 대상자도 아닌 사람, 연도 `open`·`pending`, 동결 없음, 진행 중인 요청, **요청자가 지금도 그 연도 임원**, 대상 멤버십이 아직 활성. 연도 행 잠금 뒤 모두 다시 확인하고, 한 트랜잭션에서 요청 승인과 멤버십 회수를 함께 한다 | membership_governance §5·§6: 이 연도의 임원만 / 요청한 사람과 대상자가 아닌 / 진행 중인 해임 요청만 승인 / 요청한 사람이 물러나 / 이미 물러난. 동시 실행: concurrency §4 |
+| `acknowledge_handover` (7-3) | 로그인, 마감 기록의 연도 **바로 다음 연도의 활성 임원**(없는 id·다음 연도 없음·다른 조직·직전 연도만의 임원·물러난 임원은 같은 오류), 다음 연도 `pending`·`open`, 마감 기록이 `closed`, 메모 300자 이하(빈 값 허용), 아직 확인하지 않음. 다음 연도 행 잠금 앞뒤에서 임원인지 확인. 동결 중에도 가능 | handover_acknowledgements §3·§4: 다음 연도의 임원만 / 이미 마감된 연도 / 마감이 확정된 연도만 / 300자까지 / 이미 인계를 확인. 동시 실행: concurrency §5 |
 
 **굵게** 표시한 칸은 이 기준선 작업(2.5계단)에서 처음 테스트한 경계다. 3계단 RPC(`import_roster`·`update_student`·`set_payment_links`)와 추가 조건은 처음부터 `students_fees_test`와 변이 테스트를 함께 둔다. 각 조건을 지운 변이를 넣었을 때 기존 테스트는 모두 통과했고, `security_baseline_test`만 실패했다(아래 "변이 기록").
 
@@ -202,6 +203,15 @@
 - **사유는 지워지지 않는다**: `membership_removals.reason`, `memberships.revoked_reason`, 감사 로그에 남고 이후 연도 임원도 읽는다. 화면에서 민감한 개인정보를 적지 않도록 안내해야 한다.
 - 알려진 한계: 해임 요청에는 만료가 없다. 총무가 대상자면 마감을 요청해 승인을 미룰 수 있다(학회장 자리가 마감 요청을 철회하면 풀린다). 준비 중 연도의 유일한 임원도 사직할 수 없다(직전 연도 학회장이 다른 임원을 먼저 초대해야 한다). 초대 관리자가 해임된 사람을 같은 연도에 다시 초대하는 것은 막지 않으며, 해임 전에 그 사람 앞으로 만든 초대도 만료 전이면 유효하다(필요하면 취소한다).
 
+## 인수인계 확인 (7-3, `20261230_handover_acknowledgements.sql`)
+- **막지 않는 확인이다**: 차기 연도 임원이 마감된 직전 연도를 넘겨받았다고 한 번 남긴다. `open_next_fiscal_year`를 비롯해 어떤 함수도 이 기록을 보지 않는다: `handover_acknowledgements §5`.
+- **사람 단위, 한 번**: 마감 기록과 사람마다 한 줄이다(`unique (closing_id, user_id)`). 겸직이어도 한 번이고, 두 연도에 걸쳐 연임한 사람도 확인한다. 고치거나 지울 수 없고, 물러난 뒤에도 남는다: `§1·§4`.
+- **동결 중에도 된다**(2026-12-23 결정): 장부도 자리도 바꾸지 않는다. 차기 연도가 마감되면 그때부터 거부한다. 차기 연도 행을 `for no key update`로 잠근 뒤 자격과 연도 상태를 다시 보므로, 사직·해임·마감과 겹치면 먼저 끝난 쪽을 따른다: `§3·§5`, `concurrency §5`.
+- **읽기**: 마감된 연도와 그 이후 연도의 임원. 정책의 두 조건 중 뒤쪽(차기 연도)은 앞쪽에 포함된다(차기 연도를 읽는 사람은 그 앞 연도도 읽는다): `§6`.
+- **이름만 열린다**: `private.shares_org_with`가 "내가 읽는 연도의 인계를 확인한 사람"의 이름을 더한다. 직전 연도 임원에게 차기 연도의 `memberships`·`fiscal_years`는 여전히 보이지 않으므로, 확인한 사람의 역할과 아직 확인하지 않은 사람 수는 알 수 없다: `§6`.
+- 메모는 지워지지 않고 이후 연도 임원도 읽는다(감사 로그 포함). 화면에서 민감한 개인정보를 적지 않도록 안내해야 한다.
+- 알려진 한계: 앱의 마감 기록 없이 운영자가 닫은 연도는 확인할 수 없다.
+
 ## 연도 마감과 동결 (6-1)
 - `fiscal_year_closings`(요청 이력)는 `my_readable_year_ids()` 정책 하나로만 읽고(그 연도 또는 이후 연도 임원), 쓰기 grant가 없다. 요청은 삭제할 수 없고(`forbid_change`), 결정된 요청(`closed`·`cancelled`)과 요청의 내용(잔액·경고 스냅샷)은 트리거가 바꾸지 못하게 한다. 연도당 `requested`·`closed` 요청은 부분 고유 인덱스로 하나, 승인자는 요청자와 다른 사람이어야 한다(CHECK): `fiscal_year_close §1·§6·§7`.
 - **동결은 `can_write_year`의 조건 하나다.** 거래·증빙·변경 요청·항목 순서·명단·학생 수정·은행 가져오기와 연결·행사 참가자 쓰기 RPC가 모두 이 함수로 끝나므로(직접 또는 `lock_*` 경유) 한 곳에서 막힌다. 연도 상태 값은 새로 만들지 않았다(`closing`을 넣으면 명단 읽기 정책·open 하나만 허용하는 인덱스·`y.status = 'open'` 검사가 깨진다). 27개 쓰기 RPC(28개 호출)가 모두 동결 중 거부되고 철회 뒤 같은 호출이 성공하는 것을 `security_baseline §2b`가 확인한다. 거부는 이유를 말한다: 장부·명단·은행·참가자 쓰기는 권한 오류를 내기 직전에 `private.refuse_if_frozen(연도)`를 불러 "마감 요청 중에는 장부를 바꿀 수 없습니다"로, 예산 RPC 2개는 자기 문구로 답한다. 임원 초대(7-1)와 사직·해임(7-2)은 장부 쓰기가 아니라서 이 함수 대신 각자 마감 요청을 확인한다. 이 이유는 그 연도의 활성 임원에게만 알린다. 다른 조직·차기 임원·회수된 임원은 평소와 같은 거부를 받아 남의 마감 여부를 알 수 없다(같은 §2b).
@@ -260,13 +270,15 @@
 
 7-2 PR(임원 사직·해임)의 변이 155개 중 153개를 `membership_governance`·`concurrency`·`budgets`·`security_baseline`·`officer_invites`·`live_check`가 잡았다(처음 6개가 살아남아 테스트 4건을 보강: 기록의 `id` 변경, 마감된 연도의 초대 관리자, 다른 연도 임원까지 세는 3명, 이후 연도 기록을 앞 연도 임원이 읽는 정책). 남은 2개는 결과가 같다: `cancel_membership_removal`의 연도 잠금(갱신 문장의 행 잠금과 상태 조건이 같은 결과를 냄)과 `approve_membership_removal`의 행 잠금(연도 잠금이 이미 직렬화함). 대상: 전이 가드(열마다), 초대 관리자의 해임자 제외, 연도 잠금 앞뒤 확인·동결·연도 상태, 함께 닫히는 요청, 사직·요청·철회·승인의 조건마다, 마감 요청과 예산 편성의 잠금 뒤 자리 확인, CHECK·외래 키·부분 고유 인덱스, 트리거, 정책, grant, `search_path`, 감사 분기.
 
+7-3 PR(인수인계 확인)의 변이 68개 중 66개를 `handover_acknowledgements`·`concurrency`·`officer_invites`·`live_check`가 잡았다(처음에는 "바로 다음 연도" 대신 이후 연도 아무거나 받는 변이가 살아남아, 중간 연도가 비어 있는 조직을 테스트에 넣었다). 남은 2개는 결과가 같다: 연도 잠금을 더 센 `for update`로 바꾼 것과, 읽기 정책에서 차기 연도 조건을 뺀 것(직전 연도 조건에 포함됨). 대상: 잠금 앞뒤 확인, 연도·마감 상태, 다음 연도 찾기, 메모, 중복, 이름 헬퍼, 트리거, 정책, grant, 제약, 감사 분기.
+
 `live_check.sql` 변이(로컬, 모두 해당 행이 false): anon 권한 부여, PUBLIC 권한 부여, ACL NULL인 새 함수, 기본 권한으로 생긴 새 public 함수, definer의 search_path 변경·제거, authenticated 권한 회수, 오버로드 추가, 인자 기본값 변경, 테이블 권한 PUBLIC 경유 부여(TRUNCATE)·뷰 anon 조회, 열 하나만 anon 조회 부여, Storage 정책 식 NULL·조건 부정 뒤집기·대상 역할에 anon 추가, 목록 밖 Storage 정책 추가, 한 표의 정책을 지우고 다른 표에 정책 추가, 업무 테이블에 쓰기 정책 추가, authenticated의 SELECT 회수, storage.objects RLS 끄기, 학생회비 항목 숨김·표시 해제. 확장 함수는 `ext=<이름>`으로 분류되어 나온다.
 
 ## 새 RPC를 추가할 때
 1. 행을 읽는 헬퍼(`lock_*`)나 `can_write_year`를 먼저 부르고, `revoke all ... from public, anon` 뒤 `grant execute ... to authenticated`를 둔다. definer는 `set search_path = ''`. 장부 쓰기라면 `can_write_year`가 거부했을 때 권한 오류를 내기 직전에 `private.refuse_if_frozen(연도)`를 부른다(`lock_*`는 이미 부른다).
 2. `verify/live_check.sql`의 `allow` 목록에 호출 계약 문자열을 넣는다.
 3. 조건마다 실패 경로 테스트를 쓰고, 그 조건을 지운 변이가 테스트를 실패시키는지 확인한다.
-4. `security_baseline §2`의 세션 없는 호출 표에 추가한다(지금 41개, 검사 개수 갱신).
+4. `security_baseline §2`의 세션 없는 호출 표에 추가한다(지금 42개, 검사 개수 갱신).
 5. 이 문서의 표를 갱신한다.
 
 ## 새 테이블을 추가할 때
