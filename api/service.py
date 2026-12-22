@@ -1,9 +1,8 @@
-"""Per-request wiring for the receipt API: user-scoped Supabase stores and upload/OCR helpers."""
+"""Per-request wiring for the receipt API: the caller's catalog store and upload/OCR helpers."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
 from io import BytesIO
 
 import pypdfium2 as pdfium
@@ -16,7 +15,7 @@ from api.auth import CurrentUser, get_current_user
 from engine.config import EngineConfig
 from engine.converter import to_jpeg_bytes  # importing it also registers the HEIC reader for Image.open
 from engine.schemas import ReceiptData
-from engine.supabase_store import SupabaseCatalogStore, SupabaseReceiptStore, SupabaseStorageStore
+from engine.supabase_store import SupabaseCatalogStore
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_JSON_BYTES = 64 * 1024  # max_body_size of every JSON route: FastAPI reads the body into memory before it checks the token
@@ -26,31 +25,14 @@ MAX_PARALLEL_JPEG = 2  # a 25 MP photo peaks at ~100-200 MB to convert (HEIC ~34
 _PDF_SCALE = EngineConfig().pdf_dpi / 72  # EngineConfig is slots=True: the default only exists on an instance
 
 
-@dataclass
-class UserStores:
-    """Stores acting with the caller's own JWT (RLS applies)."""
-
-    catalog_read: SupabaseCatalogStore
-    receipts: SupabaseReceiptStore
-    storage: SupabaseStorageStore
-
-    def close(self) -> None:
-        for store in (self.catalog_read, self.receipts, self.storage):
-            store.close()
-
-
-def get_user_stores(request: Request, user: CurrentUser = Depends(get_current_user)) -> Iterator[UserStores]:
+def get_catalog(request: Request, user: CurrentUser = Depends(get_current_user)) -> Iterator[SupabaseCatalogStore]:
+    """The catalog as the caller may read it (their own JWT, RLS applies)."""
     s = request.app.state.settings
-    token = user.access_token
-    stores = UserStores(
-        catalog_read=SupabaseCatalogStore(s.supabase_url, s.publishable_key, access_token=token),
-        receipts=SupabaseReceiptStore(s.supabase_url, s.publishable_key, access_token=token),
-        storage=SupabaseStorageStore(s.supabase_url, s.publishable_key, access_token=token),
-    )
+    catalog = SupabaseCatalogStore(s.supabase_url, s.publishable_key, access_token=user.access_token)
     try:
-        yield stores
+        yield catalog
     finally:
-        stores.close()
+        catalog.close()
 
 
 def _is_pdf(data: bytes) -> bool:
@@ -109,20 +91,21 @@ async def check_receipt_bytes(request: Request, data: bytes) -> None:
         check_image_bytes(data)  # header read only: cheap, no lock
 
 
-async def run_ocr(request: Request, stores: UserStores, data: bytes, user_id: str) -> ReceiptData:
-    """OCR in a worker thread; the shared OCR models allow one ocr_pass() at a time. The catalog and duplicate
-    lookups after it are network calls: they run once the lock is released, so they never hold up another OCR."""
+async def run_ocr(request: Request, catalog: SupabaseCatalogStore, data: bytes) -> ReceiptData:
+    """OCR in a worker thread; the shared OCR models allow one ocr_pass() at a time. The catalog lookups after it are
+    network calls: they run once the lock is released, so they never hold up another OCR. Only the store name is looked
+    up: the form shows no items, and the ledger checks for duplicates itself (attach_evidence)."""
 
     def _ocr():
         engine = request.app.state.engine.scoped(
-            catalog_store=stores.catalog_read, receipt_store=stores.receipts, storage_store=None
+            catalog_store=catalog, receipt_store=None, storage_store=None, merchant_only=True
         )
         return engine, engine.ocr_pass(data)
 
     # asyncio.Lock: waiting requests queue on the event loop instead of each pinning a worker thread
     async with request.app.state.ocr_lock:
         engine, found = await run_in_threadpool(_ocr)
-    return await run_in_threadpool(engine.postprocess, found, user_id=user_id)
+    return await run_in_threadpool(engine.postprocess, found)
 
 
 async def jpeg_of(request: Request, data: bytes) -> bytes:

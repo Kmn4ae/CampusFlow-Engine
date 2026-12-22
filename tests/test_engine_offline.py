@@ -159,8 +159,10 @@ class TestEngineOffline(unittest.TestCase):
         self.assertIs(b.backend, base.backend)
         self.assertIs(a.receipt_store, receipts)
         self.assertIsNone(base.receipt_store)
-        self.assertIsNotNone(a.normalizer)
+        self.assertFalse(a.normalizer.merchant_only)
         self.assertIsNone(b.normalizer)
+        name_only = base.scoped(catalog_store=catalog, receipt_store=None, storage_store=None, merchant_only=True)
+        self.assertTrue(name_only.normalizer.merchant_only)
         a.close()
         receipts.close.assert_not_called()  # caller-owned stores stay open
 

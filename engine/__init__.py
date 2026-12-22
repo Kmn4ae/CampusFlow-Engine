@@ -181,16 +181,20 @@ class ReceiptOcrEngine:
         catalog_store: CatalogStore | None,
         receipt_store: SupabaseReceiptStore | None,
         storage_store: SupabaseStorageStore | None,
+        merchant_only: bool = False,
     ) -> "ReceiptOcrEngine":
         """This engine's OCR models with other stores (e.g. one user's per API request), without reloading.
 
         The caller owns and closes the stores. With no catalog_store the clone neither normalizes nor
-        learns the catalog. OCR models are shared: callers must not run two clones' process() at once.
+        learns the catalog; merchant_only looks up the store name and leaves the items as read.
+        OCR models are shared: callers must not run two clones' process() at once.
         """
         clone = copy(self)
         clone.catalog_store, clone.receipt_store, clone.storage_store = catalog_store, receipt_store, storage_store
         clone._owned_stores = []
-        clone.normalizer = ReceiptNormalizer(catalog_store) if catalog_store is not None else None
+        clone.normalizer = (
+            ReceiptNormalizer(catalog_store, merchant_only=merchant_only) if catalog_store is not None else None
+        )
         return clone
 
     def __enter__(self) -> "ReceiptOcrEngine":

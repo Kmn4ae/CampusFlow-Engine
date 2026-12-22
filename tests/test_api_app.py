@@ -25,11 +25,11 @@ class TestApiApp(unittest.TestCase):
                 self.assertEqual(client.get("/health").json(), {"status": "ok"})
                 self.assertTrue(asyncio.iscoroutinefunction(app_module.health))  # a sync route would take a worker thread
                 pre = client.options(
-                    "/api/v1/receipts",
-                    headers={"Origin": "https://app.example", "Access-Control-Request-Method": "GET"},
+                    "/api/v1/receipts/ocr",
+                    headers={"Origin": "https://app.example", "Access-Control-Request-Method": "POST"},
                 )
                 self.assertEqual(pre.headers.get("access-control-allow-origin"), "https://app.example")
-                self.assertEqual(client.get("/api/v1/receipts").status_code, 401)  # no token
+                self.assertEqual(client.post("/api/v1/receipts/ocr").status_code, 401)  # no token
                 engine = app_module.app.state.engine
                 http = app_module.app.state.http
                 self.assertIsInstance(http, httpx.AsyncClient)

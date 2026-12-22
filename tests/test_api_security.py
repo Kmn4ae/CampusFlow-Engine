@@ -58,9 +58,9 @@ class TestSecurityHeaders(unittest.TestCase):
 
     def test_every_kind_of_response_carries_the_three_headers(self) -> None:
         self.assertHardened(self.client.get("/health"))  # 200
-        self.assertHardened(self.client.get("/api/v1/receipts"))  # 401 from a dependency
+        self.assertHardened(self.client.post("/api/v1/receipts/ocr"))  # 401 from a dependency
         self.assertHardened(self.client.get("/nope"))  # 404 from the router
-        self.assertHardened(self.client.post("/api/v1/receipts/export-excel", json={}))  # refused before the route runs
+        self.assertHardened(self.client.post("/api/v1/settlement/export-excel", json={}))  # refused before the route runs
 
     def test_an_unhandled_error_page_carries_them_too(self) -> None:
         import api.app
@@ -76,7 +76,7 @@ class TestSecurityHeaders(unittest.TestCase):
         self.assertHardened(response)
 
     def test_the_headers_also_reach_cors_preflight_answers(self) -> None:
-        pre = self.client.options("/api/v1/receipts", headers={"Origin": ORIGIN, "Access-Control-Request-Method": "GET"})
+        pre = self.client.options("/api/v1/receipts/ocr", headers={"Origin": ORIGIN, "Access-Control-Request-Method": "POST"})
         self.assertEqual(pre.status_code, 200)
         self.assertHardened(pre)
 
@@ -155,26 +155,26 @@ class TestCors(unittest.TestCase):
 
     def preflight(self, method: str, headers: str = "Authorization"):
         return self.client.options(
-            "/api/v1/receipts/1",
+            "/api/v1/receipts/ocr",
             headers={"Origin": ORIGIN, "Access-Control-Request-Method": method, "Access-Control-Request-Headers": headers},
         )
 
     def test_the_listed_methods_pass_preflight(self) -> None:
-        for method in ("GET", "POST", "DELETE", "OPTIONS"):
+        for method in ("GET", "POST", "OPTIONS"):
             with self.subTest(method):
                 r = self.preflight(method)
                 self.assertEqual((r.status_code, r.headers["access-control-allow-origin"]), (200, ORIGIN))
 
-    def test_put_patch_and_head_are_refused_at_preflight(self) -> None:
-        for method in ("PUT", "PATCH", "HEAD"):
+    def test_methods_no_route_uses_are_refused_at_preflight(self) -> None:
+        for method in ("PUT", "PATCH", "DELETE", "HEAD"):
             with self.subTest(method):
                 r = self.preflight(method)
                 self.assertEqual((r.status_code, r.text), (400, "Disallowed CORS method"))
                 self.assertNotIn(method, r.headers["access-control-allow-methods"])  # what a browser checks before it sends the real request
 
-    def test_the_advertised_methods_are_exactly_the_four(self) -> None:
+    def test_the_advertised_methods_are_exactly_the_three(self) -> None:
         allowed = set(self.preflight("GET").headers["access-control-allow-methods"].replace(" ", "").split(","))
-        self.assertEqual(allowed, {"GET", "POST", "DELETE", "OPTIONS"})
+        self.assertEqual(allowed, {"GET", "POST", "OPTIONS"})
 
     def test_an_unlisted_origin_and_header_are_still_refused(self) -> None:
         self.assertNotIn("access-control-allow-origin", self.client.options("/health", headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET"}).headers)
