@@ -143,6 +143,7 @@ class ReceiptOcrEngine:
         if self.catalog_store is None and self.config.enable_normalizer:
             creds = get_supabase_credentials()
             if creds is not None:
+                # No org_id: desktop and batch runs read the global seeds and teach the catalog nothing
                 self.catalog_store = SupabaseCatalogStore(creds[0], creds[1])
                 self._owned_stores.append(self.catalog_store)
                 if self.receipt_store is None:
@@ -398,7 +399,7 @@ class ReceiptOcrEngine:
     ) -> SaveReceiptResult | None:
         """Store human-verified receipt into catalog/aliases and Supabase DB/Storage.
 
-        save_receipt=False learns catalog/alias corrections only (e.g. a rejected receipt format).
+        save_receipt=False learns catalog/alias corrections only.
         """
         will_store = save_receipt and self.receipt_store is not None
         should_upload = (

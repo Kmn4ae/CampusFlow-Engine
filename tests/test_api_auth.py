@@ -17,7 +17,7 @@ from api.auth import ApiSettings, CurrentUser, get_current_user, new_http_client
 from api.schemas import ReceiptIn, ReceiptOut, receipt_from_row, receipt_to_out
 from engine.supabase_store import SupabaseReceiptStore, SupabaseStorageStore, get_supabase_publishable_key
 
-_SETTINGS = ApiSettings("https://proj.supabase.co", "sb_publishable_x", "sb_secret_y")
+_SETTINGS = ApiSettings("https://proj.supabase.co", "sb_publishable_x")
 
 
 def _app(handler: Any) -> tuple[TestClient, list[httpx.Request]]:
@@ -132,9 +132,13 @@ class ApiSettingsTests(unittest.TestCase):
         env = {"SUPABASE_URL": "https://p.supabase.co/", "SUPABASE_PUBLISHABLE_KEY": "pub", "SUPABASE_SERVICE_ROLE_KEY": "svc", "OCR_TOKEN_SECRET": "s" * 32}
         with mock.patch.dict("os.environ", env, clear=True):
             s = ApiSettings.from_env("/nonexistent/.env")
-            self.assertEqual((s.supabase_url, s.publishable_key, s.secret_key), ("https://p.supabase.co", "pub", "svc"))
+            self.assertEqual((s.supabase_url, s.publishable_key), ("https://p.supabase.co", "pub"))
+            self.assertNotIn("svc", repr(s))  # the API never reads the secret key
             self.assertEqual((s.ocr_token_secret, s.ocr_token_enforce, s.rate_limit_enabled), ("s" * 32, True, True))
+            self.assertIs(s.catalog_learn_enabled, True)
             self.assertEqual(get_supabase_publishable_key("/nonexistent/.env"), ("https://p.supabase.co", "pub"))
+        with mock.patch.dict("os.environ", {**env, "CATALOG_LEARN_ENABLED": "false"}, clear=True):
+            self.assertIs(ApiSettings.from_env("/nonexistent/.env").catalog_learn_enabled, False)
         with mock.patch.dict("os.environ", {"SUPABASE_URL": "https://p.supabase.co", "OCR_TOKEN_SECRET": "s" * 32}, clear=True):
             with self.assertRaises(RuntimeError):
                 ApiSettings.from_env("/nonexistent/.env")

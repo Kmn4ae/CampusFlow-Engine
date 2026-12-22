@@ -27,6 +27,22 @@ _AMPM_RE = re.compile(r"(오전|오후|\bAM\b|\bPM\b)", re.IGNORECASE)
 _BACKFILL_PAGE_SIZE = 1000
 
 
+# Only one org and the null of the global seeds can come back, so this puts the org's rows first
+_ORG_FIRST = "org_id.asc.nullslast,confirm_count.desc,updated_at.desc"
+
+
+def _merge(rows: list[dict[str, Any]], *key: str) -> list[dict[str, Any]]:
+    """One row per key from rows that have the org's first: its values win, and the confirmations of an org row and
+    its global seed are added up. A price the org never read is taken from the seed."""
+    merged: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for row in rows:
+        first = merged.setdefault(tuple(row.get(c) for c in key), dict(row, confirm_count=0))
+        first["confirm_count"] += int(row.get("confirm_count", 1))
+        if first.get("unit_price") is None:
+            first["unit_price"] = row.get("unit_price")
+    return list(merged.values())
+
+
 def _is_conflict(exc: Exception) -> bool:
     return getattr(getattr(exc, "response", None), "status_code", None) == 409
 
@@ -272,15 +288,29 @@ class _PostgrestBase:
 
 
 class SupabaseCatalogStore(_PostgrestBase):
-    """Supabase-backed CatalogStore implementation (implements engine.catalog.CatalogStore)."""
+    """Supabase-backed CatalogStore implementation (implements engine.catalog.CatalogStore).
+
+    Rows with org_id null are the global seeds; they are only ever read. With org_id set, that organization's rows are
+    read on top of the seeds (and win over them) and are the only rows written; without it nothing is written."""
+
+    def __init__(self, url: str, api_key: str, *, org_id: int | None = None, **kwargs: Any) -> None:
+        super().__init__(url, api_key, **kwargs)
+        self.org_id = org_id
+
+    def _visible(self) -> dict[str, str]:
+        """The rows to read. The filter is needed: RLS alone would return every org the caller ever belonged to (or, with
+        the secret key, every org)."""
+        if self.org_id is None:
+            return {"org_id": "is.null"}
+        return {"or": f"(org_id.is.null,org_id.eq.{self.org_id})"}
 
     def get_merchant(self, business_number: str) -> MerchantEntry | None:
-        """The most-confirmed store name for this business number (one of possibly many branches)."""
+        """The first store name of list_merchants() for this business number (one of possibly many branches)."""
         merchants = self.list_merchants(business_number)
         return merchants[0] if merchants else None
 
     def list_merchants(self, business_number: str) -> list[MerchantEntry]:
-        """Every store name confirmed under this business number, most confirmed first."""
+        """Every store name confirmed under this business number: the org's first, each group most confirmed first."""
         # shortcut: one response page (Supabase default 1,000 rows); page with Range if a business ever has more branches
         biz = business_number.strip()
         if not biz:
@@ -290,7 +320,8 @@ class SupabaseCatalogStore(_PostgrestBase):
             {
                 "select": "business_number,canonical_name,confirm_count,updated_at",
                 "business_number": f"eq.{biz}",
-                "order": "confirm_count.desc,updated_at.desc",
+                **self._visible(),
+                "order": _ORG_FIRST,
             },
         )
         return [
@@ -300,7 +331,7 @@ class SupabaseCatalogStore(_PostgrestBase):
                 confirm_count=int(r.get("confirm_count", 1)),
                 updated_at=str(r.get("updated_at", "")),
             )
-            for r in rows
+            for r in _merge(rows, "canonical_name")
         ]
 
     def upsert_merchant(self, business_number: str, canonical_name: str) -> None:
@@ -308,23 +339,23 @@ class SupabaseCatalogStore(_PostgrestBase):
         Other branches under the same business number are left untouched."""
         biz = business_number.strip()
         name = canonical_name.strip()
-        if not biz or not name:
+        if self.org_id is None or not biz or not name:
             return
         now = _utc_now_iso()
-        pair = {"business_number": f"eq.{biz}", "canonical_name": f"eq.{name}"}
+        pair = {"org_id": f"eq.{self.org_id}", "business_number": f"eq.{biz}", "canonical_name": f"eq.{name}"}
         # Look up the exact pair: a listing is one response page and can miss the row
         rows = self._get("catalog_merchants", {"select": "confirm_count", **pair, "limit": "1"})
         if not rows:
             try:
                 self._post(
                     "catalog_merchants",
-                    {"business_number": biz, "canonical_name": name, "confirm_count": 1, "updated_at": now},
+                    {"org_id": self.org_id, "business_number": biz, "canonical_name": name, "confirm_count": 1, "updated_at": now},
                     prefer="return=minimal",
                 )
                 return
             except Exception as exc:
                 # Another client created the same branch between the read and the insert (409 on the
-                # primary key): count this as one more confirmation of that row instead of failing.
+                # unique key): count this as one more confirmation of that row instead of failing.
                 if not _is_conflict(exc):
                     raise
                 rows = self._get("catalog_merchants", {"select": "confirm_count", **pair, "limit": "1"})
@@ -346,7 +377,8 @@ class SupabaseCatalogStore(_PostgrestBase):
             {
                 "select": "business_number,barcode,canonical_name,unit_price,confirm_count,updated_at",
                 "barcode": f"eq.{code}",
-                "order": "confirm_count.desc,updated_at.desc",
+                **self._visible(),
+                "order": _ORG_FIRST,
                 "limit": "1",
             },
         )
@@ -361,46 +393,55 @@ class SupabaseCatalogStore(_PostgrestBase):
             {
                 "select": "business_number,barcode,canonical_name,unit_price,confirm_count,updated_at",
                 "business_number": f"eq.{biz}",
-                "order": "confirm_count.desc,updated_at.desc",
+                **self._visible(),
+                "order": _ORG_FIRST,
             },
         )
-        return [self._row_to_item(r) for r in rows]
+        return [self._row_to_item(r) for r in _merge(rows, "barcode", "canonical_name")]
 
     def list_global_items(self, min_confirm_count: int = 2) -> list[CatalogItemEntry]:
-        rows = self._get(
-            "catalog_items",
-            {
-                "select": "canonical_name,unit_price,confirm_count,updated_at",
-                "confirm_count": f"gte.{min_confirm_count}",
-                "order": "confirm_count.desc,updated_at.desc",
-                "limit": "500",
-            },
-        )
+        params = {
+            "select": "business_number,barcode,canonical_name,unit_price,confirm_count,updated_at",
+            "order": "confirm_count.desc,updated_at.desc",
+            "limit": "500",
+        }
+        if self.org_id is None:
+            org_rows: list[dict[str, Any]] = []
+            rows = self._get("catalog_items", {**params, "org_id": "is.null", "confirm_count": f"gte.{min_confirm_count}"})
+        else:
+            # An org row confirmed once can reach the minimum together with its seed: filter after adding them up
+            # shortcut: each list is cut at 500 rows before adding up; page them if an org's catalog grows past that
+            org_rows = self._get("catalog_items", {**params, "org_id": f"eq.{self.org_id}"})
+            rows = org_rows + self._get("catalog_items", {**params, "org_id": "is.null"})
+        key = ("business_number", "barcode", "canonical_name")
+        own = {tuple(r.get(c) for c in key) for r in org_rows}
         # Aggregate duplicate canonical names across merchants
         grouped: dict[str, list[dict[str, Any]]] = {}
-        for r in rows:
-            grouped.setdefault(str(r["canonical_name"]), []).append(r)
+        for r in _merge(rows, *key):
+            if r["confirm_count"] >= min_confirm_count:
+                grouped.setdefault(str(r["canonical_name"]), []).append(r)
 
-        result: list[CatalogItemEntry] = []
+        result: list[tuple[bool, CatalogItemEntry]] = []
         for name, grp in grouped.items():
-            total_conf = sum(int(x.get("confirm_count", 1)) for x in grp)
-            if total_conf < min_confirm_count:
-                continue
-            prices = [int(x["unit_price"]) for x in grp if x.get("unit_price") is not None]
+            mine = own & {tuple(x.get(c) for c in key) for x in grp}
+            # The org's own prices when it has any (not one _merge filled in from a seed), else the seeds'
+            prices = [int(r["unit_price"]) for r in org_rows if r.get("unit_price") is not None and tuple(r.get(c) for c in key) in mine] or [
+                int(x["unit_price"]) for x in grp if x.get("unit_price") is not None
+            ]
             avg_price = round(sum(prices) / len(prices)) if prices else None
             latest = max(str(x.get("updated_at", "")) for x in grp)
-            result.append(
-                CatalogItemEntry(
-                    business_number="",
-                    barcode="",
-                    canonical_name=name,
-                    unit_price=avg_price,
-                    confirm_count=total_conf,
-                    updated_at=latest,
-                )
+            entry = CatalogItemEntry(
+                business_number="",
+                barcode="",
+                canonical_name=name,
+                unit_price=avg_price,
+                confirm_count=sum(x["confirm_count"] for x in grp),
+                updated_at=latest,
             )
-        result.sort(key=lambda e: e.confirm_count, reverse=True)
-        return result
+            result.append((bool(mine), entry))
+        # The org's names first (the matcher keeps the first of equally similar names), then the most confirmed
+        result.sort(key=lambda pair: (pair[0], pair[1].confirm_count), reverse=True)
+        return [entry for _, entry in result]
 
     def upsert_item(
         self,
@@ -413,16 +454,22 @@ class SupabaseCatalogStore(_PostgrestBase):
         biz = business_number.strip()
         code = barcode.strip()
         name = canonical_name.strip()
-        if not name:
+        if self.org_id is None or not name:
             return
         now = _utc_now_iso()
-        key = {"business_number": f"eq.{biz}", "barcode": f"eq.{code}", "canonical_name": f"eq.{name}"}
+        key = {
+            "org_id": f"eq.{self.org_id}",
+            "business_number": f"eq.{biz}",
+            "barcode": f"eq.{code}",
+            "canonical_name": f"eq.{name}",
+        }
         existing = self._get("catalog_items", {"select": "id,unit_price,confirm_count", **key, "limit": "1"})
         if not existing:
             try:
                 self._post(
                     "catalog_items",
                     {
+                        "org_id": self.org_id,
                         "business_number": biz,
                         "barcode": code,
                         "canonical_name": name,
@@ -454,12 +501,17 @@ class SupabaseCatalogStore(_PostgrestBase):
     def delete_item_by_name(self, business_number: str, canonical_name: str) -> None:
         biz = business_number.strip()
         name = canonical_name.strip()
-        if not name:
+        if self.org_id is None or not name:
             return
         self._delete(
             "catalog_items",
             # Only an entry confirmed once is a likely typo; a well-confirmed name stays
-            {"business_number": f"eq.{biz}", "canonical_name": f"eq.{name}", "confirm_count": "eq.1"},
+            {
+                "org_id": f"eq.{self.org_id}",
+                "business_number": f"eq.{biz}",
+                "canonical_name": f"eq.{name}",
+                "confirm_count": "eq.1",
+            },
         )
 
     def find_alias(self, business_number: str, raw_text: str) -> AliasEntry | None:
@@ -467,27 +519,21 @@ class SupabaseCatalogStore(_PostgrestBase):
         if not raw:
             return None
         biz = business_number.strip()
-        cols = "business_number,raw_text,canonical_name,confirm_count,updated_at"
+        params = {
+            "select": "org_id,business_number,raw_text,canonical_name,confirm_count,updated_at",
+            "raw_text": f"eq.{raw}",
+            **self._visible(),
+        }
         # Fetch merchant-scoped and global alias in one round-trip when biz is safe for PostgREST in.()
         if biz and re.fullmatch(r"[\d-]+", biz):
-            rows = self._get(
-                "catalog_aliases",
-                {"select": cols, "business_number": f'in.("{biz}","")', "raw_text": f"eq.{raw}", "limit": "2"},
-            )
-            hit = next((r for r in rows if r.get("business_number") == biz), None) or (rows[0] if rows else None)
-            return self._row_to_alias(hit) if hit else None
-        if biz:
-            rows = self._get(
-                "catalog_aliases",
-                {"select": cols, "business_number": f"eq.{biz}", "raw_text": f"eq.{raw}", "limit": "1"},
-            )
-            if rows:
-                return self._row_to_alias(rows[0])
-        rows = self._get(
-            "catalog_aliases",
-            {"select": cols, "business_number": "eq.", "raw_text": f"eq.{raw}", "limit": "1"},
-        )
-        return self._row_to_alias(rows[0]) if rows else None
+            # At most four rows: merchant and generic (biz ''), each from the org and from the seeds
+            rows = self._get("catalog_aliases", {**params, "business_number": f'in.("{biz}","")', "limit": "4"})
+        else:
+            rows = self._get("catalog_aliases", {**params, "business_number": f"eq.{biz}", "limit": "2"}) if biz else []
+            rows += self._get("catalog_aliases", {**params, "business_number": "eq.", "limit": "2"})
+        # The org's alias before a seed's, then this merchant's before the generic one
+        rows.sort(key=lambda r: (r.get("org_id") is None, r.get("business_number") != biz))
+        return self._row_to_alias(_merge(rows, "business_number", "canonical_name")[0]) if rows else None
 
     def upsert_alias(
         self,
@@ -498,16 +544,17 @@ class SupabaseCatalogStore(_PostgrestBase):
         biz = business_number.strip()
         raw = raw_text.strip()
         name = canonical_name.strip()
-        if not raw or not name or raw == name:
+        if self.org_id is None or not raw or not name or raw == name:
             return
         now = _utc_now_iso()
-        key = {"business_number": f"eq.{biz}", "raw_text": f"eq.{raw}"}
+        key = {"org_id": f"eq.{self.org_id}", "business_number": f"eq.{biz}", "raw_text": f"eq.{raw}"}
         existing = self._get("catalog_aliases", {"select": "id,canonical_name,confirm_count", **key, "limit": "1"})
         if not existing:
             try:
                 self._post(
                     "catalog_aliases",
                     {
+                        "org_id": self.org_id,
                         "business_number": biz,
                         "raw_text": raw,
                         "canonical_name": name,

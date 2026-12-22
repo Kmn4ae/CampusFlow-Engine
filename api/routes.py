@@ -34,6 +34,7 @@ from api.service import (
     read_upload,
     run_learn,
     run_ocr,
+    use_org_catalog,
 )
 from engine import ArchiveImageError
 from engine.exporter import export_excel
@@ -77,10 +78,12 @@ def _out_with_token(request: Request, user: CurrentUser, receipt: ReceiptData, d
 async def ocr_receipt(
     request: Request,
     file: UploadFile = File(...),
+    org_id: int | None = None,
     user: CurrentUser = Depends(get_current_user),
     stores: UserStores = Depends(get_user_stores),
 ) -> ReceiptOut:
     data = await read_upload(file, request)
+    await use_org_catalog(request, user, stores, org_id, learning=False)
     return _out_with_token(request, user, await run_ocr(request, stores, data, user.user_id), data)
 
 
@@ -108,6 +111,7 @@ async def batch_receipts(
     request: Request,
     files: list[UploadFile] = File(...),
     auto_save: bool = False,
+    org_id: int | None = None,
     user: CurrentUser = Depends(get_current_user),
     stores: UserStores = Depends(get_user_stores),
 ) -> list[BatchFileOutcome]:
@@ -126,6 +130,7 @@ async def batch_receipts(
         if total > MAX_BATCH_TOTAL_BYTES:
             raise HTTPException(413, "Batch upload exceeds 50 MB total limit.")
         uploads.append((f.filename or "", data))
+    await use_org_catalog(request, user, stores, org_id, learning=auto_save)
     outcomes: list[BatchFileOutcome] = []
     for name, data in uploads:
         if isinstance(data, str):
@@ -215,17 +220,13 @@ async def confirm_receipt(
     classify_receipt_format(receipt)
     filename = req.source_filename or (file.filename if file is not None and file.filename else "")
 
-    # shortcut: with SUPABASE_SECRET_KEY set, any signed-in user's confirm teaches the shared catalog; add a
-    # per-user catalog or a multi-user confirmation threshold before opening sign-up to untrusted users.
     if claims is not None and request.app.state.settings.ocr_token_enforce and claims["fs"] == "reject":
         # What the server read was rejected: correcting the fields in the request does not change that
         raise HTTPException(422, "Receipt format rejected when the file was read.")
     if receipt.validation is not None and receipt.validation.format_status == "reject":
-        if not (req.learn_catalog_only and stores.catalog_learn is not None):
-            raise HTTPException(422, "Receipt format rejected: " + "; ".join(receipt.validation.format_reasons))
-        await run_learn(request, stores, receipt, source_filename=filename, source_file=data, user_id=user.user_id, save_receipt=False)
-        return None
+        raise HTTPException(422, "Receipt format rejected: " + "; ".join(receipt.validation.format_reasons))
 
+    await use_org_catalog(request, user, stores, req.org_id, learning=True)
     try:
         saved = await run_learn(
             request,

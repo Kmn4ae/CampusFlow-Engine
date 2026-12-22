@@ -47,7 +47,7 @@ class _FakeResponse:
 class _FakeHttpClient:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
-        self.merchants: dict[tuple[str, str], dict[str, Any]] = {}
+        self.merchants: list[dict[str, Any]] = []
         self.items: list[dict[str, Any]] = []
         self.aliases: list[dict[str, Any]] = []
         self.receipts: list[dict[str, Any]] = []
@@ -60,47 +60,20 @@ class _FakeHttpClient:
     def get(self, path: str, params: dict[str, str] | None = None) -> _FakeResponse:
         params = params or {}
         self.calls.append(("GET", path, params))
-        if path == "/catalog_merchants":
-            biz = params.get("business_number", "").removeprefix("eq.")
-            rows = [r for (b, _), r in self.merchants.items() if b == biz]
-            if "canonical_name" in params:
-                name = params["canonical_name"].removeprefix("eq.")
-                rows = [r for r in rows if r["canonical_name"] == name]
-            # Same order as the real query: confirm_count.desc,updated_at.desc
-            rows.sort(key=lambda r: r["updated_at"], reverse=True)
-            rows.sort(key=lambda r: r["confirm_count"], reverse=True)
-            return _FakeResponse(rows)
-        if path == "/catalog_items":
-            rows = list(self.items)
-            if "barcode" in params:
-                code = params["barcode"].removeprefix("eq.")
-                rows = [r for r in rows if r["barcode"] == code]
-            if "business_number" in params:
-                biz = params["business_number"].removeprefix("eq.")
-                rows = [r for r in rows if r["business_number"] == biz]
-            if "canonical_name" in params:
-                name = params["canonical_name"].removeprefix("eq.")
-                rows = [r for r in rows if r["canonical_name"] == name]
-            if "confirm_count" in params:
-                min_c = int(params["confirm_count"].removeprefix("gte."))
-                rows = [r for r in rows if r["confirm_count"] >= min_c]
-            return _FakeResponse(rows)
-        if path == "/catalog_aliases":
-            rows = list(self.aliases)
-            if "business_number" in params:
-                cond = params["business_number"]
-                if cond.startswith("in.(") and cond.endswith(")"):
-                    allowed = {v.strip('"') for v in cond[4:-1].split(",")}
-                    rows = [r for r in rows if r["business_number"] in allowed]
+        if path.startswith("/catalog_"):
+            # Every catalog read must say which org rows it wants: RLS alone would mix every org the caller belongs to
+            assert "org_id" in params or "or" in params, (path, params)
+            rows = [r for r in self._catalog(path) if self._receipt_matches(r, params)]
+            for part in reversed(params.get("order", "").split(",") if "order" in params else []):
+                col, direction, *nulls = part.split(".")
+                if nulls:
+                    assert (direction, nulls) == ("asc", ["nullslast"]), part
+                    rows.sort(key=lambda r: (r.get(col) is None, r.get(col) or 0))
                 else:
-                    biz = cond.removeprefix("eq.")
-                    rows = [r for r in rows if r["business_number"] == biz]
-            if "raw_text" in params:
-                raw = params["raw_text"].removeprefix("eq.")
-                rows = [r for r in rows if r["raw_text"] == raw]
+                    rows.sort(key=lambda r: r[col], reverse=direction == "desc")
             if "limit" in params:
                 rows = rows[: int(params["limit"])]
-            return _FakeResponse(rows)
+            return _FakeResponse([dict(r) for r in rows])
         if path == "/receipts":
             rows = [r for r in self.receipts if self._receipt_matches(r, params)]
             if params.get("order") == "id.asc":
@@ -114,15 +87,27 @@ class _FakeHttpClient:
             return _FakeResponse([{k: r[k] for k in cols if k in r} for r in rows])
         return _FakeResponse([])
 
+    def _catalog(self, path: str) -> list[dict[str, Any]]:
+        return {"/catalog_merchants": self.merchants, "/catalog_items": self.items, "/catalog_aliases": self.aliases}[path]
+
     @staticmethod
     def _receipt_matches(row: dict[str, Any], params: dict[str, str]) -> bool:
         for col, cond in params.items():
             if col in ("select", "order", "limit"):
                 continue
+            if col == "or":  # (a.op.value,b.op.value)
+                parts = [part.split(".", 1) for part in cond[1:-1].split(",")]
+                if not any(_FakeHttpClient._receipt_matches(row, {c: rest}) for c, rest in parts):
+                    return False
+                continue
             op, _, val = cond.partition(".")
             stored = row.get(col)
             if op == "is" and val == "null":
                 ok = stored is None
+            elif op == "in":
+                ok = stored is not None and str(stored) in {v.strip('"') for v in val[1:-1].split(",")}
+            elif op == "gte":
+                ok = stored is not None and int(stored) >= int(val)
             elif op == "gt":
                 ok = stored is not None and int(stored) > int(val)
             elif op == "like":
@@ -150,35 +135,18 @@ class _FakeHttpClient:
         if path.startswith("/object/"):
             self.objects[path] = (content or b"", dict(headers))
             return _FakeResponse({"Key": path.removeprefix("/object/")})
-        if path == "/catalog_merchants":
-            key = (json["business_number"], json["canonical_name"])
-            if key in self.merchants:
-                return _FakeResponse({"code": "23505"}, status_code=409)  # duplicate primary key
-            self.merchants[key] = dict(json)
-            return _FakeResponse([json])
-        if path == "/catalog_items":
-            dup = any(
-                r["business_number"] == json["business_number"]
-                and r["barcode"] == json["barcode"]
-                and r["canonical_name"] == json["canonical_name"]
-                for r in self.items
-            )
-            if dup:
+        if path.startswith("/catalog_"):
+            assert json["org_id"] is not None, (path, json)  # a write without an org is a write to the seeds
+            key = {
+                "/catalog_merchants": ("business_number", "canonical_name"),
+                "/catalog_items": ("business_number", "barcode", "canonical_name"),
+                "/catalog_aliases": ("business_number", "raw_text"),
+            }[path]
+            rows = self._catalog(path)
+            if any(all(r[c] == json[c] for c in ("org_id", *key)) for r in rows):
                 return _FakeResponse({"code": "23505"}, status_code=409)
-            row = dict(json)
-            row["id"] = len(self.items) + 1
-            self.items.append(row)
-            return _FakeResponse([row])
-        if path == "/catalog_aliases":
-            dup = any(
-                r["business_number"] == json["business_number"] and r["raw_text"] == json["raw_text"]
-                for r in self.aliases
-            )
-            if dup:
-                return _FakeResponse({"code": "23505"}, status_code=409)
-            row = dict(json)
-            row["id"] = len(self.aliases) + 1
-            self.aliases.append(row)
+            row = dict(json, id=max((r.get("id", 0) for r in rows), default=0) + 1)
+            rows.append(row)
             return _FakeResponse([row])
         # The RPCs below mimic the SQL functions: one transaction, so a failure changes nothing
         if path == "/rpc/save_receipt_with_items":
@@ -229,22 +197,12 @@ class _FakeHttpClient:
     ) -> _FakeResponse:
         params = params or {}
         self.calls.append(("PATCH", path, {"params": params, "json": json}))
-        if path == "/catalog_merchants":
-            key = (params["business_number"].removeprefix("eq."), params["canonical_name"].removeprefix("eq."))
-            self.merchants[key].update(json)
-            return _FakeResponse([self.merchants[key]])
-        if path == "/catalog_items":
-            item_id = int(params["id"].removeprefix("eq."))
-            for r in self.items:
-                if r["id"] == item_id:
-                    r.update(json)
-                    return _FakeResponse([r])
-        if path == "/catalog_aliases":
-            aid = int(params["id"].removeprefix("eq."))
-            for r in self.aliases:
-                if r["id"] == aid:
-                    r.update(json)
-                    return _FakeResponse([r])
+        if path.startswith("/catalog_"):
+            assert "org_id" in params or "id" in params, (path, params)
+            hits = [r for r in self._catalog(path) if self._receipt_matches(r, params)]
+            for r in hits:
+                r.update(json)
+            return _FakeResponse(hits)
         if path == "/receipts":
             # return=representation: only the rows this PATCH changed come back
             hits = [r for r in self.receipts if self._receipt_matches(r, params)]
@@ -262,17 +220,8 @@ class _FakeHttpClient:
         params = params or {}
         self.calls.append(("DELETE", path, params))
         if path == "/catalog_items":
-            biz = params.get("business_number", "").removeprefix("eq.")
-            name = params.get("canonical_name", "").removeprefix("eq.")
-            only_count = int(params["confirm_count"].removeprefix("eq.")) if "confirm_count" in params else None
-            self.items = [
-                r for r in self.items
-                if not (
-                    r["business_number"] == biz
-                    and r["canonical_name"] == name
-                    and (only_count is None or r["confirm_count"] == only_count)
-                )
-            ]
+            assert "org_id" in params, params
+            self.items = [r for r in self.items if not self._receipt_matches(r, params)]
         return _FakeResponse(None)
 
 
@@ -292,10 +241,151 @@ class TestStoragePaths(unittest.TestCase):
                 store.create_signed_url(bad)
 
 
+def _row(org_id: int | None, confirm_count: int = 1, **cols: Any) -> dict[str, Any]:
+    return {"id": 0, "org_id": org_id, "confirm_count": confirm_count, "updated_at": "2026-12-06T00:00:00+00:00", **cols}
+
+
+class TestCatalogOrgScope(unittest.TestCase):
+    """Global seeds (org_id None) under one org's own rows; org 2 is someone else."""
+
+    BIZ = "220-81-62517"
+
+    def _fake(self) -> _FakeHttpClient:
+        fake = _FakeHttpClient()
+        b = self.BIZ
+        fake.merchants = [
+            _row(None, 9, business_number=b, canonical_name="시드점"),
+            _row(1, 1, business_number=b, canonical_name="우리점"),
+            _row(2, 99, business_number=b, canonical_name="남의점"),
+            _row(None, 5, business_number=b, canonical_name="함께점"),
+            _row(1, 1, business_number=b, canonical_name="함께점"),
+        ]
+        item = dict(business_number=b, barcode="8801111111111")
+        fake.items = [
+            _row(None, 9, canonical_name="시드우유", unit_price=900, **item),
+            _row(2, 99, canonical_name="남의우유", unit_price=1, **item),
+            _row(1, 1, canonical_name="우리우유", unit_price=1100, **item),
+            _row(None, 1, business_number=b, barcode="", canonical_name="빵", unit_price=2000),
+            _row(1, 1, business_number=b, barcode="", canonical_name="빵", unit_price=None),
+            _row(None, 1, business_number=b, barcode="", canonical_name="한번", unit_price=1),
+        ]
+        for i, r in enumerate(fake.items, 1):
+            r["id"] = i
+        fake.aliases = [
+            _row(None, 4, business_number=b, raw_text="우유우", canonical_name="시드우유"),
+            _row(1, 1, business_number="", raw_text="우유우", canonical_name="우리우유"),
+            _row(2, 1, business_number=b, raw_text="우유우", canonical_name="남의우유"),
+            _row(None, 3, business_number=b, raw_text="빵빵", canonical_name="빵"),
+            _row(1, 1, business_number=b, raw_text="빵빵", canonical_name="빵"),
+        ]
+        for i, r in enumerate(fake.aliases, 1):
+            r["id"] = i
+        return fake
+
+    def _store(self, fake: _FakeHttpClient, org_id: int | None) -> SupabaseCatalogStore:
+        return SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake, org_id=org_id)
+
+    def test_org_rows_come_first_and_the_seed_confirmations_are_added(self) -> None:
+        store = self._store(self._fake(), 1)
+        self.assertEqual(
+            [(m.canonical_name, m.confirm_count) for m in store.list_merchants(self.BIZ)],
+            [("우리점", 1), ("함께점", 6), ("시드점", 9)],
+        )
+        first = store.get_merchant(self.BIZ)
+        assert first is not None
+        self.assertEqual(first.canonical_name, "우리점")
+        hit = store.find_by_barcode("8801111111111")
+        assert hit is not None
+        self.assertEqual(hit.canonical_name, "우리우유")  # over a seed confirmed nine times
+        items = store.list_merchant_items(self.BIZ)
+        self.assertEqual(
+            [(e.canonical_name, e.confirm_count, e.unit_price) for e in items],
+            [("우리우유", 1, 1100), ("빵", 2, 2000), ("시드우유", 9, 900), ("한번", 1, 1)],  # no price of our own: the seed's
+        )
+
+    def test_global_items_add_the_org_and_the_seed_before_the_minimum(self) -> None:
+        store = self._store(self._fake(), 1)
+        # 빵 reaches 2 only together; 우리우유 and 한번 were confirmed once; 남의우유 is another org's
+        self.assertEqual([(e.canonical_name, e.confirm_count) for e in store.list_global_items(2)], [("빵", 2), ("시드우유", 9)])
+        self.assertEqual(
+            [e.canonical_name for e in store.list_global_items(1)], ["빵", "우리우유", "시드우유", "한번"]
+        )
+
+    def test_global_items_use_the_orgs_price(self) -> None:
+        fake = self._fake()
+        fake.items.append(_row(1, 2, id=50, business_number="999", barcode="", canonical_name="시드우유", unit_price=1500))
+        # A second place where our row has no price: the seed's 100 fills that row but is not one of our prices
+        fake.items.append(_row(None, 1, id=51, business_number="888", barcode="", canonical_name="시드우유", unit_price=100))
+        fake.items.append(_row(1, 1, id=52, business_number="888", barcode="", canonical_name="시드우유", unit_price=None))
+        entry = next(e for e in self._store(fake, 1).list_global_items(2) if e.canonical_name == "시드우유")
+        self.assertEqual((entry.unit_price, entry.confirm_count), (1500, 13))
+
+    def test_an_org_alias_wins_over_a_seeds_and_the_same_answer_adds_up(self) -> None:
+        for biz in (self.BIZ, "22O-81-62517"):  # the second is not safe for in.(): the two-query path
+            fake = self._fake()
+            for r in fake.merchants + fake.items + fake.aliases:
+                if r["business_number"] == self.BIZ:
+                    r["business_number"] = biz
+            store = self._store(fake, 1)
+            own = store.find_alias(biz, "우유우")
+            assert own is not None
+            self.assertEqual((own.canonical_name, own.confirm_count), ("우리우유", 1), biz)  # our generic over the seed's exact
+            both = store.find_alias(biz, "빵빵")
+            assert both is not None
+            self.assertEqual((both.canonical_name, both.confirm_count), ("빵", 4), biz)
+
+    def test_the_orgs_alias_is_not_cut_off_behind_the_seeds(self) -> None:
+        fake = self._fake()
+        # Both seeds come back before our own row, as PostgREST may return them: the limit has to take in all of them
+        fake.aliases = [
+            _row(None, 9, business_number=self.BIZ, raw_text="사이", canonical_name="시드사이다"),
+            _row(None, 9, business_number="", raw_text="사이", canonical_name="시드사이다"),
+            _row(1, 1, business_number="", raw_text="사이", canonical_name="우리사이다"),
+        ]
+        alias = self._store(fake, 1).find_alias(self.BIZ, "사이")
+        assert alias is not None
+        self.assertEqual(alias.canonical_name, "우리사이다")
+
+    def test_without_an_org_only_the_seeds_are_read_and_nothing_is_written(self) -> None:
+        fake = self._fake()
+        store = self._store(fake, None)
+        self.assertEqual([m.canonical_name for m in store.list_merchants(self.BIZ)], ["시드점", "함께점"])
+        hit = store.find_by_barcode("8801111111111")
+        alias = store.find_alias(self.BIZ, "우유우")
+        assert hit is not None and alias is not None
+        self.assertEqual((hit.canonical_name, alias.canonical_name), ("시드우유", "시드우유"))
+        self.assertEqual([e.canonical_name for e in store.list_merchant_items(self.BIZ)], ["시드우유", "빵", "한번"])
+        self.assertEqual([(e.canonical_name, e.confirm_count) for e in store.list_global_items(2)], [("시드우유", 9)])
+        fake.calls.clear()
+        store.upsert_merchant(self.BIZ, "시드점")
+        store.upsert_item(business_number=self.BIZ, barcode="", canonical_name="빵", unit_price=1)
+        store.upsert_alias(self.BIZ, "빵빵", "빵")
+        store.delete_item_by_name(self.BIZ, "한번")
+        self.assertEqual(fake.calls, [])
+
+    def test_writes_touch_only_the_orgs_rows(self) -> None:
+        fake = self._fake()
+        others = [dict(r) for r in fake.merchants + fake.items + fake.aliases if r["org_id"] != 1]
+        store = self._store(fake, 1)
+        for name in ("시드점", "남의점"):  # a seed's or another org's name becomes a row of our own
+            store.upsert_merchant(self.BIZ, name)
+        store.upsert_item(business_number=self.BIZ, barcode="", canonical_name="한번", unit_price=3)
+        store.upsert_alias(self.BIZ, "우유우", "우리우유")
+        store.delete_item_by_name(self.BIZ, "한번")  # ours, confirmed once
+        store.delete_item_by_name(self.BIZ, "시드우유")  # a seed: stays
+        self.assertEqual([r for r in fake.merchants + fake.items + fake.aliases if r["org_id"] != 1], others)
+        self.assertEqual(
+            sorted((r["canonical_name"], r["confirm_count"]) for r in fake.merchants if r["org_id"] == 1),
+            [("남의점", 1), ("시드점", 1), ("우리점", 1), ("함께점", 1)],
+        )
+        self.assertEqual([r["canonical_name"] for r in fake.items if r["org_id"] == 1], ["우리우유", "빵"])
+        self.assertEqual(len([r for r in fake.aliases if r["org_id"] == 1 and r["business_number"] == self.BIZ]), 2)
+
+
 class TestSupabaseStore(unittest.TestCase):
     def test_branch_created_concurrently_is_confirmed_not_failed(self) -> None:
         fake = _FakeHttpClient()
-        store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake, org_id=1)
         real_get = fake.get
         first = {"done": False}
 
@@ -304,21 +394,22 @@ class TestSupabaseStore(unittest.TestCase):
             resp = real_get(path, params)
             if path == "/catalog_merchants" and not first["done"]:
                 first["done"] = True
-                fake.merchants[("220-81-62517", "샘플스토어")] = {
+                fake.merchants.append({
+                    "org_id": 1,
                     "business_number": "220-81-62517",
                     "canonical_name": "샘플스토어",
                     "confirm_count": 1,
                     "updated_at": "2026-12-06T00:00:00+00:00",
-                }
+                })
             return resp
 
         fake.get = racing_get  # type: ignore[method-assign]
         store.upsert_merchant("220-81-62517", "샘플스토어")
-        self.assertEqual(fake.merchants[("220-81-62517", "샘플스토어")]["confirm_count"], 2)
+        self.assertEqual([(r["canonical_name"], r["confirm_count"]) for r in fake.merchants], [("샘플스토어", 2)])
 
     def test_catalog_store_crud_and_confirm_count(self) -> None:
         fake = _FakeHttpClient()
-        store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake, org_id=1)
 
         self.assertIsNone(store.get_merchant("220-81-62517"))
         store.upsert_merchant("220-81-62517", "샘플스토어")
@@ -494,7 +585,7 @@ class TestSupabaseStore(unittest.TestCase):
 
     def test_engine_learn_refuses_changed_file_before_catalog_write(self) -> None:
         fake = _FakeHttpClient()
-        c_store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        c_store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake, org_id=1)
         eng = object.__new__(ReceiptOcrEngine)
         eng.config = EngineConfig()
         eng.catalog_store = c_store
@@ -522,7 +613,7 @@ class TestSupabaseStore(unittest.TestCase):
 
     def test_engine_learn_skips_duplicate_and_backfills_missing_image(self) -> None:
         fake = _FakeHttpClient()
-        c_store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        c_store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake, org_id=1)
         r_store = SupabaseReceiptStore("https://example.supabase.co", "sb_secret_test", client=fake)
         s_store = SupabaseStorageStore("https://example.supabase.co", "sb_secret_test", client=fake)
 
@@ -574,7 +665,7 @@ class TestSupabaseStore(unittest.TestCase):
 
     def test_engine_learn_catalog_only_does_not_store_receipt(self) -> None:
         fake = _FakeHttpClient()
-        c_store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        c_store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake, org_id=1)
         eng = object.__new__(ReceiptOcrEngine)
         eng.config = EngineConfig()
         eng.catalog_store = c_store
@@ -593,7 +684,7 @@ class TestSupabaseStore(unittest.TestCase):
 
     def test_engine_learn_updates_existing_receipt_and_learns_alias(self) -> None:
         fake = _FakeHttpClient()
-        c_store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        c_store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake, org_id=1)
         r_store = SupabaseReceiptStore("https://example.supabase.co", "sb_secret_test", client=fake)
         s_store = SupabaseStorageStore("https://example.supabase.co", "sb_secret_test", client=fake)
 
@@ -1010,7 +1101,7 @@ class TestSupabaseStore(unittest.TestCase):
 
         fake = _FakeHttpClient()
         stores = [
-            SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake),
+            SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake, org_id=1),
             SQLiteCatalogStore(":memory:"),
         ]
         for st in stores:
@@ -1024,7 +1115,7 @@ class TestSupabaseStore(unittest.TestCase):
 
     def test_item_and_alias_created_concurrently_recover_from_409(self) -> None:
         fake = _FakeHttpClient()
-        store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake, org_id=1)
         real_get = fake.get
         raced = {"item": False, "alias": False}
 
@@ -1033,13 +1124,13 @@ class TestSupabaseStore(unittest.TestCase):
             if path == "/catalog_items" and not raced["item"]:
                 raced["item"] = True
                 fake.items.append(
-                    {"id": 1, "business_number": "220-81-62517", "barcode": "", "canonical_name": "라떼",
+                    {"id": 1, "org_id": 1, "business_number": "220-81-62517", "barcode": "", "canonical_name": "라떼",
                      "unit_price": 5000, "confirm_count": 1, "updated_at": "2026-12-06T00:00:00+00:00"}
                 )
             elif path == "/catalog_aliases" and not raced["alias"]:
                 raced["alias"] = True
                 fake.aliases.append(
-                    {"id": 1, "business_number": "220-81-62517", "raw_text": "라데", "canonical_name": "라떼",
+                    {"id": 1, "org_id": 1, "business_number": "220-81-62517", "raw_text": "라데", "canonical_name": "라떼",
                      "confirm_count": 1, "updated_at": "2026-12-06T00:00:00+00:00"}
                 )
             return resp
@@ -1052,7 +1143,7 @@ class TestSupabaseStore(unittest.TestCase):
 
     def test_find_alias_fetches_merchant_and_global_in_one_call(self) -> None:
         fake = _FakeHttpClient()
-        store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake)
+        store = SupabaseCatalogStore("https://example.supabase.co", "sb_secret_test", client=fake, org_id=1)
         store.upsert_alias("", "아메리카", "글로벌아메리카노")
         store.upsert_alias("220-81-62517", "아메리카", "매장아메리카노")
         fake.calls.clear()

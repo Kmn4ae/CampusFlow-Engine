@@ -95,7 +95,8 @@ def receipt_to_out(data: ReceiptData) -> ReceiptOut:
 class ConfirmReceiptRequest(BaseModel):
     receipt: ReceiptIn
     update_if_duplicate: bool = False
-    learn_catalog_only: bool = False
+    learn_catalog_only: bool = False  # still accepted (the web app sends it); it has no effect
+    org_id: int | None = None  # the org whose catalog learns this receipt; None: nothing is learned
     source_filename: str = ""
     ocr_token: str = ""  # from ReceiptOut, unchanged
     edit_reason: str = ""  # shortcut: accepted and not stored or logged yet; add a column or an audit line when a reason must be kept
