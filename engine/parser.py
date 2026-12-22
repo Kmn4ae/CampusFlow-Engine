@@ -641,6 +641,13 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
     for line in top_lines[:7]:
         text = line.text.strip()
         comp = _compact(text)
+        if len(re.findall(r"\w", comp)) < 2 and line.avg_confidence < 0.5:
+            continue  # background texture read as a letter
+        if "매장:" in comp:
+            # A tilted photo can put the company's line and the "매장:" line on one row: go on with the company's boxes
+            rest = " ".join(t.text for t in line.tokens if "매장:" not in _compact(t.text))
+            if "(주)" in rest or "주식회사" in rest:
+                text, comp = rest, _compact(rest)
         comp_alpha = re.sub(r"[,:;]+", "", comp)
         if not text or _is_separator_line(text):
             continue
