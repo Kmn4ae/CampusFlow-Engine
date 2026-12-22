@@ -13,6 +13,7 @@ from fastapi.concurrency import run_in_threadpool
 from PIL import Image
 
 from api.auth import CurrentUser, get_current_user
+from api.engine_utils import read_form
 from engine.config import EngineConfig
 from engine.converter import to_jpeg_bytes  # importing it also registers the HEIC reader for Image.open
 from engine.schemas import ReceiptData
@@ -71,8 +72,8 @@ def _check_pdf_budget(data: bytes) -> None:
                 page.close()
         finally:
             pdf.close()
-    except Exception:  # corrupt or hostile file
-        raise HTTPException(400, "Unreadable or corrupt file.") from None
+    except pdfium.PdfiumError as exc:  # corrupt or hostile PDF
+        raise HTTPException(400, "Unreadable or corrupt file.") from exc
     if pages > MAX_PDF_PAGES:
         raise HTTPException(400, f"PDF has more than {MAX_PDF_PAGES} pages.")
     if pixels > MAX_DECODED_PIXELS:

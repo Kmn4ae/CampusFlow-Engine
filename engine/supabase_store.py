@@ -361,7 +361,10 @@ class SupabaseCatalogStore(_PostgrestBase):
                 rows = self._get("catalog_merchants", {"select": "confirm_count", **pair, "limit": "1"})
                 if not rows:
                     raise
-        # shortcut: read-then-write increment can lose a count under concurrent confirmations; use an RPC if counts must be exact
+        # TODO: replace this read-then-write increment with a Postgres atomic UPDATE
+        # (UPDATE ... SET confirm_count = confirm_count + 1) via _rpc before running multiple
+        # API workers; two concurrent requests for the same merchant can both read the same
+        # confirm_count and write back the same incremented value, losing one confirmation.
         self._patch(
             "catalog_merchants",
             pair,
@@ -487,6 +490,8 @@ class SupabaseCatalogStore(_PostgrestBase):
                     raise
         row = existing[0]
         new_price = unit_price if unit_price is not None else row.get("unit_price")
+        # TODO: replace with an atomic UPDATE (confirm_count = confirm_count + 1) via _rpc
+        # before running multiple API workers to avoid losing confirmations under concurrency.
         self._patch(
             "catalog_items",
             {"id": f"eq.{row['id']}"},
@@ -497,12 +502,15 @@ class SupabaseCatalogStore(_PostgrestBase):
             },
         )
 
-    def delete_item_by_name(self, business_number: str, canonical_name: str) -> None:
+    def delete_item_by_name(self, business_number: str, canonical_name: str) -> bool:
+        """Delete an item that has only been confirmed once (likely a typo).
+        Returns True if a row was deleted, False if the item did not exist or has been confirmed
+        more than once (well-confirmed entries are intentionally left untouched)."""
         biz = business_number.strip()
         name = canonical_name.strip()
         if self.org_id is None or not name:
-            return
-        self._delete(
+            return False
+        rows = self._delete(
             "catalog_items",
             # Only an entry confirmed once is a likely typo; a well-confirmed name stays
             {
@@ -511,7 +519,9 @@ class SupabaseCatalogStore(_PostgrestBase):
                 "canonical_name": f"eq.{name}",
                 "confirm_count": "eq.1",
             },
+            prefer="return=representation",
         )
+        return len(rows) > 0
 
     def find_alias(self, business_number: str, raw_text: str) -> AliasEntry | None:
         raw = raw_text.strip()

@@ -1,9 +1,10 @@
 """Per-user limits for the endpoints that cost real CPU or memory (OCR, PDF, images): a sliding window of calls plus a
 cap on calls running at the same time. Keyed by the verified user id, so one account cannot starve the others.
 
-shortcut: counters live in this process's memory, so with N uvicorn workers a user gets N times the limit, and an idle
-user's empty counter stays until restart. Fine for the one-worker deployment; move to a shared store (Redis, a Postgres
-function) before running several workers or opening sign-up.
+NOTE: counters live in this process's memory, so with N uvicorn workers a user gets N times the limit, and an idle
+user's empty counter stays until restart. Fine for the one-worker deployment.
+TODO: move to a shared store (Redis or a Postgres sliding-window function) before running several workers or opening
+sign-up — otherwise the per-user limit is multiplied by the worker count and is effectively unenforced.
 The upload routes read their body after this check. A JSON body is read before it, so those routes set max_body_size.
 """
 

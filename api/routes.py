@@ -13,7 +13,7 @@ from api.schemas import (
     receipt_from_row,
     receipt_to_out,
 )
-from api.bank import read_form
+from api.engine_utils import read_form
 from api.ratelimit import rate_limit
 from api.service import (
     MAX_JSON_BYTES,
@@ -86,7 +86,6 @@ async def image_to_jpeg(
 def list_receipts(
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
-    user: CurrentUser = Depends(get_current_user),
     stores: UserStores = Depends(get_user_stores),
 ):
     return stores.receipts.list_receipts(limit=limit, offset=offset)
@@ -95,7 +94,6 @@ def list_receipts(
 @router.get("/receipts/{receipt_id}", response_model=ReceiptDetailOut)
 def get_receipt(
     receipt_id: int,
-    user: CurrentUser = Depends(get_current_user),
     stores: UserStores = Depends(get_user_stores),
 ):
     row = stores.receipts.get_receipt_with_items(receipt_id)
@@ -107,7 +105,6 @@ def get_receipt(
 @router.delete("/receipts/{receipt_id}", status_code=204)
 def delete_receipt(
     receipt_id: int,
-    user: CurrentUser = Depends(get_current_user),
     stores: UserStores = Depends(get_user_stores),
 ) -> Response:
     if not stores.receipts.delete_receipt(receipt_id):
@@ -118,7 +115,6 @@ def delete_receipt(
 @router.get("/receipts/{receipt_id}/image-url")
 def get_receipt_image_url(
     receipt_id: int,
-    user: CurrentUser = Depends(get_current_user),
     stores: UserStores = Depends(get_user_stores),
 ) -> dict[str, str | int]:
     row = stores.receipts.get_receipt_with_items(receipt_id)
@@ -134,7 +130,6 @@ def get_receipt_image_url(
 @router.post("/receipts/export-excel", max_body_size=MAX_JSON_BYTES)
 def export_receipts_excel(
     body: ExportExcelRequest,
-    user: CurrentUser = Depends(get_current_user),
     stores: UserStores = Depends(get_user_stores),
 ) -> Response:
     rows = [stores.receipts.get_receipt_with_items(i) for i in body.receipt_ids]
