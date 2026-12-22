@@ -258,7 +258,7 @@
 
 조직 단위 잠금은 두 세션으로 따로 확인했다. 잠금을 빼면 두 번째 반영이 첫 반영으로 추가된 학생을 보지 못해 unknown 처리가 빠진다.
 
-7-2 PR(임원 사직·해임)의 변이 145개 중 143개를 `membership_governance`·`concurrency`·`security_baseline`·`live_check`가 잡았다(처음 6개가 살아남아 테스트 4건을 보강: 기록의 `id` 변경, 마감된 연도의 초대 관리자, 다른 연도 임원까지 세는 3명, 이후 연도 기록을 앞 연도 임원이 읽는 정책). 남은 2개는 결과가 같다: `cancel_membership_removal`의 연도 잠금(갱신 문장의 행 잠금과 상태 조건이 같은 결과를 냄)과 `approve_membership_removal`의 행 잠금(연도 잠금이 이미 직렬화함). 대상: 전이 가드(열마다), 초대 관리자의 해임자 제외, 연도 잠금 앞뒤 확인·동결·연도 상태, 함께 닫히는 요청, 사직·요청·철회·승인의 조건마다, 마감 요청의 잠금 뒤 자리 확인, CHECK·외래 키·부분 고유 인덱스, 트리거, 정책, grant, `search_path`, 감사 분기.
+7-2 PR(임원 사직·해임)의 변이 145개 중 143개를 `membership_governance`·`concurrency`·`security_baseline`·`officer_invites`·`live_check`가 잡았다(처음 6개가 살아남아 테스트 4건을 보강: 기록의 `id` 변경, 마감된 연도의 초대 관리자, 다른 연도 임원까지 세는 3명, 이후 연도 기록을 앞 연도 임원이 읽는 정책). 남은 2개는 결과가 같다: `cancel_membership_removal`의 연도 잠금(갱신 문장의 행 잠금과 상태 조건이 같은 결과를 냄)과 `approve_membership_removal`의 행 잠금(연도 잠금이 이미 직렬화함). 대상: 전이 가드(열마다), 초대 관리자의 해임자 제외, 연도 잠금 앞뒤 확인·동결·연도 상태, 함께 닫히는 요청, 사직·요청·철회·승인의 조건마다, 마감 요청의 잠금 뒤 자리 확인, CHECK·외래 키·부분 고유 인덱스, 트리거, 정책, grant, `search_path`, 감사 분기.
 
 `live_check.sql` 변이(로컬, 모두 해당 행이 false): anon 권한 부여, PUBLIC 권한 부여, ACL NULL인 새 함수, 기본 권한으로 생긴 새 public 함수, definer의 search_path 변경·제거, authenticated 권한 회수, 오버로드 추가, 인자 기본값 변경, 테이블 권한 PUBLIC 경유 부여(TRUNCATE)·뷰 anon 조회, 열 하나만 anon 조회 부여, Storage 정책 식 NULL·조건 부정 뒤집기·대상 역할에 anon 추가, 목록 밖 Storage 정책 추가, 한 표의 정책을 지우고 다른 표에 정책 추가, 업무 테이블에 쓰기 정책 추가, authenticated의 SELECT 회수, storage.objects RLS 끄기, 학생회비 항목 숨김·표시 해제. 확장 함수는 `ext=<이름>`으로 분류되어 나온다.
 
