@@ -1,9 +1,10 @@
 -- Security baseline (step 2.5): what the per-RPC tests leave implicit.
 --   1. anon cannot run any function in public or private (actually invoked, not only the catalog check), except the one
 --      published on purpose: get_public_settlement(text) (20261224), which is then called by anon and checked on its own
---   2. A signed-in role with no user (auth.uid() null) is refused by every write RPC (37), with arguments that would succeed
+--   2. A signed-in role with no user (auth.uid() null) is refused by every write RPC (41), with arguments that would succeed
 --      for the right officer, and nothing is written. 2b: a year with a requested close refuses the 27 ledger write RPCs
---      (20261223 freeze; the invite RPCs have their own freeze rules, officer_invites_test), and the same calls work again after the request is withdrawn
+--      (20261223 freeze; the invite and membership RPCs have their own freeze rules, officer_invites_test and
+--      membership_governance_test), and the same calls work again after the request is withdrawn
 --   3. audit_log follows the source row: other organizations see none of it (transactions, categories, events), a
 --      draft's history stays the author's until submitted, then the year's officers read all of it (intended)
 --   9. the set helpers behind the RLS policies (20261221) equal the scalar helpers for every user, and the guarded tables
@@ -19,6 +20,7 @@
 --        -f ../migrations/20261223_fiscal_year_close_and_handover.sql -f ../migrations/20261224_settlement_public_view.sql \
 --        -f ../migrations/20261225_budgets.sql -f ../migrations/20261226_org_scoped_catalog.sql \
 --        -f ../migrations/20261227_officer_invites.sql -f ../migrations/20261228_db_concurrency_and_freeze_messages.sql \
+--        -f ../migrations/20261229_membership_governance.sql \
 --        -f security_baseline_test.sql
 -- Same fixture as evidence_test.sql (dept-a 2026 open: 1 학회장, 2 총무, 3 부학회장; dept-b 2026 open: 4, 5, 7;
 -- 8 has no membership).
@@ -174,6 +176,7 @@ create function pg_temp.footprint() returns text language sql security definer a
         (select string_agg(x::text, ',' order by x.id) from public.budget_lines x),
         (select string_agg(x::text, ',' order by x.id) from public.officer_invites x),
         (select string_agg(x::text, ',' order by x.id) from public.memberships x),
+        (select string_agg(x::text, ',' order by x.id) from public.membership_removals x),
         (select string_agg(x::text, ',' order by x.user_id) from public.profiles x),
         (select string_agg(x::text, ',' order by x.id) from public.fiscal_years x)))
 $$;
@@ -320,6 +323,15 @@ begin
     reset role;
     insert into invite values ((r->>'id')::bigint, r->>'token');
 end $$;
+-- An open request to remove dept-a's 부학회장 (3), made by its 총무 (2), for the withdraw and approve calls
+create function pg_temp.seat_of(n int) returns bigint language sql security definer as
+$$ select id from public.memberships where fiscal_year_id = pg_temp.year_id('dept-a', 2026) and user_id = pg_temp.u(n) and status = 'active' $$;
+do $$
+begin
+    perform pg_temp.as_user(2);
+    perform pg_temp.put('removal', public.request_membership_removal(pg_temp.seat_of(3), '사유'));
+    reset role;
+end $$;
 create temp table calls (who int, sql text, refused text);
 insert into calls
 select v.who, v.sql, v.refused
@@ -397,15 +409,20 @@ cross join lateral (values
     -- 20261227: officer invites (preview_officer_invite writes nothing and is not in this list)
     (1, format('select public.create_officer_invite(%s, %s, ''a@b.co'')', k.yn, k.vice), '이 연도의 임원을 초대할 권한이 없습니다'),
     (1, format('select public.cancel_officer_invite(%s)', k.iv), '취소할 수 있는 초대가 없습니다'),
-    (8, format('select public.accept_officer_invite(%L, ''이름'')', k.tk), '사용할 수 없는 초대입니다')
+    (8, format('select public.accept_officer_invite(%L, ''이름'')', k.tk), '사용할 수 없는 초대입니다'),
+    -- 20261229: officers who leave
+    (3, format('select public.resign_membership(%s, ''사유'')', pg_temp.seat_of(3)), '사직할 수 있는 내 직책이 없습니다'),
+    (3, format('select public.request_membership_removal(%s, ''사유'')', pg_temp.seat_of(2)), '이 연도의 임원만 할 수 있습니다'),
+    (2, format('select public.cancel_membership_removal(%s)', pg_temp.get('removal')), '철회할 수 있는 해임 요청이 없습니다'),
+    (1, format('select public.approve_membership_removal(%s)', pg_temp.get('removal')), '이 연도의 임원만 할 수 있습니다')
 ) v(who, sql, refused);
 do $$
 declare
     c record;
     before text := pg_temp.footprint();
 begin
-    perform pg_temp.check((select count(distinct substring(sql from 'public\.([a-z_]+)\(')) from calls) = 37,
-                          'all 37 write RPCs are called');
+    perform pg_temp.check((select count(distinct substring(sql from 'public\.([a-z_]+)\(')) from calls) = 41,
+                          'all 41 write RPCs are called');
     for c in select * from calls loop
         perform pg_temp.no_session();
         perform pg_temp.fails(c.sql, 'P0001: ' || c.refused);
@@ -436,7 +453,7 @@ begin
     select org_id, fiscal_year_id, role_id, pg_temp.u(9), 'operator', 'revoked', now(), '테스트' from public.memberships
     where fiscal_year_id = pg_temp.year_id('dept-a', 2026) and user_id = pg_temp.u(3);
     v_frozen := pg_temp.footprint();
-    for c in select * from calls where sql !~ 'fiscal_year' and sql !~ 'settlement_snapshot' and sql !~ 'officer_invite' loop
+    for c in select * from calls where sql !~ 'fiscal_year|settlement_snapshot|officer_invite|membership' loop
         perform pg_temp.as_user(c.who);
         perform pg_temp.fails(c.sql, case when c.sql ~ 'budget' then 'P0001: 이 연도 예산은 지금 %(열려 있고 마감 요청이 없는 연도만)'
                                           else 'P0001: 마감 요청 중에는 장부를 바꿀 수 없습니다' end);
@@ -446,7 +463,7 @@ begin
     perform pg_temp.check(n = 28, format('the freeze was tried on every ledger call: 27 RPCs, save_draft twice (%s)', n));
     -- another organization (4; 11: one that is frozen too), next year's officer (6), no membership (8), removed officer (9)
     for c in select k.sql, u.n as who from calls k, unnest(array[4, 6, 8, 9, 11]) u(n)
-             where k.sql !~ 'fiscal_year' and k.sql !~ 'settlement_snapshot' and k.sql !~ 'officer_invite' loop
+             where k.sql !~ 'fiscal_year|settlement_snapshot|officer_invite|membership' loop
         perform pg_temp.as_user(c.who);
         v_said := null;
         begin

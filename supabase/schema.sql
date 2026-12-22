@@ -3928,6 +3928,37 @@ revoke all on public.officer_invites from anon;
 revoke insert, update, delete, truncate, references, trigger on public.officer_invites from authenticated;
 grant select on public.officer_invites to authenticated;
 
+-- 20261229: requests to remove an officer (triggers, functions and the SELECT policy at the end of this file; the audit_log
+-- policy and private.invite_manager below read the table)
+create table if not exists public.membership_removals (
+    id bigint generated always as identity primary key,
+    org_id bigint not null,
+    fiscal_year_id bigint not null,
+    target_membership_id bigint not null references public.memberships(id),
+    target_user_id uuid not null references auth.users(id),
+    reason text not null check (btrim(reason) <> '' and char_length(reason) <= 500),
+    status text not null default 'requested' check (status in ('requested', 'approved', 'cancelled')),
+    requested_by uuid not null references auth.users(id),
+    requested_at timestamptz not null default now(),
+    approved_by uuid references auth.users(id),
+    approved_at timestamptz,
+    cancelled_by uuid references auth.users(id),
+    cancelled_at timestamptz,
+    foreign key (org_id, fiscal_year_id) references public.fiscal_years(org_id, id),
+    -- three people: who asks, who approves, who is removed
+    check (requested_by <> target_user_id),
+    check ((status = 'approved') = (approved_by is not null) and (approved_by is null) = (approved_at is null)),
+    check (status <> 'approved' or (approved_by <> requested_by and approved_by <> target_user_id)),
+    check ((status = 'cancelled') = (cancelled_by is not null) and (cancelled_by is null) = (cancelled_at is null))
+);
+create unique index if not exists membership_removals_one_requested
+    on public.membership_removals (target_membership_id) where status = 'requested';
+
+alter table public.membership_removals enable row level security;
+revoke all on public.membership_removals from anon;
+revoke insert, update, delete, truncate, references, trigger on public.membership_removals from authenticated;
+grant select on public.membership_removals to authenticated;
+
 -- 20261225: budgets and their lines (RLS, triggers and RPCs at the end of this file; the audit_log policy below reads them)
 create table if not exists public.budgets (
     id bigint generated always as identity primary key,
@@ -4005,6 +4036,7 @@ create policy "readers_read_audit_log"
                when 'budget_lines' then exists (select 1 from public.budget_lines l where l.id = row_id)
                when 'officer_invites' then exists (select 1 from public.officer_invites i where i.id = row_id)
                when 'memberships' then exists (select 1 from public.memberships m where m.id = row_id)
+               when 'membership_removals' then exists (select 1 from public.membership_removals r where r.id = row_id)
                else false
            end);
 
@@ -4275,6 +4307,10 @@ begin
     -- caught by the re-check at approval; one made after the approval can land in the closed year). Upgrade: every write
     -- RPC locks the year first.
     select * into y from public.fiscal_years where id = p_year for update;
+    -- the seat again after the lock: this may have waited for a resignation, a removal or an invite that changed its holder
+    if v_uid is distinct from private.seat_holder(p_year, 'confirm') then
+        raise exception '연도 마감은 총무만 요청할 수 있습니다';
+    end if;
     if y.status <> 'open' then
         raise exception '열려 있는 연도만 마감을 요청할 수 있습니다';
     end if;
@@ -5170,7 +5206,8 @@ drop trigger if exists memberships_audit on public.memberships;
 create trigger memberships_audit after insert or update on public.memberships
     for each row execute function private.write_audit_log();
 
--- Who may create invites for a year and cancel any of them; null = nobody (also for a closed or unknown year)
+-- Who may create invites for a year and cancel any of them; null = nobody (also for a closed or unknown year).
+-- The year before stands in without whoever was removed from this year, or they could invite themselves back.
 create or replace function private.invite_manager(p_year bigint)
 returns uuid
 language sql
@@ -5178,11 +5215,15 @@ stable
 security definer
 set search_path = ''
 as $$
-    select case y.status
-               when 'pending' then coalesce(private.seat_holder(prior.id, 'approve'), private.seat_holder(prior.id, 'proxy'))
-               when 'open' then coalesce(private.seat_holder(y.id, 'approve'), private.seat_holder(y.id, 'proxy'),
-                                         private.seat_holder(prior.id, 'approve'), private.seat_holder(prior.id, 'proxy'))
-           end
+    select coalesce(
+        case when y.status = 'open' then coalesce(private.seat_holder(y.id, 'approve'), private.seat_holder(y.id, 'proxy')) end,
+        (select h.user_id
+         from (values (1, private.seat_holder(prior.id, 'approve')), (2, private.seat_holder(prior.id, 'proxy'))) h(ord, user_id)
+         where y.status in ('open', 'pending') and h.user_id is not null
+           and not exists (select 1 from public.membership_removals r
+                           where r.fiscal_year_id = y.id and r.target_user_id = h.user_id and r.status = 'approved')
+         order by h.ord
+         limit 1))
     from public.fiscal_years y
     left join public.fiscal_years prior
         on prior.org_id = y.org_id and prior.year = y.year - 1 and prior.status in ('open', 'closed')
@@ -5433,3 +5474,246 @@ grant execute on function public.create_officer_invite(bigint, bigint, text) to 
 grant execute on function public.cancel_officer_invite(bigint) to authenticated;
 grant execute on function public.preview_officer_invite(text) to authenticated;
 grant execute on function public.accept_officer_invite(text, text) to authenticated;
+
+-- 20261229: resignation and removal of officers (see supabase/migrations/20261229_membership_governance.sql)
+-- The one change a row allows: requested to approved or cancelled, once, nothing else touched
+create or replace function private.guard_membership_removal()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+    if old.status <> 'requested' or new.status = 'requested'
+       or to_jsonb(new) - array['status', 'approved_by', 'approved_at', 'cancelled_by', 'cancelled_at']
+          is distinct from to_jsonb(old) - array['status', 'approved_by', 'approved_at', 'cancelled_by', 'cancelled_at'] then
+        raise exception '해임 기록은 진행 중인 요청을 한 번 승인하거나 철회하는 것 외에는 수정할 수 없습니다';
+    end if;
+    return new;
+end;
+$$;
+
+drop trigger if exists membership_removals_guard on public.membership_removals;
+create trigger membership_removals_guard before update on public.membership_removals
+    for each row execute function private.guard_membership_removal();
+drop trigger if exists membership_removals_no_delete on public.membership_removals;
+create trigger membership_removals_no_delete before delete on public.membership_removals
+    for each row execute function private.forbid_change();
+drop trigger if exists membership_removals_no_truncate on public.membership_removals;
+create trigger membership_removals_no_truncate before truncate on public.membership_removals
+    for each statement execute function private.forbid_change();
+drop trigger if exists membership_removals_audit on public.membership_removals;
+create trigger membership_removals_audit after insert or update on public.membership_removals
+    for each row execute function private.write_audit_log();
+
+drop policy if exists "readers_read_membership_removals" on public.membership_removals;
+create policy "readers_read_membership_removals"
+    on public.membership_removals for select to authenticated
+    using (fiscal_year_id in (select private.my_readable_year_ids()));
+
+-- Holds a seat in this very year
+create or replace function private.is_year_officer(p_year bigint, p_user uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select exists (select 1 from public.memberships m
+                   where m.fiscal_year_id = p_year and m.user_id = p_user and m.status = 'active');
+$$;
+
+-- Locks a year for one of its officers to change who holds its seats; refuses a closed or frozen one
+create or replace function private.lock_year_for_officer_change(p_year bigint)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    y public.fiscal_years;
+begin
+    -- checked before the lock (a stranger takes none and learns nothing) and again after it (the wait may have ended the
+    -- caller's own term)
+    if not private.is_year_officer(p_year, auth.uid()) then
+        raise exception '이 연도의 임원만 할 수 있습니다';
+    end if;
+    select * into y from public.fiscal_years where id = p_year for no key update;
+    if not private.is_year_officer(p_year, auth.uid()) then
+        raise exception '이 연도의 임원만 할 수 있습니다';
+    end if;
+    if y.status not in ('open', 'pending') then
+        raise exception '마감된 연도의 임원은 바꿀 수 없습니다';
+    end if;
+    if exists (select 1 from public.fiscal_year_closings c where c.fiscal_year_id = p_year and c.status = 'requested') then
+        raise exception '마감 요청 중에는 사직하거나 해임할 수 없습니다';
+    end if;
+end;
+$$;
+
+-- Takes a seat away and cancels the requests that fall with it: those about the seat, and those its holder made unless
+-- they keep another seat in the year
+create or replace function private.end_membership(p_id bigint, p_reason text)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    m public.memberships;
+begin
+    update public.memberships
+    set status = 'revoked', revoked_at = now(), revoked_reason = p_reason
+    where id = p_id and status = 'active'
+    returning * into m;
+    if not found then
+        raise exception '이미 물러난 임원입니다';
+    end if;
+    update public.membership_removals r
+    set status = 'cancelled', cancelled_by = auth.uid(), cancelled_at = now()
+    where r.fiscal_year_id = m.fiscal_year_id and r.status = 'requested'
+      and (r.target_membership_id = m.id
+           or (r.requested_by = m.user_id and not private.is_year_officer(m.fiscal_year_id, m.user_id)));
+end;
+$$;
+
+create or replace function public.resign_membership(p_membership_id bigint, p_reason text)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    m public.memberships;
+    v_reason text := btrim(p_reason);
+    v_manager uuid;
+begin
+    -- one answer for an unknown id, someone else's seat and one already given up
+    select * into m from public.memberships where id = p_membership_id and user_id = auth.uid() and status = 'active';
+    if not found then
+        raise exception '사직할 수 있는 내 직책이 없습니다';
+    end if;
+    perform private.lock_year_for_officer_change(m.fiscal_year_id);
+    if v_reason is null or char_length(v_reason) not between 1 and 500 then
+        raise exception '사유는 1~500자로 적어 주세요';
+    end if;
+    if not exists (select 1 from public.memberships o
+                   where o.fiscal_year_id = m.fiscal_year_id and o.status = 'active' and o.id <> m.id) then
+        raise exception '마지막 남은 임원은 사직할 수 없습니다. 다른 임원이 먼저 들어와야 합니다';
+    end if;
+    v_manager := private.invite_manager(m.fiscal_year_id);
+    perform private.end_membership(m.id, v_reason);
+    -- judged on the result; the exception takes the resignation back
+    if v_manager is not null and private.invite_manager(m.fiscal_year_id) is null then
+        raise exception '사직하면 후임을 초대할 사람이 없습니다. 비어 있는 학회장·부학회장 자리를 먼저 채워 주세요';
+    end if;
+end;
+$$;
+
+create or replace function public.request_membership_removal(p_membership_id bigint, p_reason text)
+returns bigint
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_uid uuid := auth.uid();
+    t public.memberships;
+    v_reason text := btrim(p_reason);
+    v_id bigint;
+begin
+    -- an unknown id has no year, and so gets a stranger's answer
+    perform private.lock_year_for_officer_change((select m.fiscal_year_id from public.memberships m where m.id = p_membership_id));
+    select * into t from public.memberships where id = p_membership_id;
+    if t.status <> 'active' then
+        raise exception '이미 물러난 임원입니다';
+    end if;
+    if t.user_id = v_uid then
+        raise exception '본인의 해임은 요청할 수 없습니다. 사직을 이용해 주세요';
+    end if;
+    if (select count(distinct m.user_id) from public.memberships m
+        where m.fiscal_year_id = t.fiscal_year_id and m.status = 'active') < 3 then
+        raise exception '임원이 3명 이상일 때만 해임을 요청할 수 있습니다';
+    end if;
+    if v_reason is null or char_length(v_reason) not between 1 and 500 then
+        raise exception '사유는 1~500자로 적어 주세요';
+    end if;
+    if exists (select 1 from public.membership_removals r where r.target_membership_id = t.id and r.status = 'requested') then
+        raise exception '이미 진행 중인 해임 요청이 있습니다';
+    end if;
+    insert into public.membership_removals (org_id, fiscal_year_id, target_membership_id, target_user_id, reason, requested_by)
+    values (t.org_id, t.fiscal_year_id, t.id, t.user_id, v_reason, v_uid)
+    returning id into v_id;
+    return v_id;
+end;
+$$;
+
+-- Changes nobody's seat, so it works while the year is frozen and after it closed too
+create or replace function public.cancel_membership_removal(p_removal_id bigint)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_uid uuid := auth.uid();
+    r public.membership_removals;
+begin
+    select * into r from public.membership_removals where id = p_removal_id;
+    if private.is_year_officer(r.fiscal_year_id, v_uid) then -- a stranger takes no lock
+        perform 1 from public.fiscal_years y where y.id = r.fiscal_year_id for no key update;
+    end if;
+    -- the requester; once they are out of office (the operator can do that and leave the request open), any officer but
+    -- the target. One answer for an unknown id and for no right to it.
+    if not private.is_year_officer(r.fiscal_year_id, v_uid) or v_uid = r.target_user_id
+       or (v_uid <> r.requested_by and private.is_year_officer(r.fiscal_year_id, r.requested_by)) then
+        raise exception '철회할 수 있는 해임 요청이 없습니다';
+    end if;
+    update public.membership_removals
+    set status = 'cancelled', cancelled_by = v_uid, cancelled_at = now()
+    where id = r.id and status = 'requested';
+    if not found then
+        raise exception '진행 중인 해임 요청만 철회할 수 있습니다';
+    end if;
+end;
+$$;
+
+create or replace function public.approve_membership_removal(p_removal_id bigint)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_uid uuid := auth.uid();
+    r public.membership_removals;
+begin
+    perform private.lock_year_for_officer_change((select x.fiscal_year_id from public.membership_removals x where x.id = p_removal_id));
+    select * into r from public.membership_removals where id = p_removal_id for update;
+    if r.status <> 'requested' then
+        raise exception '진행 중인 해임 요청만 승인할 수 있습니다';
+    end if;
+    if v_uid in (r.requested_by, r.target_user_id) then
+        raise exception '요청한 사람과 대상자가 아닌 임원만 승인할 수 있습니다';
+    end if;
+    -- the operator can end the requester's term and leave the request open. With requester, approver and target all in
+    -- office the year has its three officers, so they are not counted again.
+    if not private.is_year_officer(r.fiscal_year_id, r.requested_by) then
+        raise exception '요청한 사람이 물러나 승인할 수 없습니다. 이 요청을 철회하고 다시 요청해 주세요';
+    end if;
+    update public.membership_removals set status = 'approved', approved_by = v_uid, approved_at = now() where id = r.id;
+    perform private.end_membership(r.target_membership_id, r.reason);
+end;
+$$;
+
+revoke all on function private.guard_membership_removal() from public, anon, authenticated;
+revoke all on function private.is_year_officer(bigint, uuid) from public, anon, authenticated;
+revoke all on function private.lock_year_for_officer_change(bigint) from public, anon, authenticated;
+revoke all on function private.end_membership(bigint, text) from public, anon, authenticated;
+revoke all on function public.resign_membership(bigint, text) from public, anon;
+revoke all on function public.request_membership_removal(bigint, text) from public, anon;
+revoke all on function public.cancel_membership_removal(bigint) from public, anon;
+revoke all on function public.approve_membership_removal(bigint) from public, anon;
+grant execute on function public.resign_membership(bigint, text) to authenticated;
+grant execute on function public.request_membership_removal(bigint, text) to authenticated;
+grant execute on function public.cancel_membership_removal(bigint) to authenticated;
+grant execute on function public.approve_membership_removal(bigint) to authenticated;
