@@ -54,7 +54,6 @@ class TestApiApp(unittest.TestCase):
                 self.assertIsInstance(app_module.app.state.ocr_lock, asyncio.Lock)
             engine.close.assert_called_once()  # the shared engine is closed on shutdown
             self.assertTrue(http.is_closed)  # and so is the shared auth client
-            engine.scoped.assert_called_once()  # unwarp model warmed at startup
             engine_cls.assert_called_once()
 
 

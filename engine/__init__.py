@@ -1,5 +1,5 @@
 from copy import copy, deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -132,7 +132,6 @@ class ReceiptOcrEngine:
 
         self.config = config or EngineConfig()
         self.backend = PaddleOcrBackend(self.config)
-        self._unwarp_backend: Any = None
         self.parser = ReceiptParser(
             low_confidence_threshold=self.config.low_confidence_threshold
         )
@@ -188,8 +187,6 @@ class ReceiptOcrEngine:
         The caller owns and closes the stores. With no catalog_store the clone neither normalizes nor
         learns the catalog. OCR models are shared: callers must not run two clones' process() at once.
         """
-        if self.config.use_doc_unwarping or self.config.auto_retry_unwarping:
-            self._get_unwarp_backend()  # load once here so clones reuse it instead of each loading its own
         clone = copy(self)
         clone.catalog_store, clone.receipt_store, clone.storage_store = catalog_store, receipt_store, storage_store
         clone._owned_stores = []
@@ -210,14 +207,6 @@ class ReceiptOcrEngine:
         if self.catalog_store is not None:
             return f"로컬 SQLite ({self.config.catalog_db_path})"
         return "저장소 비활성"
-
-    def _get_unwarp_backend(self) -> Any:
-        if self._unwarp_backend is None:
-            from .ocr_paddle import PaddleOcrBackend
-
-            unwarp_cfg = replace(self.config, use_doc_unwarping=True)
-            self._unwarp_backend = PaddleOcrBackend(unwarp_cfg)
-        return self._unwarp_backend
 
     def _needs_second_pass(self, receipt: ReceiptData) -> bool:
         val = receipt.validation
@@ -304,7 +293,7 @@ class ReceiptOcrEngine:
             and self._needs_second_pass(receipt)
         ):
             try:
-                retry_lines = self._get_unwarp_backend().recognize_pages(ocr_pages)
+                retry_lines = self.backend.recognize_pages(self.backend.unwarp(ocr_pages))
                 retry_receipt = self.parser.parse(retry_lines)
                 classify_receipt_format(retry_receipt, image_quality_poor=image_quality_poor)
                 if _score_receipt(retry_receipt) > _score_receipt(receipt):

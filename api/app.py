@@ -35,8 +35,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.engine = ReceiptOcrEngine(EngineConfig(enable_normalizer=False))
     app.state.ocr_lock = asyncio.Lock()
     app.state.jpeg_slots = asyncio.Semaphore(MAX_PARALLEL_JPEG)
-    # Loads the unwarp model now: a first scoped() outside ocr_lock could otherwise load it twice
-    app.state.engine.scoped(catalog_store=None, receipt_store=None, storage_store=None)
     try:
         yield
     finally:

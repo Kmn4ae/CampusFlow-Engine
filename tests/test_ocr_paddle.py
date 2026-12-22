@@ -53,7 +53,8 @@ class TestModelSettings(unittest.TestCase):
         self.assertEqual(
             self.client_kwargs(),
             {
-                "lang": "korean",
+                "text_detection_model_name": "PP-OCRv5_mobile_det",
+                "text_recognition_model_name": "korean_PP-OCRv5_mobile_rec",
                 "use_doc_orientation_classify": False,
                 "use_doc_unwarping": False,
                 "use_textline_orientation": False,
@@ -67,6 +68,18 @@ class TestModelSettings(unittest.TestCase):
     def test_the_config_reaches_paddleocr(self) -> None:
         kwargs = self.client_kwargs(EngineConfig(use_doc_unwarping=True, text_det_thresh=0.3))
         self.assertEqual((kwargs["use_doc_unwarping"], kwargs["text_det_thresh"]), (True, 0.3))
+
+
+class TestUnwarping(unittest.TestCase):
+    def test_pages_are_flattened_by_one_model_that_reads_nothing(self) -> None:
+        paddle = SimpleNamespace(PaddleOCR=mock.Mock(), DocPreprocessor=mock.Mock())
+        paddle.DocPreprocessor.return_value.predict.side_effect = lambda page: [{"output_img": f"flat {page}"}]
+        backend: Any = PaddleOcrBackend(EngineConfig(use_doc_orientation_classify=True))
+        with mock.patch.dict(sys.modules, {"paddleocr": paddle}):
+            self.assertEqual(backend.unwarp(["a", "b"]), ["flat a", "flat b"])
+            self.assertEqual(backend.unwarp(["c"]), ["flat c"])
+        paddle.DocPreprocessor.assert_called_once_with(use_doc_orientation_classify=True, use_doc_unwarping=True)
+        paddle.PaddleOCR.assert_not_called()  # no second detector and recognizer
 
 
 class TestReadingResults(unittest.TestCase):
