@@ -7,6 +7,9 @@ do $$ begin
 end $$;
 create schema if not exists auth;
 create table if not exists auth.users (id uuid primary key);
+-- the two columns the invite functions read (Supabase's auth.users has them)
+alter table auth.users add column if not exists email text;
+alter table auth.users add column if not exists email_confirmed_at timestamptz;
 create or replace function auth.uid() returns uuid language sql stable as
 $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
 grant usage on schema auth to anon, authenticated, service_role;

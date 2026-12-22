@@ -3,19 +3,19 @@
 장부 DB의 권한 경계와, 그 경계를 지키는 테스트를 한곳에 정리한다. 새 RPC나 정책을 추가하는 PR은 이 문서, `verify/live_check.sql`의 허용 목록, 실패 경로 테스트, 변이 테스트를 함께 갱신한다.
 
 ## 원칙
-- **쓰기는 security definer RPC 34개와 승인된 변경 요청으로만 한다.** 업무 테이블에는 쓰기 grant도 쓰기 정책도 없다. 직접 쓰기는 42501로 막힌다(`ledger_approval §3·§9`, `change_requests §9`, `evidence §9`, `students_fees §7`, `bank_rows §4`, `event_fees §3·§8`, `refund_engine §9`, `fiscal_year_close §1`, `public_settlement §1`, `budgets §1`). 예외는 영수증 2개 표(소유자 RLS)와 카탈로그 3개 표(조직 RLS, 아래 "카탈로그 조직 격리")뿐이다.
-- **읽기는 RLS SELECT 정책이 정한다.** 업무 테이블 27개에 SELECT 정책이 하나씩 있고, 정책은 `private` 헬퍼만 부른다(42P17 방지).
+- **쓰기는 security definer RPC 37개와 승인된 변경 요청으로만 한다.** 업무 테이블에는 쓰기 grant도 쓰기 정책도 없다. 직접 쓰기는 42501로 막힌다(`ledger_approval §3·§9`, `change_requests §9`, `evidence §9`, `students_fees §7`, `bank_rows §4`, `event_fees §3·§8`, `refund_engine §9`, `fiscal_year_close §1`, `public_settlement §1`, `budgets §1`). 예외는 영수증 2개 표(소유자 RLS)와 카탈로그 3개 표(조직 RLS, 아래 "카탈로그 조직 격리")뿐이다.
+- **읽기는 RLS SELECT 정책이 정한다.** 업무 테이블 28개에 SELECT 정책이 하나씩 있고, 정책은 `private` 헬퍼만 부른다(42P17 방지).
 - **anon이 실행할 수 있는 함수는 `get_public_settlement(p_share_slug text)` 하나뿐이다.** 나머지 public·private 전체는 막혀 있다(`security_baseline §1`: 나머지는 42501, 이 하나는 호출해 NULL을 확인하고 anon 실행 가능 함수가 정확히 1개임을 센다, `live_check`의 `anon_execute_none` + `anon_ok` 예외 목록). 이유와 범위는 아래 "공개 결산" 절.
-- **로그인했지만 사용자가 없는 세션**(`auth.uid()` = null)은 34개 RPC 모두에서 첫 가드에 막히고, 아무것도 쓰지 않는다(`security_baseline §2`).
-- Security Advisor `authenticated_security_definer_function_executable`(0029)에 나올 것으로 예상하는 37건(라이브 적용 전 계산)은 아래 표의 의도된 RPC(쓰기 34개 + 마감 준비 상태 조회 1개 + 공개 결산 읽기 1개 + 예산 집행 조회 1개)다. 공개 결산 읽기는 anon 쪽 경고(0028 `anon_security_definer_function_executable`)에도 1건 나온다. 의도된 예외다. 권한을 회수하지 않는다.
-- `private` 스키마는 Data API에 노출하지 않는다. 그래도 정책과 `allowed_actions`가 호출자 권한으로 부르기 때문에 authenticated에 USAGE와 EXECUTE가 필요하다. 이렇게 열어 둔 헬퍼 12개는 아래 목록에 있다.
+- **로그인했지만 사용자가 없는 세션**(`auth.uid()` = null)은 37개 RPC 모두에서 첫 가드에 막히고, 아무것도 쓰지 않는다(`security_baseline §2`).
+- Security Advisor `authenticated_security_definer_function_executable`(0029)에 나올 것으로 예상하는 41건(라이브 적용 전 계산)은 아래 표의 의도된 RPC(쓰기 37개 + 초대 미리보기 1개 + 마감 준비 상태 조회 1개 + 공개 결산 읽기 1개 + 예산 집행 조회 1개)다. 공개 결산 읽기는 anon 쪽 경고(0028 `anon_security_definer_function_executable`)에도 1건 나온다. 의도된 예외다. 권한을 회수하지 않는다.
+- `private` 스키마는 Data API에 노출하지 않는다. 그래도 정책과 `allowed_actions`가 호출자 권한으로 부르기 때문에 authenticated에 USAGE와 EXECUTE가 필요하다. 이렇게 열어 둔 헬퍼 16개는 아래 목록에 있다.
 
 ## 확인 방법
 - 라이브: `supabase/verify/live_check.sql`. 읽기 전용이고 결과는 검사마다 1행이다. 실패했을 때의 분류 절차는 파일 머리말에 있다.
 - 로컬: `supabase/tests/*_test.sql`을 임시 클러스터에서 돌린다(Engine CLAUDE.md의 "SQL 테스트" 참고). 각 파일이 `all checks passed`로 끝나면 통과다.
 - 아래 표의 "테스트" 칸은 `파일 §절: 기대 오류`를 뜻한다. 파일 이름에서 `_test.sql`은 뺐다.
 
-## 쓰기 RPC 34개 (security definer)
+## 쓰기 RPC 37개 (security definer)
 모든 RPC에 공통으로 적용되는 검사가 두 가지 있다.
 - 세션 없는 호출 거부: `security_baseline §2`. 같은 인자를 맞는 임원이 넣으면 성공하는 것까지 대조한다.
 - anon 거부(42501): `security_baseline §1`.
@@ -100,6 +100,9 @@
 | `upsert_budget_draft` (6-3A) | 로그인, 그 연도의 활성 임원이면서 역할에 `can_confirm`·`can_approve`·`can_proxy_approve` 중 하나, 연도 `open`이고 마감 요청(동결) 없음(`can_write_year`). **연도 행 잠금 뒤에 동결을 본다.** 제목 1~100자, 메모 ≤1000자, 항목 목록 ≤500개: 각 항목은 **이 조직의 숨기지 않은 지출 항목**, 행사는 **이 연도의 숨기지 않은 행사**, 금액은 0~1000억 정수, 근거 ≤500자, 알 수 없는 칸 거부, 같은 (항목, 행사) 중복 거부(행사 없음도 하나). 오류는 줄 번호만 | budgets §2: 예산 편성은 총무·학회장·부학회장만 / 이 연도 예산은 지금 편성할 수 없습니다(닫힘·준비 중·동결) / 제목은 1~100자 / 메모는 1000자 / 목록이어야 / 500개까지 / 알 수 없는 칸 / 항목 번호 / 행사 번호 / 금액은 0 이상의 정수 / 1000억원까지 / 산출 근거 / 이 조직의 항목이 아닙니다 / 지출 항목만 / 숨긴 항목 / 이 연도의 행사가 아닙니다 / 숨긴 행사 / 같은 항목·행사. 실패한 호출은 아무것도 남기지 않음(footprint) |
 | `approve_budget` (6-3A) | 로그인, **학회장 자리**(`approve` 좌석 첫 보유자, 비면 `proxy` 좌석 = 부학회장; 본인이 쓴 초안도 승인 가능), 연도 `open`이고 동결 없음, 대상은 `draft`이고 항목이 1개 이상. **없는 id와 권한 없음은 같은 오류.** `p_expected_updated_at`을 주면 그 뒤에 고친 초안은 거부(생략하면 검사 안 함). 같은 트랜잭션에서 이전 `approved`를 `superseded`로 | budgets §3: 예산 승인은 학회장(공석이면 부학회장)만 / 지금 승인할 수 없습니다 / 임시 예산만 / 예산 내용이 변경되었습니다 / 항목이 없는 예산은. 동결: security_baseline §2b |
 | `revoke_settlement_snapshot` (6-2A) | 로그인, 그 연도의 활성 임원 중 확인·승인·대행 권한 역할이거나 발행자 본인(아직 활성 임원일 때). **없는 id와 권한 없음은 같은 오류**(존재 유추 차단). 한 번만(이미 폐기면 거부), 같은 트랜잭션에서 즉시 효력 | public_settlement §7: 이 공개 결산을 폐기할 권한이 없습니다 / 이미 폐기된 |
+| `create_officer_invite` (7-1) | 로그인, **초대 관리자**(`private.invite_manager`: 열린 연도는 그 연도의 학회장 자리(없으면 부학회장), **둘 다 비었을 때만** 직전 연도의 같은 자리; 준비 중 연도는 직전 `open`·`closed` 연도의 같은 자리; 닫힌 연도는 없음). 연도 행 잠금 앞뒤에서 확인. 그 연도에 마감 요청(동결) 없음, 이메일 형식·254자 이하(앞뒤 공백 제거·소문자), 같은 조직 역할, 비어 있는 역할, 대기 초대 없음(만료된 것은 취소하고 새로 발급) | officer_invites §1·§7: 초대할 권한이 없습니다 / 이메일 형식 / 이 조직의 역할이 아닙니다 / 이미 담당 임원 / 이미 대기 중 / 마감 요청 중 |
+| `cancel_officer_invite` (7-1) | 로그인, 초대 관리자 **또는** 만든 사람(그 연도를 관리하는 연도의 활성 임원일 때: 열린 연도는 그 연도, 준비 중은 직전 연도). 없는 id와 권한 없음은 같은 오류. 대기 중인 것만. 동결 중에도 가능 | officer_invites §5·§7: 취소할 수 있는 초대가 없습니다 / 대기 중인 초대만 |
+| `accept_officer_invite` (7-1) | 로그인, 토큰 해시 일치 **그리고** `auth.users`의 확인된 이메일 = 초대 이메일(하나라도 아니면 '사용할 수 없는 초대입니다' 하나). 그 뒤 연도 → 초대 순 잠금: 대기 중, 만료 전, 연도 `open`·`pending`, 동결 없음, **만든 사람이 지금도 그 연도의 초대 관리자**, 역할 비어 있음, **그 연도에 이미 맡은 역할 없음**, 프로필이 없으면 이름 1~30자 | officer_invites §4: 각 메시지. 동시 실행은 PR 설명 |
 
 **굵게** 표시한 칸은 이 기준선 작업(2.5계단)에서 처음 테스트한 경계다. 3계단 RPC(`import_roster`·`update_student`·`set_payment_links`)와 추가 조건은 처음부터 `students_fees_test`와 변이 테스트를 함께 둔다. 각 조건을 지운 변이를 넣었을 때 기존 테스트는 모두 통과했고, `security_baseline_test`만 실패했다(아래 "변이 기록").
 
@@ -108,10 +111,10 @@
 
 ## 읽기 RPC와 헬퍼 (authenticated 실행)
 - public invoker 6개: `allowed_actions`·`my_inbox`·`request_actions`·`my_request_inbox`(호출자의 RLS로 읽음)와 영수증 RPC `save_receipt_with_items`·`update_receipt_with_items`(소유자 RLS).
-- private 헬퍼 15개(정책·Storage 정책·`allowed_actions`가 부름): `is_org_member`·`can_read_year`·`shares_org_with`·`can_write_year`·`flow_step`·`caller_step`·`can_revise`·`has_open_revision`·`sign_outcome`·`can_read_evidence`·`is_attached_evidence`·`can_read_roster`와 인자 없는 집합 헬퍼 `my_org_ids`·`my_readable_year_ids`·`my_roster_org_ids`(20261221).
+- private 헬퍼 16개(정책·Storage 정책·`allowed_actions`가 부름): `is_org_member`·`can_read_year`·`shares_org_with`·`can_write_year`·`flow_step`·`caller_step`·`can_revise`·`has_open_revision`·`sign_outcome`·`can_read_evidence`·`is_attached_evidence`·`can_read_roster`와 인자 없는 집합 헬퍼 `my_org_ids`·`my_readable_year_ids`·`my_roster_org_ids`(20261221).
   - 결과는 boolean·단계 이름, 또는 호출자 자신이 읽을 수 있는 조직·연도 번호 집합뿐이다. 호출자 자신의 권한만 판정하며, 행 내용을 돌려주지 않는다.
-  - **집합 헬퍼 3개는 정책 전용이다.** 정책이 `col in (select private.my_*_ids())`로 쓰면 행마다 `security definer` 함수를 부르지 않고 문장당 한 번만 계산한다(InitPlan). 각각 같은 이름의 스칼라 헬퍼의 집합 형태이고(`my_org_ids` = `is_org_member`, `my_readable_year_ids` = `can_read_year`, `my_roster_org_ids` = `can_read_roster`) 접근 범위는 같다: `security_baseline §9`가 모든 사용자에 대해 두 형태가 같음을 확인한다. 쓰기 RPC·Storage 정책·`shares_org_with`는 스칼라 헬퍼를 그대로 부른다.
-- 운영자용·내부용 private 함수 34개는 authenticated도 실행하지 못한다. `seed_default_categories`, 잠금·적용 헬퍼, 트리거 함수 등이 여기에 해당한다.
+  - **집합 헬퍼 4개는 정책 전용이다**(`my_handover_year_ids`는 초대·이름 정책용). 정책이 `col in (select private.my_*_ids())`로 쓰면 행마다 `security definer` 함수를 부르지 않고 문장당 한 번만 계산한다(InitPlan). 각각 같은 이름의 스칼라 헬퍼의 집합 형태이고(`my_org_ids` = `is_org_member`, `my_readable_year_ids` = `can_read_year`, `my_roster_org_ids` = `can_read_roster`) 접근 범위는 같다: `security_baseline §9`가 모든 사용자에 대해 두 형태가 같음을 확인한다. 쓰기 RPC·Storage 정책·`shares_org_with`는 스칼라 헬퍼를 그대로 부른다.
+- 운영자용·내부용 private 함수 38개는 authenticated도 실행하지 못한다. `seed_default_categories`, 잠금·적용 헬퍼, 트리거 함수 등이 여기에 해당한다.
 - 정확한 호출 계약(인자 이름·기본값·반환형)은 `verify/live_check.sql`의 `allow` 목록이 원본이다.
 
 ## 학생 명단 읽기 범위 (3계단)
@@ -172,6 +175,16 @@
 - **집행률** `get_budget_execution`은 호출자의 `can_read_year`를 확인한 뒤 definer로 승인·진행 중인 `expense`·`record` 거래의 금액 합만 돌려준다(행·거래 번호·작성자는 응답에 없다). 결재 진행액은 음수일 수 있다(수정본이 원본보다 작을 때, 다른 항목으로 옮길 때): `budgets §4`가 모든 매칭 규칙을 정확한 숫자로 확인한다.
 - **승인 화면 보호**: `approve_budget`의 `p_expected_updated_at`은 선택이다. 화면이 보낸 시각이 지금 값과 다르면(그 사이 초안이 고쳐짐) 거부한다. 생략하면 검사하지 않으므로 Web은 항상 보내야 한다.
 - 동시 쓰기: 두 RPC 모두 연도 행을 `for no key update`로 잠근 뒤(마감 요청의 `for update`가 이를 기다린다) 동결·권한을 다시 본다. 같은 연도의 편성과 승인은 서로 직렬화된다. 알려진 틈(`shortcut:` 주석): 권한(좌석·역할)은 연도 잠금을 기다리기 전에 확인하므로, 기다리는 사이 운영자가 커밋한 임원 변경은 그 호출에 반영되지 않는다(다른 쓰기 RPC와 같은 틈, 임원 변경이 앱 안으로 들어오면 잠금 뒤에 다시 확인). 초안 저장은 `clock_timestamp()`로 `updated_at`을 갱신해 한 트랜잭션 안의 연속 저장도 낡은 승인 토큰을 거부한다.
+
+## 임원 초대 (7-1, `20261227_officer_invites.sql`)
+- **토큰**: `gen_random_uuid()` 두 개를 이은 64자 hex(244비트). DB와 감사 로그에는 SHA-256(`token_hash`)만 남고, 원문은 `create_officer_invite` 응답에 한 번 나간다. 24시간, 1회용.
+- **표**: `officer_invites`는 `pending → accepted|cancelled` 한 번만 바뀌고(`guard_officer_invite`), 삭제·TRUNCATE·직접 쓰기는 거부: `officer_invites §2`. 초대받은 이메일은 표에 남고 지워지지 않는다(읽기 = 아래 범위의 임원).
+- **읽기**: 그 연도 또는 이후 연도 임원(`my_readable_year_ids`), 그리고 `my_handover_year_ids`(준비 중인 다음 연도 → 직전 연도의 활성 임원 전원; 학회장·부학회장이 모두 빈 열린 연도 → 직전 연도의 초대 관리자 한 사람). 뒤 경우에 열리는 것은 **초대 행과 수락자 이름뿐**이고 연도·멤버십·장부는 닫혀 있다: `officer_invites §6·§7`.
+- **감사**: 전용 트리거 `private.write_officer_invite_audit()`가 `target_email`을 뺀다(감사 로그는 지울 수 없다). `memberships`도 이제 감사 대상이다(20261227 이후의 추가·변경, 운영자 작업 포함). 두 표 모두 로그 읽기는 원본 행을 따라간다.
+- **preview**는 쓰기가 없고, 링크 자체를 쓸 수 없는 경우(없는 토큰·만료·취소·사용됨·다른/미확인 이메일·닫힌 연도·만든 사람의 권한 상실)에 같은 `NULL`을 돌려준다: `officer_invites §3`. 동결·이미 채워진 역할·본인의 겸직은 preview에서는 보이고 accept가 거부한다.
+- **발급자 권한**: 수락·preview 때 `invite_manager(연도) = created_by`를 다시 본다. 만든 사람이 회수되거나 자리가 바뀌거나 대행이 끝나면 남은 링크는 거부된다(행은 `pending`으로 남고, 현재 관리자가 취소한 뒤 다시 발급). 24시간 안에 같은 사람이 권한을 되찾으면 다시 유효하다: `officer_invites §5·§7`.
+- **겸직**: 초대 수락만 같은 연도의 두 번째 역할을 거부한다. 운영자 등록(겸직 허용)은 그대로다.
+- 알려진 한계: 가입이 닫혀 있어 계정이 없는 사람은 수락할 수 없다. 가입을 열기 전에 FastAPI의 멤버십 검사가 필요하다. 호출 횟수 제한은 없다(244비트).
 
 ## 연도 마감과 동결 (6-1)
 - `fiscal_year_closings`(요청 이력)는 `my_readable_year_ids()` 정책 하나로만 읽고(그 연도 또는 이후 연도 임원), 쓰기 grant가 없다. 요청은 삭제할 수 없고(`forbid_change`), 결정된 요청(`closed`·`cancelled`)과 요청의 내용(잔액·경고 스냅샷)은 트리거가 바꾸지 못하게 한다. 연도당 `requested`·`closed` 요청은 부분 고유 인덱스로 하나, 승인자는 요청자와 다른 사람이어야 한다(CHECK): `fiscal_year_close §1·§6·§7`.
@@ -235,7 +248,7 @@
 1. 행을 읽는 헬퍼(`lock_*`)나 `can_write_year`를 먼저 부르고, `revoke all ... from public, anon` 뒤 `grant execute ... to authenticated`를 둔다. definer는 `set search_path = ''`.
 2. `verify/live_check.sql`의 `allow` 목록에 호출 계약 문자열을 넣는다.
 3. 조건마다 실패 경로 테스트를 쓰고, 그 조건을 지운 변이가 테스트를 실패시키는지 확인한다.
-4. `security_baseline §2`의 세션 없는 호출 표에 추가한다(지금 34개, 검사 개수 갱신).
+4. `security_baseline §2`의 세션 없는 호출 표에 추가한다(지금 37개, 검사 개수 갱신).
 5. 이 문서의 표를 갱신한다.
 
 ## 새 테이블을 추가할 때
