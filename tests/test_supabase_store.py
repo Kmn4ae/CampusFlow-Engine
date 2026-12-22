@@ -311,6 +311,15 @@ class TestCatalogOrgScope(unittest.TestCase):
             [e.canonical_name for e in store.list_global_items(1)], ["빵", "우리우유", "시드우유", "한번"]
         )
 
+    def test_a_barcode_hit_adds_up_the_org_and_the_seed_like_every_other_read(self) -> None:
+        fake = self._fake()
+        key = dict(business_number=self.BIZ, barcode="8802222222222", canonical_name="우유")
+        fake.items = [_row(None, 9, id=1, unit_price=900, **key), _row(1, 1, id=2, unit_price=None, **key)]
+        hit = self._store(fake, 1).find_by_barcode("8802222222222")
+        assert hit is not None
+        self.assertEqual((hit.confirm_count, hit.unit_price), (10, 900))
+        self.assertIsNone(self._store(fake, 1).find_by_barcode("0000000000000"))
+
     def test_global_items_use_the_orgs_price(self) -> None:
         fake = self._fake()
         fake.items.append(_row(1, 2, id=50, business_number="999", barcode="", canonical_name="시드우유", unit_price=1500))

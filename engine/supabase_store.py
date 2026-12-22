@@ -379,10 +379,9 @@ class SupabaseCatalogStore(_PostgrestBase):
                 "barcode": f"eq.{code}",
                 **self._visible(),
                 "order": _ORG_FIRST,
-                "limit": "1",
             },
         )
-        return self._row_to_item(rows[0]) if rows else None
+        return self._row_to_item(_merge(rows, "business_number", "canonical_name")[0]) if rows else None
 
     def list_merchant_items(self, business_number: str) -> list[CatalogItemEntry]:
         biz = business_number.strip()
