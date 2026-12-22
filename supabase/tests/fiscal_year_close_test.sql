@@ -525,7 +525,7 @@ begin
     perform pg_temp.fails(format('update public.fiscal_year_closings set status = ''cancelled'', cancelled_by = %L, cancelled_at = now(),
         closing_balance_krw = 1 where id = %s', pg_temp.u(1), id3), 'P0001: 마감 요청의 내용은 바꿀 수 없습니다');
     perform pg_temp.fails('delete from public.fiscal_year_closings', 'P0001: fiscal_year_closings 기록은 수정하거나 삭제할 수 없습니다');
-    perform pg_temp.fails('truncate public.fiscal_year_closings', 'P0001: fiscal_year_closings 기록은 수정하거나 삭제할 수 없습니다');
+    perform pg_temp.fails('truncate public.fiscal_year_closings cascade', 'P0001: fiscal_year_closings 기록은 수정하거나 삭제할 수 없습니다');
 end $$;
 
 -- 7. Approval (dept-a): the 학회장 seat, not the requester, closes the year for good ---------------------------------

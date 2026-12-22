@@ -1,11 +1,12 @@
--- Two sessions at once (20261228, 20261229): what a call does while another session's call is not committed yet.
+-- Two sessions at once (20261228..20261230): what a call does while another session's call is not committed yet.
 --   1. Reordering categories and saving a budget do not wait for each other, so they cannot deadlock
 --   2. Two reorders still queue
 --   3. A budget approval that waited for an invite to be accepted looks at the seat again; anyone who has no seat to begin
 --      with is refused without waiting
 --   4. Officers who leave while another call about the same year is under way: the later call waits for the year row and
 --      then goes by what the earlier one changed
--- Run on a fresh scratch database as a superuser, after local_supabase_stubs.sql and the migrations 20261211..20261229
+--   5. A handover confirmation waits for a change of the next year's officers or status in the same way
+-- Run on a fresh scratch database as a superuser, after local_supabase_stubs.sql and the migrations 20261211..20261230
 -- (or schema.sql):  psql -v ON_ERROR_STOP=1 -f concurrency_test.sql
 -- The other sessions are dblink connections to this server. They see committed rows only, so this file commits its rows.
 -- dept-a 2026 open: 2 총무, 3 부학회장, nobody in the 학회장 seat until 4 accepts the invite.
@@ -233,6 +234,60 @@ select pg_temp.send_and_wait('second', :'save_it');
 select dblink_exec('first', 'commit');
 select * from dblink_get_result('second') t(r text);
 select pg_temp.check((select count(*) from public.budgets where fiscal_year_id = :y and created_by = pg_temp.u(7)) = 1, 'the 총무 saves it');
+select dblink_disconnect('first'), dblink_disconnect('second');
+
+-- 5. The same organizations with a closed 2025 before 2026; returns the call that confirms its handover
+create function pg_temp.confirms(p_year bigint) returns text language plpgsql as $$
+declare
+    v bigint;
+    o bigint := (select org_id from public.fiscal_years where id = p_year);
+begin
+    insert into public.fiscal_years (org_id, year, starts_on, ends_on, status, closed_at)
+    values (o, 2025, '2025-01-01', '2025-12-31', 'closed', now()) returning id into v;
+    insert into public.fiscal_year_closings (org_id, fiscal_year_id, status, closing_balance_krw, missing_evidence_count, duplicate_suspect_count,
+                                             unlinked_bank_row_count, requested_by, approved_by, approved_at)
+    values (o, v, 'closed', 0, 0, 0, 0, pg_temp.u(2), pg_temp.u(3), now()) returning id into v;
+    return format('select public.acknowledge_handover(%s)', v);
+end $$;
+create function pg_temp.confirmed(p_year bigint) returns bigint language sql as
+$$ select count(*) from public.handover_acknowledgements where next_fiscal_year_id = p_year $$;
+-- they resign, or are removed, while their confirmation waits
+select pg_temp.new_year('confirm-after-resign', array[5, 6, 7, 8]) as y \gset
+select pg_temp.confirms(:y) as confirm_it \gset
+select pg_temp.too_late(8, pg_temp.resign(:y, 8), 8, :'confirm_it', '다음 연도의 임원만 인계를 확인할 수 있습니다');
+select pg_temp.check(pg_temp.confirmed(:y) = 0, 'nobody confirms after leaving');
+select pg_temp.new_year('confirm-after-removal', array[5, 6, 7, 8]) as y \gset
+select pg_temp.confirms(:y) as confirm_it, pg_temp.asks(:y, 5, 8) as removes_8 \gset
+select pg_temp.too_late(6, :'removes_8', 8, :'confirm_it', '다음 연도의 임원만 인계를 확인할 수 있습니다');
+-- the next year itself closes first
+select pg_temp.new_year('confirm-after-close', array[5, 6, 7, 8]) as y \gset
+select pg_temp.confirms(:y) as confirm_it \gset
+begin;
+select pg_temp.as_user(7);
+select public.request_fiscal_year_close(:y, '메모') as c \gset
+commit;
+select pg_temp.too_late(5, format('select public.approve_fiscal_year_close(%s)', :c), 8, :'confirm_it',
+                        '이미 마감된 연도의 임원은 인계를 확인할 수 없습니다');
+-- the same person on two screens
+select pg_temp.new_year('confirm-twice', array[5, 6, 7, 8]) as y \gset
+select pg_temp.confirms(:y) as confirm_it \gset
+select pg_temp.too_late(8, :'confirm_it', 8, :'confirm_it', '이미 인계를 확인했습니다');
+select pg_temp.check(pg_temp.confirmed(:y) = 1, 'one confirmation');
+-- a resignation that waited for a confirmation goes through, and the confirmation stays. Meanwhile somebody who is no
+-- officer of the year (4) is refused at once
+select pg_temp.new_year('resign-after-confirm', array[5, 6, 7, 8]) as y \gset
+select pg_temp.confirms(:y) as confirm_it \gset
+select pg_temp.connect('first', 8), pg_temp.connect('second', 8);
+select dblink_exec('first', 'begin');
+select * from dblink('first', :'confirm_it') t(r text);
+select pg_temp.send_and_wait('second', pg_temp.resign(:y, 8));
+begin;
+select pg_temp.as_user(4);
+select pg_temp.refused(:'confirm_it', '다음 연도의 임원만 인계를 확인할 수 있습니다');
+commit;
+select dblink_exec('first', 'commit');
+select * from dblink_get_result('second') t(r text);
+select pg_temp.check(pg_temp.confirmed(:y) = 1 and pg_temp.officers(:y) = '567', 'both went through');
 select dblink_disconnect('first'), dblink_disconnect('second');
 
 select dblink_disconnect(c) from unnest(dblink_get_connections()) c;
