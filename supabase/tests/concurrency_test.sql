@@ -178,7 +178,8 @@ select pg_temp.new_year('stranger', array[5, 6, 7, 8]) as y \gset
 select pg_temp.asks(:y, 5, 8) as approve_it \gset
 select pg_temp.resign(:y, 8) as resign_it, replace(:'approve_it', 'approve', 'cancel') as cancel_it,
        replace(pg_temp.resign(:y, 6), 'resign_membership', 'request_membership_removal') as request_it,
-       format('select public.request_fiscal_year_close(%s, ''메모'')', :y) as close_it \gset
+       format('select public.request_fiscal_year_close(%s, ''메모'')', :y) as close_it,
+       format('select public.upsert_budget_draft(%s, ''예산'', '''', ''[]'')', :y) as save_it \gset
 select pg_temp.connect('first', 7);
 select dblink_exec('first', 'begin');
 select * from dblink('first', pg_temp.resign(:y, 7)) t(r text);
@@ -186,7 +187,8 @@ begin;
 select pg_temp.as_user(4);
 select pg_temp.refused(:'resign_it', '사직할 수 있는 내 직책이 없습니다'), pg_temp.refused(:'request_it', '이 연도의 임원만 할 수 있습니다'),
        pg_temp.refused(:'approve_it', '이 연도의 임원만 할 수 있습니다'), pg_temp.refused(:'cancel_it', '철회할 수 있는 해임 요청이 없습니다'),
-       pg_temp.refused(:'close_it', '연도 마감은 총무만 요청할 수 있습니다');
+       pg_temp.refused(:'close_it', '연도 마감은 총무만 요청할 수 있습니다'),
+       pg_temp.refused(:'save_it', '예산 편성은 총무·학회장·부학회장만 할 수 있습니다');
 commit;
 select dblink_disconnect('first');
 -- two officers approve each other's removal: the one removed first approves nothing any more
@@ -212,6 +214,26 @@ select pg_temp.new_year('both-seats', array[5, 6, 7]) as y \gset
 select pg_temp.too_late(6, pg_temp.resign(:y, 6), 5, pg_temp.resign(:y, 5),
                         '사직하면 후임을 초대할 사람이 없습니다. 비어 있는 학회장·부학회장 자리를 먼저 채워 주세요');
 select pg_temp.check(pg_temp.officers(:y) = '57', 'the 학회장 stays');
+-- 7 is 총무 and 서기 and gives up the 총무 seat: still an officer, but the budget that waited is no longer theirs to save
+select pg_temp.new_year('budget-seat-lost', array[5, 6, 7, 7]) as y \gset
+select format('select public.upsert_budget_draft(%s, ''예산'', '''', ''[]'')', :y) as save_it,
+       format('select public.resign_membership(%s, ''사유'')', m.id) as resign_it
+from public.memberships m join public.org_roles r on r.id = m.role_id where m.fiscal_year_id = :y and r.name = '총무' \gset
+select pg_temp.too_late(7, :'resign_it', 7, :'save_it', '예산 편성은 총무·학회장·부학회장만 할 수 있습니다');
+select pg_temp.check(pg_temp.officers(:y) = '567' and not exists (select 1 from public.budgets where fiscal_year_id = :y), 'nothing is saved');
+-- the other seat given up instead: the budget that waited is saved
+select pg_temp.new_year('budget-seat-kept', array[5, 6, 7, 7]) as y \gset
+select format('select public.upsert_budget_draft(%s, ''예산'', '''', ''[]'')', :y) as save_it,
+       format('select public.resign_membership(%s, ''사유'')', m.id) as resign_it
+from public.memberships m join public.org_roles r on r.id = m.role_id where m.fiscal_year_id = :y and r.name = '서기' \gset
+select pg_temp.connect('first', 7), pg_temp.connect('second', 7);
+select dblink_exec('first', 'begin');
+select * from dblink('first', :'resign_it') t(r text);
+select pg_temp.send_and_wait('second', :'save_it');
+select dblink_exec('first', 'commit');
+select * from dblink_get_result('second') t(r text);
+select pg_temp.check((select count(*) from public.budgets where fiscal_year_id = :y and created_by = pg_temp.u(7)) = 1, 'the 총무 saves it');
+select dblink_disconnect('first'), dblink_disconnect('second');
 
 select dblink_disconnect(c) from unnest(dblink_get_connections()) c;
 select 'concurrency: all checks passed' as result;

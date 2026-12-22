@@ -4872,6 +4872,14 @@ begin
     end if;
     -- the year row first (a requested close takes it for update and waits for us), then look at the freeze
     select * into y from public.fiscal_years where id = p_year for no key update;
+    -- the seat again after the lock: this may have waited for a resignation, a removal or an invite that changed who holds it
+    if not exists (
+        select 1 from public.memberships m join public.org_roles r on r.id = m.role_id
+        where m.fiscal_year_id = p_year and m.user_id = v_uid and m.status = 'active'
+          and (r.can_confirm or r.can_approve or r.can_proxy_approve)
+    ) then
+        raise exception '예산 편성은 총무·학회장·부학회장만 할 수 있습니다';
+    end if;
     if not found or not private.can_write_year(p_year) then
         raise exception '이 연도 예산은 지금 편성할 수 없습니다(열려 있고 마감 요청이 없는 연도만)';
     end if;

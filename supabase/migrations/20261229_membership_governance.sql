@@ -9,10 +9,11 @@
 --     A removal is not: a 학회장 who keeps the 부학회장 seat empty could not be removed otherwise.
 --   * Whoever was removed from a year does not manage its invites from the year before (private.invite_manager).
 -- A seat that empties this way can be filled again with create_officer_invite.
--- Also here: request_fiscal_year_close looks at the 총무 seat again once it holds the year row, as approve_budget does.
+-- Also here: request_fiscal_year_close and upsert_budget_draft look at the seat again once they hold the year row, as
+-- approve_budget does.
 -- Lock order: fiscal year, then membership_removals and memberships.
--- Run after 20261228. Do not run earlier migrations again (invite_manager, request_fiscal_year_close and the audit_log
--- policy would revert). Safe to rerun.
+-- Run after 20261228. Do not run earlier migrations again (invite_manager, request_fiscal_year_close,
+-- upsert_budget_draft and the audit_log policy would revert). Safe to rerun.
 begin;
 
 create table if not exists public.membership_removals (
@@ -360,6 +361,143 @@ begin
         (v_checks->>'chk04_unlinked_bank_rows')::integer, (v_checks->>'bank_ending_balance_krw')::bigint,
         (v_checks->>'balance_diff_krw')::bigint, p_reported_bank_balance_krw, v_uid)
     returning id into v_id;
+    return v_id;
+end;
+$$;
+
+-- The body of 20261225 with the second look at the seat after the lock
+create or replace function public.upsert_budget_draft(p_year bigint, p_title text, p_note text, p_lines jsonb)
+returns bigint
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+    v_uid uuid := auth.uid();
+    y public.fiscal_years;
+    v_title text := btrim(coalesce(p_title, ''));
+    v_note text := coalesce(p_note, '');
+    v_budget public.budgets;
+    v_id bigint;
+    e jsonb;
+    n int;
+    v_cat bigint;
+    v_event bigint;
+    v_amount bigint;
+    v_why text;
+    v_seen text[] := '{}';
+    c public.categories;
+begin
+    if v_uid is null or not exists (
+        select 1 from public.memberships m join public.org_roles r on r.id = m.role_id
+        where m.fiscal_year_id = p_year and m.user_id = v_uid and m.status = 'active'
+          and (r.can_confirm or r.can_approve or r.can_proxy_approve)
+    ) then
+        raise exception '예산 편성은 총무·학회장·부학회장만 할 수 있습니다';
+    end if;
+    if v_title = '' or char_length(v_title) > 100 then
+        raise exception '예산 제목은 1~100자로 적어 주세요';
+    end if;
+    if char_length(v_note) > 1000 then
+        raise exception '예산 메모는 1000자까지 적을 수 있습니다';
+    end if;
+    if p_lines is null or jsonb_typeof(p_lines) <> 'array' then
+        raise exception '예산 항목은 목록이어야 합니다';
+    end if;
+    if jsonb_array_length(p_lines) > 500 then
+        raise exception '예산 항목은 500개까지 넣을 수 있습니다';
+    end if;
+    -- the year row first (a requested close takes it for update and waits for us), then look at the freeze
+    select * into y from public.fiscal_years where id = p_year for no key update;
+    -- the seat again after the lock: this may have waited for a resignation, a removal or an invite that changed who holds it
+    if not exists (
+        select 1 from public.memberships m join public.org_roles r on r.id = m.role_id
+        where m.fiscal_year_id = p_year and m.user_id = v_uid and m.status = 'active'
+          and (r.can_confirm or r.can_approve or r.can_proxy_approve)
+    ) then
+        raise exception '예산 편성은 총무·학회장·부학회장만 할 수 있습니다';
+    end if;
+    if not found or not private.can_write_year(p_year) then
+        raise exception '이 연도 예산은 지금 편성할 수 없습니다(열려 있고 마감 요청이 없는 연도만)';
+    end if;
+
+    select * into v_budget from public.budgets where fiscal_year_id = p_year and status = 'draft' for update;
+    if not found then
+        insert into public.budgets (org_id, fiscal_year_id, version_no, title, note, created_by, updated_by)
+        values (y.org_id, p_year,
+                coalesce((select max(b.version_no) from public.budgets b where b.fiscal_year_id = p_year), 0) + 1,
+                v_title, v_note, v_uid, v_uid)
+        returning id into v_id;
+    else
+        v_id := v_budget.id;
+        -- clock_timestamp(): now() is the same for every save of one transaction, which would keep a stale approval token valid
+        update public.budgets set title = v_title, note = v_note, updated_by = v_uid, updated_at = clock_timestamp() where id = v_id;
+        delete from public.budget_lines where budget_id = v_id;
+    end if;
+
+    n := 0;
+    for e in select x from jsonb_array_elements(p_lines) x loop
+        n := n + 1;
+        if jsonb_typeof(e) <> 'object' or exists (
+            select 1 from jsonb_object_keys(e) k
+            where k not in ('category_id', 'event_id', 'planned_amount_krw', 'rationale')) then
+            raise exception '예산 항목 %번: 알 수 없는 칸이 있습니다', n;
+        end if;
+        if jsonb_typeof(e->'category_id') is distinct from 'number' or (e->>'category_id') !~ '^[0-9]{1,18}$' then
+            raise exception '예산 항목 %번: 항목 번호가 올바르지 않습니다', n;
+        end if;
+        v_cat := (e->>'category_id')::bigint;
+        if e->'event_id' is null or jsonb_typeof(e->'event_id') = 'null' then
+            v_event := null;
+        elsif jsonb_typeof(e->'event_id') = 'number' and (e->>'event_id') ~ '^[0-9]{1,18}$' then
+            v_event := (e->>'event_id')::bigint;
+        else
+            raise exception '예산 항목 %번: 행사 번호가 올바르지 않습니다', n;
+        end if;
+        if jsonb_typeof(e->'planned_amount_krw') is distinct from 'number' or (e->>'planned_amount_krw') !~ '^[0-9]{1,12}$' then
+            raise exception '예산 항목 %번: 금액은 0 이상의 정수여야 합니다', n;
+        end if;
+        v_amount := (e->>'planned_amount_krw')::bigint;
+        if v_amount > 100000000000 then
+            raise exception '예산 항목 %번: 금액은 1000억원까지입니다', n;
+        end if;
+        if e->'rationale' is null then
+            v_why := '';
+        elsif jsonb_typeof(e->'rationale') = 'string' then
+            v_why := e->>'rationale';
+        else
+            raise exception '예산 항목 %번: 산출 근거는 글이어야 합니다', n;
+        end if;
+        if char_length(v_why) > 500 then
+            raise exception '예산 항목 %번: 산출 근거는 500자까지입니다', n;
+        end if;
+
+        select * into c from public.categories where id = v_cat and org_id = y.org_id;
+        if not found then
+            raise exception '예산 항목 %번: 이 조직의 항목이 아닙니다', n;
+        end if;
+        if c.kind <> 'expense' then
+            raise exception '예산 항목 %번: 지출 항목만 예산에 넣을 수 있습니다', n;
+        end if;
+        if c.hidden then
+            raise exception '예산 항목 %번: 숨긴 항목은 예산에 넣을 수 없습니다', n;
+        end if;
+        if v_event is not null then
+            if not exists (select 1 from public.events ev where ev.id = v_event and ev.fiscal_year_id = p_year) then
+                raise exception '예산 항목 %번: 이 연도의 행사가 아닙니다', n;
+            end if;
+            if exists (select 1 from public.events ev where ev.id = v_event and ev.hidden) then
+                raise exception '예산 항목 %번: 숨긴 행사는 예산에 넣을 수 없습니다', n;
+            end if;
+        end if;
+        if (v_cat || ':' || coalesce(v_event::text, '-')) = any (v_seen) then
+            raise exception '예산 항목 %번: 같은 항목·행사가 이미 있습니다', n;
+        end if;
+        v_seen := v_seen || (v_cat || ':' || coalesce(v_event::text, '-'));
+
+        insert into public.budget_lines (org_id, fiscal_year_id, budget_id, category_id, event_id, planned_amount_krw, rationale)
+        values (y.org_id, p_year, v_id, v_cat, v_event, v_amount, v_why);
+    end loop;
     return v_id;
 end;
 $$;
