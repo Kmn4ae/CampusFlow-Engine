@@ -59,7 +59,7 @@ async def _read_form(request: Request) -> tuple[bytes, str | None]:
     try:
         length = int(request.headers.get("content-length", ""))
     except ValueError:
-        length = MAX_UPLOAD_BYTES + _FORM_OVERHEAD + 1  # chunked or unknown: refuse, the body cannot be bounded
+        length = 0  # not sent (chunked upload): _bounded still stops the body at the limit
     if length > MAX_UPLOAD_BYTES + _FORM_OVERHEAD:
         raise HTTPException(413, f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
     try:
@@ -76,7 +76,7 @@ async def _read_form(request: Request) -> tuple[bytes, str | None]:
         await form.close()
 
 
-read_form = _read_form  # also used by /images/to-jpeg: one memory-only multipart reader
+read_form = _read_form  # also used by /receipts/ocr and /images/to-jpeg: one memory-only multipart reader
 
 
 @router.post("/bank/parse-kb-pdf", response_model=BankParseOut, dependencies=[rate_limit("bank.parse-kb-pdf", 10, concurrent=1)])

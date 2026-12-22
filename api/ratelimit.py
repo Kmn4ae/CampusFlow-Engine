@@ -4,7 +4,7 @@ cap on calls running at the same time. Keyed by the verified user id, so one acc
 shortcut: counters live in this process's memory, so with N uvicorn workers a user gets N times the limit, and an idle
 user's empty counter stays until restart. Fine for the one-worker deployment; move to a shared store (Redis, a Postgres
 function) before running several workers or opening sign-up.
-Multipart bodies are parsed by FastAPI before dependencies run, so a limit stops the work behind it, not the upload.
+The upload routes read their body after this check. A JSON body is read before it, so those routes set max_body_size.
 """
 
 from __future__ import annotations

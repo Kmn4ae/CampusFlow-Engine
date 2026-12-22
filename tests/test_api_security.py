@@ -1,5 +1,7 @@
-"""IMP-04: security headers, a narrower CORS method list, and an .env.example without a real project reference."""
+"""IMP-04: security headers, a narrower CORS method list, and an .env.example without a real project reference.
+Also: how much of a body the API takes from a caller who is not logged in."""
 
+import asyncio
 import importlib
 import os
 import re
@@ -14,14 +16,13 @@ except ImportError:
 
 from fastapi.testclient import TestClient
 
-from api.auth import OCR_TOKEN_MIN_SECRET_BYTES
+from api.service import MAX_JSON_BYTES
 
 ORIGIN = "https://app.example"
 BASE_ENV = {
     "SUPABASE_URL": "https://x.supabase.co",
     "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_test",
     "CORS_ORIGINS": ORIGIN,
-    "OCR_TOKEN_SECRET": "t" * 40,
     "ENABLE_HSTS": "false",  # so an ENABLE_HSTS in the developer's own environment cannot change what these tests expect
 }
 BASE_HEADERS = {
@@ -59,7 +60,7 @@ class TestSecurityHeaders(unittest.TestCase):
         self.assertHardened(self.client.get("/health"))  # 200
         self.assertHardened(self.client.get("/api/v1/receipts"))  # 401 from a dependency
         self.assertHardened(self.client.get("/nope"))  # 404 from the router
-        self.assertHardened(self.client.post("/api/v1/receipts/ocr"))  # 422 from validation
+        self.assertHardened(self.client.post("/api/v1/receipts/export-excel", json={}))  # refused before the route runs
 
     def test_an_unhandled_error_page_carries_them_too(self) -> None:
         import api.app
@@ -111,6 +112,42 @@ class TestSecurityHeaders(unittest.TestCase):
         self.assertHardened(client.get("/health"))
 
 
+class TestBodyBeforeLogin(unittest.TestCase):
+    CHUNK, SENT = 64 * 1024, 2 * 1024 * 1024
+
+    def send(self, app, path: str, content_type: str) -> tuple[int, int]:
+        """(status, bytes the app took) for a 2 MB body with no token and no Content-Length."""
+        taken = status = 0
+        head = b'--b\r\nContent-Disposition: form-data; name="file"; filename="a.jpg"\r\n\r\n' if "multipart" in content_type else b""
+
+        async def receive():
+            nonlocal taken
+            body = (b"" if taken else head).ljust(self.CHUNK)
+            taken += len(body)
+            return {"type": "http.request", "body": body, "more_body": taken < self.SENT}
+
+        async def send(message):
+            nonlocal status
+            status = message.get("status", status)
+
+        headers = [(b"host", b"x"), (b"content-type", content_type.encode())]
+        asyncio.run(app({"type": "http", "http_version": "1.1", "method": "POST", "scheme": "http", "path": path, "query_string": b"", "headers": headers}, receive, send))
+        return status, taken
+
+    def test_no_post_route_reads_a_large_body_from_a_caller_without_a_token(self) -> None:
+        client, stop = _client()
+        self.addCleanup(stop)
+        spec = client.app.openapi()  # type: ignore[attr-defined]
+        paths = [path for path, methods in spec["paths"].items() if "post" in methods]  # a new route is covered the day it is added
+        self.assertIn("/api/v1/receipts/ocr", paths)
+        for path in paths:
+            for content_type in ("application/json", "multipart/form-data; boundary=b"):
+                with self.subTest(path=path, content_type=content_type):
+                    status, taken = self.send(client.app, path, content_type)
+                    self.assertIn(status, (401, 413))
+                    self.assertLessEqual(taken, MAX_JSON_BYTES + self.CHUNK)
+
+
 class TestCors(unittest.TestCase):
     def setUp(self) -> None:
         self.client, stop = _client()
@@ -158,17 +195,12 @@ class TestEnvExample(unittest.TestCase):
         self.assertEqual(re.findall(r"(?<![a-z0-9])[a-z]{20}(?![a-z0-9])", re.sub(r"[#=].*", "", self.text)), [])
 
     def test_the_new_settings_are_documented(self) -> None:
-        for name in ("OCR_TOKEN_SECRET", "OCR_TOKEN_ENFORCE", "RATE_LIMIT_ENABLED", "ENABLE_HSTS"):
+        for name in ("RATE_LIMIT_ENABLED", "ENABLE_HSTS"):
             self.assertRegex(self.text, rf"(?m)^{name}=", name)
 
-    def test_copying_the_file_unchanged_does_not_start_the_api_with_a_known_secret(self) -> None:
-        value = re.search(r"(?m)^OCR_TOKEN_SECRET=(.*)$", self.text)
-        assert value is not None
-        self.assertLess(len(value.group(1).encode()), OCR_TOKEN_MIN_SECRET_BYTES)  # startup fails until a real key replaces it
-
     def test_the_example_values_are_the_defaults_the_code_documents(self) -> None:
-        defaults = dict(re.findall(r"(?m)^(OCR_TOKEN_ENFORCE|RATE_LIMIT_ENABLED|ENABLE_HSTS)=(.*)$", self.text))
-        self.assertEqual(defaults, {"OCR_TOKEN_ENFORCE": "true", "RATE_LIMIT_ENABLED": "true", "ENABLE_HSTS": "false"})
+        defaults = dict(re.findall(r"(?m)^(RATE_LIMIT_ENABLED|ENABLE_HSTS)=(.*)$", self.text))
+        self.assertEqual(defaults, {"RATE_LIMIT_ENABLED": "true", "ENABLE_HSTS": "false"})
 
 
 if __name__ == "__main__":

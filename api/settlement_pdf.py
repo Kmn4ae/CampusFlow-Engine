@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from api.auth import CurrentUser, get_current_user
 from api.ratelimit import rate_limit
-from api.service import MAX_UPLOAD_BYTES, check_image_bytes
+from api.service import MAX_JSON_BYTES, MAX_UPLOAD_BYTES, check_image_bytes
 from api.settlement import _can_read_roster, _Rest, load_report_inputs, load_year
 from engine.converter import to_jpeg_bytes
 from engine.settlement_export import build_settlement_report
@@ -32,6 +32,7 @@ PDF_MEDIA_TYPE = "application/pdf"
 MAX_PARALLEL_PDF = 2
 MAX_PARALLEL_DOWNLOADS = 4
 MAX_EVIDENCE_IMAGES = 60
+MAX_PDF_ROWS = 5000  # Typst keeps the whole table in memory: +0.4 GB for 3,000 rows, +1.3 GB for 10,000
 EVIDENCE_BUCKET = "receipt-images"
 THUMB_SIDE, THUMB_QUALITY = 900, 72  # a 4-up cell is about 9 cm wide: 900 px is enough to read a receipt
 
@@ -136,7 +137,7 @@ async def _evidence(request: Request, rest: _Rest, year: dict[str, Any], body: S
     )
 
 
-@router.post("/settlement/export-pdf", dependencies=[rate_limit("settlement.export-pdf", 10, concurrent=1)])
+@router.post("/settlement/export-pdf", max_body_size=MAX_JSON_BYTES, dependencies=[rate_limit("settlement.export-pdf", 10, concurrent=1)])
 async def export_settlement_pdf(
     body: SettlementPdfRequest,
     request: Request,
@@ -144,7 +145,7 @@ async def export_settlement_pdf(
 ) -> Response:
     """One official A4 PDF. 404: no such year (or, for the handover sheet, no closing request). 422: the period is not
     inside the year. 403: the internal report or the bank sheet without the right to read the roster. 413: evidence
-    sheet with more than MAX_EVIDENCE_IMAGES photos."""
+    sheet with more than MAX_EVIDENCE_IMAGES photos, or any document with more than MAX_PDF_ROWS rows."""
     rest = _Rest(request, user)
     async with _slots(request, "pdf_slots", MAX_PARALLEL_PDF):  # the whole request: an evidence sheet holds up to 60 photos in memory from the first download
         year = await load_year(rest, body.fiscal_year_id, body.date_from, body.date_to)
@@ -159,6 +160,8 @@ async def export_settlement_pdf(
             data = await _bank(rest, user, year, body, start, end)
         else:
             data, images = await _evidence(request, rest, year, body, start, end)
+        if sum(len(v) for v in data.values() if isinstance(v, list)) > MAX_PDF_ROWS:
+            raise HTTPException(413, f"More than {MAX_PDF_ROWS} rows in the document: split the period.")
         content = await run_in_threadpool(render_pdf, data, images)
     stem = f"settlement_{body.doc_type}_{year['year']}"
     korean = f"{DOC_TITLES[body.doc_type]}_{year['year']}"

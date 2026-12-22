@@ -197,7 +197,7 @@
 ## 카탈로그 조직 격리 (6-3B-2, `20261226_org_scoped_catalog.sql`)
 - `catalog_merchants`·`catalog_items`·`catalog_aliases`의 `org_id`: null = 전역 시드(그 전부터 있던 행), 값 = 그 조직의 카탈로그.
 - **읽기**: 전역 시드 + 내가 멤버였던 조직의 행(`my_org_ids`, 지난 임원 포함). **쓰기**: 열린·인계 대기 연도의 활성 임원이 자기 조직 행만(`my_roster_org_ids`). 전역 시드는 authenticated 누구도 쓰지 못하고, 행을 null이나 다른 조직으로 옮길 수도 없다: `org_scoped_catalog §2·§3`. anon·TRUNCATE는 42501.
-- API는 호출자 JWT로 읽고 배운다. `SUPABASE_SECRET_KEY`를 읽지 않는다. `org_id`의 현직 임원이 아니면 영수증은 저장하고 카탈로그 학습만 건너뛴다(경고 로그). 롤백 스위치는 `CATALOG_LEARN_ENABLED=false`.
+- API는 호출자 JWT로 카탈로그를 읽기만 한다. `SUPABASE_SECRET_KEY`를 읽지 않는다. 저장·학습 경로(`/receipts/batch`·`/receipts/confirm`)는 없앴다.
 - secret key는 RLS를 우회하므로 데스크톱·배치 저장소는 `org_id`가 없으면 전역 시드만 읽고 아무것도 쓰지 않는다.
 - 조직 임원은 자기 조직 카탈로그의 행을 직접 고칠 수 있다(변경 요청·감사 로그 없음). 카탈로그는 OCR 제안용이고 장부 값이 아니다.
 - `org_id`가 있는 조직은 삭제할 수 없다(외래 키). 1210·1220을 다시 돌리면 열린 읽기 정책이 살아나거나 쓰기 권한이 회수되므로 돌리지 않는다.

@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 class TestApiApp(unittest.TestCase):
     def test_lifespan_health_and_cors(self) -> None:
-        env = {"SUPABASE_URL": "https://x.supabase.co", "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_test", "CORS_ORIGINS": "https://app.example", "OCR_TOKEN_SECRET": "t" * 40}
+        env = {"SUPABASE_URL": "https://x.supabase.co", "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_test", "CORS_ORIGINS": "https://app.example"}
         with mock.patch.dict(os.environ, env), mock.patch("engine.ReceiptOcrEngine") as engine_cls:
             import importlib
 

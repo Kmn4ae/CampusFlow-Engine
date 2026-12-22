@@ -200,7 +200,7 @@ class _Recorder(RateLimiter):
 
 class TestEndpointLimits(unittest.TestCase):
     def test_each_endpoint_carries_its_agreed_limit(self) -> None:
-        env = Env(settings=ApiSettings("http://supabase.test", "pk", ocr_token_enforce=False))
+        env = Env(settings=ApiSettings("http://supabase.test", "pk"))
         app = env.client.app
         for module in (bank, settlement, settlement_pdf):
             app.include_router(module.router)  # type: ignore[attr-defined]
@@ -209,8 +209,6 @@ class TestEndpointLimits(unittest.TestCase):
         year = {"fiscal_year_id": 1, "date_from": "2026-01-01", "date_to": "2026-12-31"}
         sent = {
             "/api/v1/receipts/ocr": client.post("/api/v1/receipts/ocr", files={"file": ("a.png", GOOD)}),
-            "/api/v1/receipts/batch": client.post("/api/v1/receipts/batch", files=[("files", ("a.png", GOOD))]),
-            "/api/v1/receipts/confirm": client.post("/api/v1/receipts/confirm", data={"payload": "{}"}),
             "/api/v1/images/to-jpeg": client.post("/api/v1/images/to-jpeg", files={"file": ("a.png", GOOD)}),
             "/api/v1/bank/parse-kb-pdf": client.post("/api/v1/bank/parse-kb-pdf", files={"file": ("a.pdf", b"%PDF")}),
             "/api/v1/settlement/export-excel": client.post("/api/v1/settlement/export-excel", json=year),
@@ -222,8 +220,6 @@ class TestEndpointLimits(unittest.TestCase):
             recorder.calls,
             [
                 ("receipts.ocr", 10, 60.0, 1),
-                ("receipts.batch", 3, 60.0, 1),
-                ("receipts.confirm", 30, 60.0, None),
                 ("images.to-jpeg", 30, 60.0, 2),
                 ("bank.parse-kb-pdf", 10, 60.0, 1),
                 ("settlement.export-excel", 10, 60.0, 1),
@@ -232,7 +228,7 @@ class TestEndpointLimits(unittest.TestCase):
         )
 
     def test_the_real_limiter_stops_the_eleventh_ocr_but_not_the_other_endpoints(self) -> None:
-        env = Env(settings=ApiSettings("http://supabase.test", "pk", ocr_token_enforce=False))
+        env = Env(settings=ApiSettings("http://supabase.test", "pk"))
         codes = [env.client.post("/api/v1/receipts/ocr", files={"file": ("a.png", GOOD)}).status_code for _ in range(11)]
         self.assertEqual(codes, [200] * 10 + [429])
         self.assertEqual(env.client.post("/api/v1/receipts/ocr", files={"file": ("a.png", GOOD)}).headers["retry-after"].isdigit(), True)

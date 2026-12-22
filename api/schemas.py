@@ -1,23 +1,19 @@
-from typing import Any, Literal
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
-from engine.parser import is_valid_korean_biz_number
-from engine.schemas import LineItem, ReceiptData, ReceiptValidation, compute_balance
+from engine.schemas import LineItem, ReceiptData
 
 
-class LineItemIn(BaseModel):
+class LineItemOut(BaseModel):
     name: str
     quantity: int = 1
     unit_price: int | None = None
     amount: int = 0
     barcode: str = ""
-    raw_name: str = ""  # OCR-time text: catalog alias learning compares it with the confirmed name
+    raw_name: str = ""  # OCR-time text
     confidence: float = 1.0
     raw_line: str = ""
-
-
-class LineItemOut(LineItemIn):
     suggested_name: str = ""
     match_score: float | None = None
 
@@ -38,7 +34,9 @@ class ReceiptValidationOut(BaseModel):
     image_quality_poor: bool = False
 
 
-class _ReceiptFields(BaseModel):
+class ReceiptOut(BaseModel):
+    """What OCR read plus what the server computed from it; raw_lines and bboxes are never exposed."""
+
     merchant_name: str = ""
     raw_merchant_name: str = ""
     business_number: str = ""
@@ -50,33 +48,6 @@ class _ReceiptFields(BaseModel):
     representative: str = ""
     approval_number: str = ""
     file_hash: str = ""
-
-
-class ReceiptIn(_ReceiptFields):
-    items: list[LineItemIn] = []
-
-    def to_receipt_data(self) -> ReceiptData:
-        data = ReceiptData(
-            **self.model_dump(exclude={"items"}),
-            items=[LineItem(**it.model_dump()) for it in self.items],
-        )
-        # Fresh validation (no OCR context): the caller refreshes the balance and classifies the format
-        items_sum, expected, diff, balanced, tax_ok = compute_balance(data)
-        data.validation = ReceiptValidation(
-            items_sum=items_sum,
-            expected_total=expected,
-            diff_amount=diff,
-            is_balanced=balanced,
-            has_low_confidence=False,
-            business_number_valid=is_valid_korean_biz_number(data.business_number) if data.business_number else None,
-            tax_consistent=tax_ok,
-        )
-        return data
-
-
-class ReceiptOut(_ReceiptFields):
-    """The editable fields plus server-computed ones; raw_lines and bboxes are never exposed."""
-
     items: list[LineItemOut] = []
     suggested_merchant_name: str = ""
     merchant_confidence: float | None = None
@@ -85,32 +56,10 @@ class ReceiptOut(_ReceiptFields):
     duplicate_of_id: int | None = None
     duplicate_reason: str = ""
     validation: ReceiptValidationOut | None = None
-    ocr_token: str = ""  # signed by the server; send it back with /receipts/confirm
 
 
 def receipt_to_out(data: ReceiptData) -> ReceiptOut:
     return ReceiptOut.model_validate(data, from_attributes=True)
-
-
-class ConfirmReceiptRequest(BaseModel):
-    receipt: ReceiptIn
-    update_if_duplicate: bool = False
-    learn_catalog_only: bool = False  # still accepted (the web app sends it); it has no effect
-    org_id: int | None = None  # the org whose catalog learns this receipt; None: nothing is learned
-    source_filename: str = ""
-    ocr_token: str = ""  # from ReceiptOut, unchanged
-    edit_reason: str = ""  # shortcut: accepted and not stored or logged yet; add a column or an audit line when a reason must be kept
-
-
-class SaveResultOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    receipt_id: int
-    is_duplicate: bool = False
-    duplicate_reason: str = ""
-    image_path: str = ""
-    image_backfilled: bool = False
-    updated_existing: bool = False
 
 
 class ReceiptSummaryOut(BaseModel):
@@ -151,15 +100,6 @@ class ReceiptDetailOut(ReceiptSummaryOut):
     warnings: list[str] = []
     updated_at: str = ""
     items: list[ReceiptDetailItemOut] = []
-
-
-class BatchFileOutcome(BaseModel):
-    filename: str
-    status: Literal["ok", "duplicate", "skipped", "error"]
-    receipt: ReceiptOut | None = None
-    receipt_id: int | None = None
-    duplicate_of_id: int | None = None
-    error: str | None = None
 
 
 class ExportExcelRequest(BaseModel):
