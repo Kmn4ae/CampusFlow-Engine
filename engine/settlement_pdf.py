@@ -198,7 +198,7 @@ def handover_data(org: str, year: dict[str, Any], closing: dict[str, Any], names
         ("장부 기말 잔액", won(closing["closing_balance_krw"])),
         ("보고한 통장 잔액", "입력 안 함" if reported is None else won(reported)),
         ("은행 원장 마지막 잔액", "은행 원장 없음" if bank_end is None else won(bank_end)),
-        ("장부 − 은행 원장 차이", "해당 없음" if diff is None else won(diff)),  # the DB computes ledger minus bank
+        ("은행 − 장부 차이", "해당 없음" if diff is None else won(diff)),  # the DB computes bank minus ledger (20261231)
         ("증빙 없는 지출", f"{closing['missing_evidence_count']}건"),
         ("중복 의심 증빙", f"{closing['duplicate_suspect_count']}건"),
         ("연결 안 된 은행 행", f"{closing['unlinked_bank_row_count']}건"),
