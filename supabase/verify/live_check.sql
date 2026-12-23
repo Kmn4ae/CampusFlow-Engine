@@ -14,7 +14,7 @@
 --   같은 뜻인데 표기만 다르면 storage_ok를 그 표기로 고치는 PR을, 뜻이 다르면 정책을 고치는 마이그레이션을 연다.
 --   라이브 보안 확인 완료 = 이 파일 통과, 또는 실패 행이 모두 위 절차로 분류·처리됨.
 --
--- 측정 기준(20261232 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
+-- 측정 기준(20261234 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
 --   public·private 함수 112개(public 53, private 59), security definer 93개, authenticated 실행 69개, anon 실행 1개(get_public_settlement 하나, anon_ok),
 --   PUBLIC 실행 0개.
 --   숫자는 function_counts 행이 매번 다시 센다. (20261231까지: 111개 = public 52, private 59, definer 92, authenticated 68; 20261229까지: 110개 = public 51, private 59, definer 91, authenticated 67; 20261228까지: 102개 = public 47, private 55, definer 84, authenticated 63; 20261227까지: 101개 = public 47, private 54, definer 83; 20261224까지: 87개 = public 40, private 47, definer 72, authenticated 55, anon 1; 20261223까지: 82개 = public 37, private 45, definer 68, authenticated 52, anon 0;
@@ -115,11 +115,12 @@ allow(sig) as (values
 anon_ok(sig) as (values
   ('public.get_public_settlement(p_share_slug text) returns jsonb')),
 -- storage.objects에 있어도 되는 정책: 영수증 사진 4개, 서버가 저장한 식 그대로(pg_policies 표기, 대상 authenticated).
--- 조회 = 내 폴더 또는 내가 읽을 수 있는 거래의 증빙, 갱신·삭제 = 내 폴더이면서 어느 거래에도 붙지 않은 파일.
+-- 조회 = 내 폴더 또는 내가 읽을 수 있는 거래의 증빙, 추가 = 내 폴더이면서 내가 열린·준비 중 연도의 현직 임원(20261234),
+-- 갱신·삭제 = 내 폴더이면서 어느 거래에도 붙지 않은 파일.
 -- 다른 버킷 정책이 필요하면 이름·식·이유를 적어 넣는다(허용 정책은 OR로 합쳐지므로, 목록 밖 정책 하나가 공유 규칙을 넓힐 수 있다).
 storage_ok(name, cmd, qual, wcheck) as (values
   ('receipt_images_owner_select', 'SELECT', $q$((bucket_id = 'receipt-images'::text) AND (((storage.foldername(name))[1] = (( SELECT auth.uid() AS uid))::text) OR private.can_read_evidence(name)))$q$, null),
-  ('receipt_images_owner_insert', 'INSERT', null, $q$((bucket_id = 'receipt-images'::text) AND ((storage.foldername(name))[1] = (( SELECT auth.uid() AS uid))::text))$q$),
+  ('receipt_images_owner_insert', 'INSERT', null, $q$((bucket_id = 'receipt-images'::text) AND ((storage.foldername(name))[1] = (( SELECT auth.uid() AS uid))::text) AND (EXISTS ( SELECT private.my_roster_org_ids() AS my_roster_org_ids)))$q$),
   ('receipt_images_owner_update', 'UPDATE', $q$((bucket_id = 'receipt-images'::text) AND ((storage.foldername(name))[1] = (( SELECT auth.uid() AS uid))::text) AND (NOT private.is_attached_evidence(name)))$q$, $q$((bucket_id = 'receipt-images'::text) AND ((storage.foldername(name))[1] = (( SELECT auth.uid() AS uid))::text) AND (NOT private.is_attached_evidence(name)))$q$),
   ('receipt_images_owner_delete', 'DELETE', $q$((bucket_id = 'receipt-images'::text) AND ((storage.foldername(name))[1] = (( SELECT auth.uid() AS uid))::text) AND (NOT private.is_attached_evidence(name)))$q$, null)),
 -- 카탈로그 3개 표(20261226)의 정책: SELECT = 전역 시드 + 내 조직, 쓰기 = 명단 권한(현직) 조직의 행만. 전역 시드는 아무도 쓰지 못한다
@@ -224,18 +225,18 @@ from (select string_agg(format('%s: %s %s%s', r.tbl, g.role, k.priv,
                  then pg_catalog.has_any_column_privilege(g.role, 'public.' || r.tbl, k.priv)
                  else pg_catalog.has_table_privilege(g.role, 'public.' || r.tbl, k.priv) end) a
 union all
--- 8b. 영수증·카탈로그 표 5개(20261220): RLS 켜짐, anon 권한 0, authenticated는 SELECT (영수증 두 표는 소유자 RLS 아래 쓰기도),
+-- 8b. 영수증·카탈로그 표 5개(20261220): RLS 켜짐, anon 권한 0, authenticated는 SELECT (영수증 두 표는 20261233부터 읽기만),
 --     TRUNCATE·REFERENCES·TRIGGER는 없음. 카탈로그 쓰기(20261226)는 호출자 JWT로 하고 행은 8c의 정책이 가른다. (MAINTAIN은 PG17에만 있어 여기서 묻지 않음)
 select 'legacy_tables', detail is null, detail
 from (select string_agg(format('%s: %s %s', r.tbl, g.role, k.priv), E'\n' order by r.tbl, g.role, k.priv) as detail
-      from (values ('receipts', true), ('receipt_items', true), ('catalog_merchants', true), ('catalog_items', true),
-                   ('catalog_aliases', true)) r(tbl, owner_writes)
+      from (values ('receipts', false), ('receipt_items', false), ('catalog_merchants', true), ('catalog_items', true),
+                   ('catalog_aliases', true)) r(tbl, writes)
       cross join (values ('anon'), ('authenticated')) g(role)
       cross join (values ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) k(priv)
       where case when pg_catalog.to_regclass('public.' || r.tbl) is null then true -- a missing table lists every privilege (does not abort)
                  when g.role = 'authenticated' and k.priv = 'SELECT'
                  then not pg_catalog.has_table_privilege(g.role, 'public.' || r.tbl, k.priv)
-                 when g.role = 'authenticated' and k.priv in ('INSERT', 'UPDATE', 'DELETE') and r.owner_writes
+                 when g.role = 'authenticated' and k.priv in ('INSERT', 'UPDATE', 'DELETE') and r.writes
                  then not pg_catalog.has_table_privilege(g.role, 'public.' || r.tbl, k.priv)
                  when k.priv in ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES') -- a column-only grant counts as access too
                  then pg_catalog.has_any_column_privilege(g.role, 'public.' || r.tbl, k.priv)
@@ -268,7 +269,7 @@ select 'ledger_view',
                      where table_schema = 'public' and table_name = 'ledger_entries' and column_name = 'duplicate_suspect'),
        null
 union all
--- 10. Storage 정책 4개가 기대한 식 그대로(20261215_evidence_storage 또는 대시보드 입력). 다르면 실제 식을 보여 준다
+-- 10. Storage 정책 4개가 기대한 식 그대로(20261215_evidence_storage·20261234 또는 대시보드 입력). 다르면 실제 식을 보여 준다
 select 'storage_policies', detail is null, detail
 from (select string_agg(format('%s: %s', k.name, coalesce(
                (select format('[%s %s to %s] using %s check %s', p.permissive, p.cmd, p.roles::text,

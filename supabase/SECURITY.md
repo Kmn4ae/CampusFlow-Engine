@@ -3,7 +3,7 @@
 장부 DB의 권한 경계와, 그 경계를 지키는 테스트를 한곳에 정리한다. 새 RPC나 정책을 추가하는 PR은 이 문서, `verify/live_check.sql`의 허용 목록, 실패 경로 테스트, 변이 테스트를 함께 갱신한다.
 
 ## 원칙
-- **쓰기는 security definer RPC 42개와 승인된 변경 요청으로만 한다.** 업무 테이블에는 쓰기 grant도 쓰기 정책도 없다. 직접 쓰기는 42501로 막힌다(`ledger_approval §3·§9`, `change_requests §9`, `evidence §9`, `students_fees §7`, `bank_rows §4`, `event_fees §3·§8`, `refund_engine §9`, `fiscal_year_close §1`, `public_settlement §1`, `budgets §1`, `officer_invites §2`, `membership_governance §1`, `handover_acknowledgements §1`). 예외는 영수증 2개 표(소유자 RLS)와 카탈로그 3개 표(조직 RLS, 아래 "카탈로그 조직 격리")뿐이다.
+- **쓰기는 security definer RPC 42개와 승인된 변경 요청으로만 한다.** 업무 테이블에는 쓰기 grant도 쓰기 정책도 없다. 직접 쓰기는 42501로 막힌다(`ledger_approval §3·§9`, `change_requests §9`, `evidence §9`, `students_fees §7`, `bank_rows §4`, `event_fees §3·§8`, `refund_engine §9`, `fiscal_year_close §1`, `public_settlement §1`, `budgets §1`, `officer_invites §2`, `membership_governance §1`, `handover_acknowledgements §1`). 예외는 카탈로그 3개 표(조직 RLS, 아래 "카탈로그 조직 격리")뿐이다.
 - **읽기는 RLS SELECT 정책이 정한다.** 업무 테이블 30개에 SELECT 정책이 하나씩 있고, 정책은 `private` 헬퍼만 부른다(42P17 방지).
 - **anon이 실행할 수 있는 함수는 `get_public_settlement(p_share_slug text)` 하나뿐이다.** 나머지 public·private 전체는 막혀 있다(`security_baseline §1`: 나머지는 42501, 이 하나는 호출해 NULL을 확인하고 anon 실행 가능 함수가 정확히 1개임을 센다, `live_check`의 `anon_execute_none` + `anon_ok` 예외 목록). 이유와 범위는 아래 "공개 결산" 절.
 - **로그인했지만 사용자가 없는 세션**(`auth.uid()` = null)은 42개 RPC 모두에서 첫 가드에 막히고, 아무것도 쓰지 않는다(`security_baseline §2`).
@@ -116,10 +116,10 @@
 `submit_transaction`·`cancel_transaction`·`attach_evidence` 등은 본문에서 `author_id <> auth.uid()`로 작성자를 확인한다. 세션이 없으면 이 비교가 NULL이 되어 거부하지 못한다. 지금은 모든 RPC가 이 비교 전에 `lock_transaction`·`lock_request`·`can_write_year`·`can_revise`를 거치고, 세션이 없으면 이 헬퍼들이 거부하기 때문에 안전하다. 이 순서는 `security_baseline §2`가 고정한다. 새 RPC도 행을 읽는 헬퍼나 쓰기 권한 헬퍼를 먼저 부른다.
 
 ## 읽기 RPC와 헬퍼 (authenticated 실행)
-- public invoker 6개: `allowed_actions`·`my_inbox`·`request_actions`·`my_request_inbox`(호출자의 RLS로 읽음)와 영수증 RPC `save_receipt_with_items`·`update_receipt_with_items`(소유자 RLS).
+- public invoker 6개: `allowed_actions`·`my_inbox`·`request_actions`·`my_request_inbox`(호출자의 RLS로 읽음)와 영수증 RPC `save_receipt_with_items`·`update_receipt_with_items`(표의 쓰기 권한이 없어 로그인 사용자가 부르면 42501, 데스크톱의 secret key만 씀).
 - private 헬퍼 16개(정책·Storage 정책·`allowed_actions`가 부름): `is_org_member`·`can_read_year`·`shares_org_with`·`can_write_year`·`flow_step`·`caller_step`·`can_revise`·`has_open_revision`·`sign_outcome`·`can_read_evidence`·`is_attached_evidence`·`can_read_roster`와 인자 없는 집합 헬퍼 `my_org_ids`·`my_readable_year_ids`·`my_roster_org_ids`(20261221).
   - 결과는 boolean·단계 이름, 또는 호출자 자신이 읽을 수 있는 조직·연도 번호 집합뿐이다. 호출자 자신의 권한만 판정하며, 행 내용을 돌려주지 않는다.
-  - **집합 헬퍼 4개는 정책 전용이다**(`my_handover_year_ids`는 초대·이름 정책용). 정책이 `col in (select private.my_*_ids())`로 쓰면 행마다 `security definer` 함수를 부르지 않고 문장당 한 번만 계산한다(InitPlan). 각각 같은 이름의 스칼라 헬퍼의 집합 형태이고(`my_org_ids` = `is_org_member`, `my_readable_year_ids` = `can_read_year`, `my_roster_org_ids` = `can_read_roster`) 접근 범위는 같다: `security_baseline §9`가 모든 사용자에 대해 두 형태가 같음을 확인한다. 쓰기 RPC·Storage 정책·`shares_org_with`는 스칼라 헬퍼를 그대로 부른다.
+  - **집합 헬퍼 4개는 정책 전용이다**(`my_handover_year_ids`는 초대·이름 정책용). 정책이 `col in (select private.my_*_ids())`로 쓰면 행마다 `security definer` 함수를 부르지 않고 문장당 한 번만 계산한다(InitPlan). 각각 같은 이름의 스칼라 헬퍼의 집합 형태이고(`my_org_ids` = `is_org_member`, `my_readable_year_ids` = `can_read_year`, `my_roster_org_ids` = `can_read_roster`) 접근 범위는 같다: `security_baseline §9`가 모든 사용자에 대해 두 형태가 같음을 확인한다. 쓰기 RPC·`shares_org_with`·Storage의 조회·갱신·삭제 정책은 스칼라 헬퍼를 그대로 부르고, Storage의 추가 정책은 `my_roster_org_ids`를 쓴다.
 - 운영자용·내부용 private 함수 43개는 authenticated도 실행하지 못한다. `seed_default_categories`, 잠금·적용 헬퍼, 트리거 함수 등이 여기에 해당한다.
 - 정확한 호출 계약(인자 이름·기본값·반환형)은 `verify/live_check.sql`의 `allow` 목록이 원본이다.
 
@@ -154,6 +154,12 @@
 - `fee_policies`(연도별 환불 세칙)는 개인정보가 아니어서 조직 임원이 읽는다. 승인된 변경 요청 `fee_policy`로만 새 **버전**이 생기고, 행은 고치거나 지우지 않는다(트리거). 적용 중인 세칙 = 가장 최근 연도의 최신 버전: `refund_engine §3`.
 - 입학 구분(`students.entry_type`, 요율표를 고름)은 금액에 영향을 주므로 변경 요청 `student_entry_type`으로만 바꾼다. 요청은 명단 열람 범위(`can_read_roster`)만 읽는다.
 - 감사 로그에는 계산 기록의 `reason`(조정 사유 자유 입력)과 추가 증빙의 `label`을 남기지 않는다: `refund_engine §9`.
+
+## 증빙 올리기와 옛 영수증 표 (`20261233_receipts_read_only.sql`·`20261234_storage_upload_officers.sql`)
+- **올리기**: `receipt-images` 버킷에는 자기 폴더(`<uid>/…`)에, 열린·준비 중 연도의 활성 임원만 새 파일을 올린다(`private.my_roster_org_ids`, 명단 읽기와 같은 사람들). 마감한 연도에만 자리가 있는 사람·물러난 사람·자리가 없는 계정은 42501이다: `evidence §10`.
+- 기존 파일 위에 올리는 것(upsert)도 먼저 INSERT 조건을 통과해야 하므로 같은 규칙이다. 조회·갱신·삭제 조건은 바꾸지 않았다. 자리를 잃은 사람도 자기가 올린 파일은 보고, 거래에 붙지 않은 것은 지울 수 있다: `evidence §7·§10`.
+- `storage.objects`의 소유자는 `supabase_storage_admin`이라 SQL Editor가 거부할 수 있다. 그때는 `20261234` 머리말의 식을 Dashboard > Storage > Policies에 넣고 `live_check`의 `storage_policies`로 확인한다.
+- **옛 영수증 표**(`receipts`·`receipt_items`): 로그인 사용자는 자기 행을 읽기만 한다. 쓰는 화면과 API가 없어졌고, 데스크톱·배치는 secret key로 쓴다: `security_baseline §10`, `live_check`의 `legacy_tables`. 1210의 쓰기 정책은 남아 있지만 표 권한이 없어 효력이 없다. 1220을 다시 돌리면 쓰기 권한이 되살아나므로 돌리지 않는다.
 
 ## 감사 로그(`audit_log`) 읽기 범위
 - `audit_log.transaction_id`(20261221)는 `student_payments`·`event_payments`·`student_refunds`·`transaction_evidences` 행의 거래 번호를 새 행(없으면 옛 행)에서 읽는 **생성 열**이다. 이 로그는 수정할 수 없어서 UPDATE 백필 대신 생성 열을 쓴다. 읽기 정책은 이 열로 거래를 `exists` 확인하고(값이 없는 과거 납부 로그는 예전처럼 거래 없이 허용), 인덱스 `audit_log_transaction_id`가 거래별 연결 이력 조회를 받친다. 정책의 조직 판정은 기록된 행의 `org_id`를 `my_roster_org_ids()`와 비교한다. 의미는 20261219와 같다.
@@ -275,6 +281,8 @@
 
 초대 관리자 조회 PR(`20261232`)의 변이 17개 중 16개를 `officer_invites`·`membership_governance`·`security_baseline`·`live_check`가 잡았다. 남은 1개는 결과가 같다: "그 연도를 읽는 사람" 대신 "그 조직의 open·pending 연도 임원"에게 알리는 것으로, 열린 연도보다 앞선 연도가 `pending`일 때만 달라지는데 RPC로는 그 상태가 되지 않는다(`open_next_fiscal_year`는 앞 연도의 마감을 요구). 대상: 알리는 범위(모두에게·둘 중 하나만·둘 다 만족할 때·조직 전체·그 연도 임원만·본인일 때만·해임된 사람 제외), 답(학회장 자리·부른 사람), `security definer`, `search_path`, anon·PUBLIC·authenticated 실행 권한.
 
+증빙 올리기·옛 영수증 표 PR(`20261233`·`20261234`)의 변이 38개는 모두 `evidence`·`security_baseline`·`live_check`가 잡았다(마이그레이션과 `schema.sql`을 따로 망가뜨림). 정책의 명령·대상 역할을 넓힌 것과 `schema.sql`에서 표 권한을 남긴 것 8개는 `live_check`만 잡았다. 대상: 자리 조건(제거·마감 연도 포함·다른 헬퍼·부정·or), 폴더·버킷 조건, 정책의 명령·대상 역할, 옛 정책을 남긴 채 추가·지우기만 함, 표 2개의 쓰기 권한 3종, 읽기 권한과 secret key 쓰기의 유지, 표 유무 확인.
+
 `live_check.sql` 변이(로컬, 모두 해당 행이 false): anon 권한 부여, PUBLIC 권한 부여, ACL NULL인 새 함수, 기본 권한으로 생긴 새 public 함수, definer의 search_path 변경·제거, authenticated 권한 회수, 오버로드 추가, 인자 기본값 변경, 테이블 권한 PUBLIC 경유 부여(TRUNCATE)·뷰 anon 조회, 열 하나만 anon 조회 부여, Storage 정책 식 NULL·조건 부정 뒤집기·대상 역할에 anon 추가, 목록 밖 Storage 정책 추가, 한 표의 정책을 지우고 다른 표에 정책 추가, 업무 테이블에 쓰기 정책 추가, authenticated의 SELECT 회수, storage.objects RLS 끄기, 학생회비 항목 숨김·표시 해제. 확장 함수는 `ext=<이름>`으로 분류되어 나온다.
 
 ## 새 RPC를 추가할 때
@@ -285,4 +293,4 @@
 5. 이 문서의 표를 갱신한다.
 
 ## 새 테이블을 추가할 때
-Supabase 기본 권한(`default_acl` 행) 때문에 public의 새 테이블에는 anon·authenticated 전체 권한이 붙는다(2026-12-13 라이브 확인). 같은 마이그레이션에서 `revoke`하고, `verify/live_check.sql`의 `t` 목록에 넣는다. 목록에 없는 표는 `tables_rls_on`·`policies_one_select_each`·`table_grants`가 보지 않는다. 영수증·카탈로그 5개 표는 정책이 표마다 달라 `t` 목록에 넣지 않고 `legacy_tables` 검사가 따로 본다(anon 0, authenticated는 읽기·쓰기를 RLS 아래에서, TRUNCATE·REFERENCES·TRIGGER 없음). 카탈로그 3개 표의 정책 식은 `catalog_policies`가 본다. 참고: PG17의 `MAINTAIN` 권한은 다른 업무 표에 아직 남아 있다(PostgREST로는 쓸 수 없음).
+Supabase 기본 권한(`default_acl` 행) 때문에 public의 새 테이블에는 anon·authenticated 전체 권한이 붙는다(2026-12-13 라이브 확인). 같은 마이그레이션에서 `revoke`하고, `verify/live_check.sql`의 `t` 목록에 넣는다. 목록에 없는 표는 `tables_rls_on`·`policies_one_select_each`·`table_grants`가 보지 않는다. 영수증·카탈로그 5개 표는 정책이 표마다 달라 `t` 목록에 넣지 않고 `legacy_tables` 검사가 따로 본다(anon 0, authenticated는 영수증 2개 표는 읽기만, 카탈로그 3개 표는 읽기·쓰기를 RLS 아래에서, TRUNCATE·REFERENCES·TRIGGER 없음). 카탈로그 3개 표의 정책 식은 `catalog_policies`가 본다. 참고: PG17의 `MAINTAIN` 권한은 다른 업무 표에 아직 남아 있다(PostgREST로는 쓸 수 없음).
