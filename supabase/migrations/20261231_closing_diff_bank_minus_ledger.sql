@@ -7,6 +7,12 @@
 -- Run after 20261230. Do not run 20261223 again (the old sign would return). Safe to rerun.
 begin;
 
+-- A close request already under way could store the old sign after the check below. So this waits for everyone who has read
+-- the table (a request reads it before it computes), and new ones wait for this. After 5 seconds it gives up and changes
+-- nothing: run it again.
+set local lock_timeout = '5s';
+lock table public.fiscal_year_closings in access exclusive mode;
+
 do $$
 begin
     if pg_catalog.pg_get_functiondef('private.year_close_checks(bigint)'::regprocedure) like '%v_balance - v_bank_end%'
