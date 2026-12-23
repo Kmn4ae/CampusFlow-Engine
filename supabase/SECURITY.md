@@ -7,7 +7,7 @@
 - **읽기는 RLS SELECT 정책이 정한다.** 업무 테이블 30개에 SELECT 정책이 하나씩 있고, 정책은 `private` 헬퍼만 부른다(42P17 방지).
 - **anon이 실행할 수 있는 함수는 `get_public_settlement(p_share_slug text)` 하나뿐이다.** 나머지 public·private 전체는 막혀 있다(`security_baseline §1`: 나머지는 42501, 이 하나는 호출해 NULL을 확인하고 anon 실행 가능 함수가 정확히 1개임을 센다, `live_check`의 `anon_execute_none` + `anon_ok` 예외 목록). 이유와 범위는 아래 "공개 결산" 절.
 - **로그인했지만 사용자가 없는 세션**(`auth.uid()` = null)은 42개 RPC 모두에서 첫 가드에 막히고, 아무것도 쓰지 않는다(`security_baseline §2`).
-- Security Advisor `authenticated_security_definer_function_executable`(0029)에 나올 것으로 예상하는 46건(라이브 적용 전 계산)은 아래 표의 의도된 RPC(쓰기 42개 + 초대 미리보기 1개 + 마감 준비 상태 조회 1개 + 공개 결산 읽기 1개 + 예산 집행 조회 1개)다. 공개 결산 읽기는 anon 쪽 경고(0028 `anon_security_definer_function_executable`)에도 1건 나온다. 의도된 예외다. 권한을 회수하지 않는다.
+- Security Advisor `authenticated_security_definer_function_executable`(0029)에 나올 것으로 예상하는 47건(라이브 적용 전 계산)은 아래 표의 의도된 RPC(쓰기 42개 + 초대 미리보기 1개 + 초대 관리자 조회 1개 + 마감 준비 상태 조회 1개 + 공개 결산 읽기 1개 + 예산 집행 조회 1개)다. 공개 결산 읽기는 anon 쪽 경고(0028 `anon_security_definer_function_executable`)에도 1건 나온다. 의도된 예외다. 권한을 회수하지 않는다.
 - `private` 스키마는 Data API에 노출하지 않는다. 그래도 정책과 `allowed_actions`가 호출자 권한으로 부르기 때문에 authenticated에 USAGE와 EXECUTE가 필요하다. 이렇게 열어 둔 헬퍼 16개는 아래 목록에 있다.
 
 ## 확인 방법
@@ -188,6 +188,7 @@
 - **읽기**: 그 연도 또는 이후 연도 임원(`my_readable_year_ids`), 그리고 `my_handover_year_ids`(준비 중인 다음 연도 → 직전 연도의 활성 임원 전원; 학회장·부학회장이 모두 빈 열린 연도 → 직전 연도의 초대 관리자 한 사람). 뒤 경우에 열리는 것은 **초대 행과 수락자 이름뿐**이고 연도·멤버십·장부는 닫혀 있다: `officer_invites §6·§7`.
 - **감사**: 전용 트리거 `private.write_officer_invite_audit()`가 `target_email`을 뺀다(감사 로그는 지울 수 없다). `memberships`도 이제 감사 대상이다(20261227 이후의 추가·변경, 운영자 작업 포함). 두 표 모두 로그 읽기는 원본 행을 따라간다.
 - **preview**는 쓰기가 없고, 링크 자체를 쓸 수 없는 경우(없는 토큰·만료·취소·사용됨·다른/미확인 이메일·닫힌 연도·만든 사람의 권한 상실)에 같은 `NULL`을 돌려준다: `officer_invites §3`. 동결·이미 채워진 역할·본인의 겸직은 preview에서는 보이고 accept가 거부한다.
+- **관리자 조회**(`get_year_invite_manager(연도)`, `20261232_invite_manager_rpc.sql`): 쓰기가 없고, `private.invite_manager`의 답을 그 연도를 읽는 사람(`can_read_year`)과 `my_handover_year_ids`에 드는 직전 연도 임원에게만 준다. 나머지(다른 조직·물러난 사람·세션 없음·없는 연도)는 모두 관리자가 없는 연도와 같은 `NULL`이다: `officer_invites §6·§7`, `membership_governance §7`, `security_baseline §2`. 다음 연도의 해임 기록은 직전 연도 임원에게 보이지 않지만, 학회장이 현직인데 부학회장이 관리자라는 답에서 학회장이 다음 연도에서 해임됐음을 알 수 있다. 초대할 차례가 넘어온 것을 알리는 것이 목적이므로 의도된 공개다.
 - **발급자 권한**: 수락·preview 때 `invite_manager(연도) = created_by`를 다시 본다. 만든 사람이 회수되거나 자리가 바뀌거나 대행이 끝나면 남은 링크는 거부된다(행은 `pending`으로 남고, 현재 관리자가 취소한 뒤 다시 발급). 24시간 안에 같은 사람이 권한을 되찾으면 다시 유효하다: `officer_invites §5·§7`.
 - **겸직**: 초대 수락만 같은 연도의 두 번째 역할을 거부한다. 운영자 등록(겸직 허용)은 그대로다.
 - 알려진 한계: 가입이 닫혀 있어 계정이 없는 사람은 수락할 수 없다. 가입을 열기 전에 FastAPI의 멤버십 검사가 필요하다. 호출 횟수 제한은 없다(244비트).
@@ -271,6 +272,8 @@
 7-2 PR(임원 사직·해임)의 변이 155개 중 153개를 `membership_governance`·`concurrency`·`budgets`·`security_baseline`·`officer_invites`·`live_check`가 잡았다(처음 6개가 살아남아 테스트 4건을 보강: 기록의 `id` 변경, 마감된 연도의 초대 관리자, 다른 연도 임원까지 세는 3명, 이후 연도 기록을 앞 연도 임원이 읽는 정책). 남은 2개는 결과가 같다: `cancel_membership_removal`의 연도 잠금(갱신 문장의 행 잠금과 상태 조건이 같은 결과를 냄)과 `approve_membership_removal`의 행 잠금(연도 잠금이 이미 직렬화함). 대상: 전이 가드(열마다), 초대 관리자의 해임자 제외, 연도 잠금 앞뒤 확인·동결·연도 상태, 함께 닫히는 요청, 사직·요청·철회·승인의 조건마다, 마감 요청과 예산 편성의 잠금 뒤 자리 확인, CHECK·외래 키·부분 고유 인덱스, 트리거, 정책, grant, `search_path`, 감사 분기.
 
 7-3 PR(인수인계 확인)의 변이 68개 중 66개를 `handover_acknowledgements`·`concurrency`·`officer_invites`·`live_check`가 잡았다(처음에는 "바로 다음 연도" 대신 이후 연도 아무거나 받는 변이가 살아남아, 중간 연도가 비어 있는 조직을 테스트에 넣었다). 남은 2개는 결과가 같다: 연도 잠금을 더 센 `for update`로 바꾼 것과, 읽기 정책에서 차기 연도 조건을 뺀 것(직전 연도 조건에 포함됨). 대상: 잠금 앞뒤 확인, 연도·마감 상태, 다음 연도 찾기, 메모, 중복, 이름 헬퍼, 트리거, 정책, grant, 제약, 감사 분기.
+
+초대 관리자 조회 PR(`20261232`)의 변이 17개 중 16개를 `officer_invites`·`membership_governance`·`security_baseline`·`live_check`가 잡았다. 남은 1개는 결과가 같다: "그 연도를 읽는 사람" 대신 "그 조직의 open·pending 연도 임원"에게 알리는 것으로, 열린 연도보다 앞선 연도가 `pending`일 때만 달라지는데 RPC로는 그 상태가 되지 않는다(`open_next_fiscal_year`는 앞 연도의 마감을 요구). 대상: 알리는 범위(모두에게·둘 중 하나만·둘 다 만족할 때·조직 전체·그 연도 임원만·본인일 때만·해임된 사람 제외), 답(학회장 자리·부른 사람), `security definer`, `search_path`, anon·PUBLIC·authenticated 실행 권한.
 
 `live_check.sql` 변이(로컬, 모두 해당 행이 false): anon 권한 부여, PUBLIC 권한 부여, ACL NULL인 새 함수, 기본 권한으로 생긴 새 public 함수, definer의 search_path 변경·제거, authenticated 권한 회수, 오버로드 추가, 인자 기본값 변경, 테이블 권한 PUBLIC 경유 부여(TRUNCATE)·뷰 anon 조회, 열 하나만 anon 조회 부여, Storage 정책 식 NULL·조건 부정 뒤집기·대상 역할에 anon 추가, 목록 밖 Storage 정책 추가, 한 표의 정책을 지우고 다른 표에 정책 추가, 업무 테이블에 쓰기 정책 추가, authenticated의 SELECT 회수, storage.objects RLS 끄기, 학생회비 항목 숨김·표시 해제. 확장 함수는 `ext=<이름>`으로 분류되어 나온다.
 

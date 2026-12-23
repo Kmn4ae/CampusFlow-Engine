@@ -1,5 +1,6 @@
--- 7-1 officer invites (20261227): who may create and cancel, what a link does for whom, who sees what.
--- Run on a fresh scratch database after local_supabase_stubs.sql and the migrations 20261211..20261227 (or schema.sql):
+-- 7-1 officer invites (20261227): who may create and cancel, what a link does for whom, who sees what and who is told
+-- who manages them (20261232).
+-- Run on a fresh scratch database after local_supabase_stubs.sql and the migrations 20261211..20261232 (or schema.sql):
 --   psql -v ON_ERROR_STOP=1 -f officer_invites_test.sql
 -- dept-a: 2025 closed, 2026 open (1 학회장, 2 총무, 3 부학회장), 2027 pending (6 총무, registered by the operator)
 -- dept-b: 2026 open (4 학회장)          dept-c: 2025 closed (7 학회장, 8 부학회장), 2026 open with no officers
@@ -118,6 +119,9 @@ create function pg_temp.sees(p_name text) returns boolean language sql as
 $$ select exists (select 1 from public.officer_invites where id = pg_temp.id(p_name)) $$;
 create function pg_temp.sees_name(p_user int) returns boolean language sql as
 $$ select exists (select 1 from public.profiles where user_id = pg_temp.u(p_user)) $$;
+-- the user n that get_year_invite_manager names, or null
+create function pg_temp.told(p_slug text, p_year int) returns int language sql as
+$$ select right(public.get_year_invite_manager(pg_temp.year_id(p_slug, p_year))::text, 12)::int $$;
 
 -- §1 create: who, for which year and role, and what is stored
 do $$
@@ -441,6 +445,26 @@ begin
     perform pg_temp.as_user(null);
     perform pg_temp.check((select count(*) from public.officer_invites) = 0, 'no session, no invites');
 
+    -- who manages the invites: told to the officers of the year, and of the year before while 2027 is pending
+    foreach n in array array[1, 2, 3, 14, 6] loop
+        perform pg_temp.as_user(n);
+        perform pg_temp.check(pg_temp.told('dept-a', 2027) = 1, format('the 2026 학회장 manages 2027 (told to %s)', n));
+        perform pg_temp.check(pg_temp.told('dept-a', 2026) = 1, format('and 2026 (told to %s)', n));
+    end loop;
+    foreach n in array array[4, 7, 12, 20, null] loop
+        perform pg_temp.as_user(n);
+        perform pg_temp.check(pg_temp.told('dept-a', 2027) is null and pg_temp.told('dept-a', 2026) is null,
+                              format('nothing is told to user %s', n));
+    end loop;
+    perform pg_temp.as_user(1);
+    perform pg_temp.check(pg_temp.told('dept-b', 2026) is null and public.get_year_invite_manager(999999) is null
+                          and public.get_year_invite_manager(null) is null,
+                          'another organization''s year answers like one that does not exist');
+    perform pg_temp.check(pg_temp.told('dept-a', 2025) is null, 'nobody manages a closed year');
+    reset role;
+    set local role anon;
+    perform pg_temp.fails(format('select public.get_year_invite_manager(%s)', pg_temp.year_id('dept-a', 2027)), '42501%');
+
     -- invite acceptees of the pending year are named to the year before; nothing else of that year opens
     perform pg_temp.as_user(3);
     perform pg_temp.check(pg_temp.sees_name(14), 'the accepted next 학회장 has a name');
@@ -479,6 +503,8 @@ begin
         perform pg_temp.check(pg_temp.sees('next') = (n = 2), format('after 2027 opened (user %s)', n));
         perform pg_temp.check(pg_temp.sees_name(14) = (n = 2), format('acceptee name after 2027 opened (user %s)', n));
         perform pg_temp.check(pg_temp.sees('sec'), 'their own year''s invites stay');
+        perform pg_temp.check(pg_temp.told('dept-a', 2027) is not distinct from case when n = 2 then 14 end,
+                              format('who manages 2027 is told to its own officers only (user %s)', n));
     end loop;
     -- and its own 학회장 manages it now
     perform pg_temp.as_user(1); perform pg_temp.fails(pg_temp.q_create('dept-a', 2027, '서기', 'a@b.co'),
@@ -509,6 +535,9 @@ begin
                           'the year itself stays closed to the stand-in');
     perform pg_temp.as_user(8);
     perform pg_temp.check(not pg_temp.sees('boot'), 'only the stand-in, not the other officers of that year');
+    perform pg_temp.check(pg_temp.told('dept-c', 2026) is null, 'nor are they told who it is');
+    perform pg_temp.as_user(7);
+    perform pg_temp.check(pg_temp.told('dept-c', 2026) = 7, 'the stand-in is');
 
     -- a 총무 does not end it; the accepted name shows
     perform pg_temp.as_user(9); perform pg_temp.accept('boot', '올해 총무');
