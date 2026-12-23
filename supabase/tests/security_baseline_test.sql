@@ -21,6 +21,7 @@
 --        -f ../migrations/20261225_budgets.sql -f ../migrations/20261226_org_scoped_catalog.sql \
 --        -f ../migrations/20261227_officer_invites.sql -f ../migrations/20261228_db_concurrency_and_freeze_messages.sql \
 --        -f ../migrations/20261229_membership_governance.sql -f ../migrations/20261230_handover_acknowledgements.sql \
+--        -f ../migrations/20261231_closing_diff_bank_minus_ledger.sql -f ../migrations/20261232_invite_manager_rpc.sql \
 --        -f security_baseline_test.sql
 -- Same fixture as evidence_test.sql (dept-a 2026 open: 1 학회장, 2 총무, 3 부학회장; dept-b 2026 open: 4, 5, 7;
 -- 8 has no membership).
@@ -408,7 +409,7 @@ cross join lateral (values
     -- 20261225: budgets (the reading RPC get_budget_execution writes nothing and is not in this list)
     (2, format('select public.upsert_budget_draft(%s, ''예산'', '''', ''[]'')', k.y), '예산 편성은 총무·학회장·부학회장만 할 수 있습니다'),
     (1, format('select public.approve_budget(%s)', (select b.id from public.budgets b limit 1)), '예산 승인은 학회장(공석이면 부학회장)만 할 수 있습니다'),
-    -- 20261227: officer invites (preview_officer_invite writes nothing and is not in this list)
+    -- 20261227: officer invites (preview_officer_invite and get_year_invite_manager write nothing and are not in this list)
     (1, format('select public.create_officer_invite(%s, %s, ''a@b.co'')', k.yn, k.vice), '이 연도의 임원을 초대할 권한이 없습니다'),
     (1, format('select public.cancel_officer_invite(%s)', k.iv), '취소할 수 있는 초대가 없습니다'),
     (8, format('select public.accept_officer_invite(%L, ''이름'')', k.tk), '사용할 수 없는 초대입니다'),
@@ -425,6 +426,7 @@ do $$
 declare
     c record;
     before text := pg_temp.footprint();
+    y bigint := pg_temp.year_id('dept-a', 2027);
 begin
     perform pg_temp.check((select count(distinct substring(sql from 'public\.([a-z_]+)\(')) from calls) = 42,
                           'all 42 write RPCs are called');
@@ -434,6 +436,12 @@ begin
         reset role;
         perform pg_temp.succeeds_then_undo(c.who, c.sql);
     end loop;
+    -- 20261232 reads: without a user it answers NULL, and names the manager to the right officer
+    perform pg_temp.no_session();
+    perform pg_temp.check(public.get_year_invite_manager(y) is null, 'no user: not told who manages the invites');
+    perform pg_temp.as_user(1);
+    perform pg_temp.check(public.get_year_invite_manager(y) = pg_temp.u(1), 'the 학회장 of the year before is told');
+    reset role;
     perform pg_temp.check(pg_temp.footprint() = before, 'refused and undone calls leave every table as it was');
 end $$;
 

@@ -5824,3 +5824,18 @@ $$;
 
 revoke all on function public.acknowledge_handover(bigint, text) from public, anon;
 grant execute on function public.acknowledge_handover(bigint, text) to authenticated;
+
+-- 20261232: who manages the invites of a year, for the screen (see supabase/migrations/20261232_invite_manager_rpc.sql)
+create or replace function public.get_year_invite_manager(p_year bigint)
+returns uuid
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+    select private.invite_manager(p_year)
+    where private.can_read_year(p_year) or p_year in (select private.my_handover_year_ids());
+$$;
+
+revoke all on function public.get_year_invite_manager(bigint) from public, anon;
+grant execute on function public.get_year_invite_manager(bigint) to authenticated;

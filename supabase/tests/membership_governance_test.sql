@@ -1,5 +1,5 @@
 -- 7-2 officers who leave (20261229): resigning, and two officers removing a third.
--- Run on a fresh scratch database after local_supabase_stubs.sql and the migrations 20261211..20261229 (or schema.sql):
+-- Run on a fresh scratch database after local_supabase_stubs.sql and the migrations 20261211..20261232 (or schema.sql):
 --   psql -v ON_ERROR_STOP=1 -f membership_governance_test.sql
 -- Every section starts from the same rows and is rolled back. Calls that wait for each other are in concurrency_test.sql.
 -- dept-a: 2026 open, its first year (1 학회장, 2 부학회장, 3 총무, 4 서기)
@@ -513,12 +513,15 @@ begin
 end $$;
 rollback;
 
--- §7 the seat is free for an invite (20261227), and whoever was removed does not manage the invites of that year
+-- §7 the seat is free for an invite (20261227), and whoever was removed does not manage the invites of that year. The
+-- people who handle them are told who does (get_year_invite_manager, 20261232)
 create function pg_temp.q_invite(p_slug text, p_year int, p_role text, p_to int) returns text language sql as
 $$ select format('select public.create_officer_invite(%s, %s, %L) ->> ''token''', pg_temp.year_id(p_slug, p_year),
                  pg_temp.role_id(p_slug, p_role), 'u' || p_to || '@test.local') $$;
 create function pg_temp.accept(p_who int, p_token text) returns text language sql as
 $$ select pg_temp.does(p_who, format('select public.accept_officer_invite(%L, ''후임'')', p_token)) $$;
+create function pg_temp.told(p_who int, p_slug text, p_year int) returns uuid language sql as
+$$ select pg_temp.does(p_who, format('select public.get_year_invite_manager(%s)', pg_temp.year_id(p_slug, p_year)))::uuid $$;
 begin;
 do $$
 declare
@@ -548,6 +551,10 @@ begin
     perform pg_temp.remove(6, 7, pg_temp.seat('dept-b', 2026, '학회장'));
     perform pg_temp.refused(5, pg_temp.q_invite('dept-b', 2026, '학회장', 5), denied);
     perform pg_temp.check(pg_temp.manager('dept-b', 2026) = pg_temp.u(8), 'the 부학회장 of the year before stands in');
+    perform pg_temp.check(pg_temp.told(8, 'dept-b', 2026) = pg_temp.u(8), 'and is told so');
+    perform pg_temp.check(pg_temp.told(5, 'dept-b', 2026) = pg_temp.u(8), 'as is 5, who reads 2026 from the 2027 seat');
+    perform pg_temp.operator_revokes(pg_temp.seat('dept-b', 2027, '학회장'));
+    perform pg_temp.check(pg_temp.told(5, 'dept-b', 2026) is null, 'with the 2025 seat alone 5 is told nothing');
     perform pg_temp.refused(12, format('select public.accept_officer_invite(%L, ''x'')', old_link),
                             '초대를 보낸 사람의 권한이 바뀌었습니다. 새 초대를 받아 주세요');
     perform pg_temp.accept(11, pg_temp.does(8, pg_temp.q_invite('dept-b', 2026, '학회장', 11)));
@@ -568,7 +575,15 @@ begin
     perform pg_temp.remove(9, 10, pg_temp.seat('dept-b', 2027, '학회장'));
     perform pg_temp.refused(5, pg_temp.q_invite('dept-b', 2027, '학회장', 5), '이 연도의 임원을 초대할 권한이 없습니다');
     perform pg_temp.check(pg_temp.manager('dept-b', 2026) = pg_temp.u(5), 'the open year is still theirs');
+    perform pg_temp.check(pg_temp.told(5, 'dept-b', 2027) is null, 'and 2026 has no 부학회장: nobody manages 2027');
     perform pg_temp.add_member('dept-b', 2026, '부학회장', 12);
+    -- told to the 부학회장 and to the removed 학회장 alike, and to the other officers of 2026 and 2027
+    perform pg_temp.check((select bool_and(pg_temp.told(n, 'dept-b', 2027) = pg_temp.u(12)) from unnest(array[12, 5, 6, 7, 9, 10]) n),
+                          'the invites of 2027 passed to the 부학회장 of 2026');
+    -- an officer of 2025 only, another organization, no seat, no user, anon
+    perform pg_temp.check((select bool_and(pg_temp.told(n, 'dept-b', 2027) is null) from unnest(array[8, 1, 11, null]) n),
+                          'nobody else is told');
+    perform pg_temp.refused(0, format('select public.get_year_invite_manager(%s)', pg_temp.year_id('dept-b', 2027)), '42501');
     perform pg_temp.accept(11, pg_temp.does(12, pg_temp.q_invite('dept-b', 2027, '학회장', 11)));
     perform pg_temp.check((pg_temp.m(pg_temp.seat('dept-b', 2027, '학회장'))).user_id = pg_temp.u(11), 'the 부학회장 of 2026 invites');
 end $$;
