@@ -517,10 +517,16 @@ def _digit_variants(value: int) -> list[tuple[int, str]]:
 
 def _fixes_line_arithmetic(item: LineItem, new_amount: int) -> bool:
     """True if the line is internally inconsistent now and new_amount makes it consistent."""
-    if not item.unit_price or item.quantity <= 1:
+    if not item.unit_price:
         return False
     expected = item.unit_price * item.quantity
     return expected != item.amount and expected == new_amount
+
+
+def _columns_agree(item: LineItem) -> bool:
+    """True if the printed line confirms its own amount: unit price x quantity, or the same number twice."""
+    nums = [v for p in _normalize_number_spacing(item.raw_line).split() if (v := _parse_int_token(p)) is not None]
+    return (len(nums) >= 3 and nums[-3] * nums[-2] == nums[-1]) or (len(nums) >= 2 and nums[-2] == nums[-1])
 
 
 def _repair_confused_digits(
@@ -528,6 +534,8 @@ def _repair_confused_digits(
 ) -> list[tuple[int, int, int]] | None:
     """Find the unique minimal (<=2) confusable-digit edits on item amounts so they sum to target.
 
+    A sum below the target also means a line that was not read, and nothing in the total tells the two apart:
+    then only edits that the line's own arithmetic proves are taken.
     Returns [(item_index, old_amount, new_amount), ...] or None if no unique fix exists.
     """
     delta_needed = target_sum - sum(it.amount for it in items)
@@ -536,9 +544,13 @@ def _repair_confused_digits(
 
     singles: list[tuple[int, str, int]] = []  # (item_idx, pos_key, new_amount)
     for idx, it in enumerate(items):
+        if _columns_agree(it):
+            continue
         for new_amt, pos in _digit_variants(it.amount):
             qty = max(1, it.quantity)
             if qty > 1 and new_amt % qty != 0:
+                continue
+            if delta_needed > 0 and (has_discount or not _fixes_line_arithmetic(it, new_amt)):
                 continue
             singles.append((idx, pos, new_amt))
 

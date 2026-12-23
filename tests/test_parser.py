@@ -391,6 +391,71 @@ class TestReceiptParser(unittest.TestCase):
         self.assertIsNone(_repair_confused_digits(items, 4600, has_discount=True))
 
 
+class TestDigitRepairOrMissedLine(unittest.TestCase):
+    """A line that was not read leaves the sum below the total, just as a digit read too low does."""
+
+    COLUMNS = {"unit qty amount": "상품{n} {p:,} 1 {p:,}", "unit amount": "상품{n} {p:,} {p:,}",
+               "qty amount": "상품{n} 1 {p:,}", "amount only": "상품{n} {p:,}"}
+
+    def _parse(self, rows: list[str], total: int):
+        texts = ["샘플마트 본점", "상품명 단가 수량 금액", *rows, f"합계 {total:,}", f"카드결제 {total:,}"]
+        tokens = [_tok(t, 20, 10 + i * 30, 330, 34 + i * 30) for i, t in enumerate(texts)]
+        return ReceiptParser().parse(group_tokens_into_lines(tokens))
+
+    def _rows(self, columns: str, prices: list[int]) -> list[str]:
+        return [columns.format(n=n, p=p) for n, p in zip("가나다라마바사아자차", prices)]
+
+    def _assert_left_alone(self, receipt, amounts: list[int]) -> None:
+        self.assertEqual([it.amount for it in receipt.items], amounts)
+        assert receipt.validation is not None
+        self.assertFalse(receipt.validation.is_balanced)
+        self.assertTrue(any(w.startswith("Items sum (") for w in receipt.validation.warnings))
+        self.assertFalse(any("Auto-repaired" in w for w in receipt.validation.warnings))
+
+    def test_a_missed_line_is_not_made_up_from_two_other_lines(self) -> None:
+        # was: 1,000 -> 1,900 and 1,100 -> 1,700 make up the 1,500 that was not read
+        read = [p for p in range(1000, 2000, 100) if p != 1500]
+        for name, columns in self.COLUMNS.items():
+            with self.subTest(name):
+                self._assert_left_alone(self._parse(self._rows(columns, read), 14500), read)
+
+    def test_a_missed_line_is_not_made_up_from_one_other_line(self) -> None:
+        # 1,000 + 2,500 of 4,400: a line of 900 was not read, or 1,900 was read as 1,000. Nothing on the lines tells
+        for name, columns in self.COLUMNS.items():
+            with self.subTest(name):
+                self._assert_left_alone(self._parse(self._rows(columns, [1000, 2500]), 4400), [1000, 2500])
+
+    def test_a_digit_read_too_low_is_repaired_when_the_line_proves_it(self) -> None:
+        receipt = self._parse(["상품가 1,900 1 1,000", "상품나 2,500 1 2,500"], 4400)
+        self.assertEqual([(it.unit_price, it.amount) for it in receipt.items], [(1900, 1900), (2500, 2500)])
+        assert receipt.validation is not None
+        self.assertTrue(receipt.validation.is_balanced)
+
+    def test_a_line_that_disagrees_with_itself_is_not_edited_into_another_wrong_amount(self) -> None:
+        # 1,000 -> 1,600 would fit the total, but the line says 1,900
+        receipt = self._parse(["상품가 1,900 1 1,000", "상품나 2,500 1 2,500"], 4100)
+        self._assert_left_alone(receipt, [1000, 2500])
+
+    def test_a_digit_read_too_high_is_still_repaired(self) -> None:
+        for name, row in {"unit qty amount": "상품가 1,000 1 1,900", "qty amount": "상품가 1 1,900",
+                          "amount only": "상품가 1,900"}.items():
+            with self.subTest(name):
+                receipt = self._parse([row, "상품나 2,500"], 3500)
+                self.assertEqual([it.amount for it in receipt.items], [1000, 2500])
+                assert receipt.validation is not None
+                self.assertTrue(receipt.validation.is_balanced)
+
+    def test_a_line_whose_columns_agree_is_never_edited(self) -> None:
+        # 1,900 + 2,500 of 3,500: a discount of 900 was not read. 1,900 -> 1,000 would fit the total
+        for name in ("unit qty amount", "unit amount"):
+            for comma in (",", ", "):  # OCR may split '1,900' into '1, 900'
+                with self.subTest(name, comma=comma):
+                    rows = [r.replace(",", comma) for r in self._rows(self.COLUMNS[name], [1900, 2500])]
+                    self._assert_left_alone(self._parse(rows, 3500), [1900, 2500])
+        with self.subTest("a number in the name"):
+            self._assert_left_alone(self._parse(["건전지 4 1,900 1 1,900", "상품나 2,500 1 2,500"], 3500), [1900, 2500])
+
+
 if __name__ == "__main__":
     unittest.main()
 
