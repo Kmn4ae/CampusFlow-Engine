@@ -256,11 +256,11 @@ class Cross(unittest.TestCase):
         finally:
             outside.unlink()
 
-    def test_handover_difference_is_bank_minus_ledger_like_the_database(self) -> None:
-        # fiscal_year_closings.balance_diff_krw = bank - ledger (20261231: v_bank_end - v_balance), as in the bank PDF
+    def test_handover_difference_is_bank_minus_ledger_as_in_the_bank_pdf(self) -> None:
+        # balance_diff_krw is ledger - bank until 20261231 is applied, so the PDF does not read it
         closing = {
             "id": 1, "status": "closed", "closing_balance_krw": 1000, "closing_note": "", "missing_evidence_count": 0, "duplicate_suspect_count": 0,
-            "unlinked_bank_row_count": 0, "bank_ending_balance_krw": 700, "balance_diff_krw": -300, "reported_bank_balance_krw": 700,
+            "unlinked_bank_row_count": 0, "bank_ending_balance_krw": 700, "balance_diff_krw": 300, "reported_bank_balance_krw": 700,
             "requested_by": "u1", "requested_at": "2026-12-01T00:00:00+00:00", "approved_by": "u2", "approved_at": "2026-12-02T00:00:00+00:00",
         }
         data = sp.handover_data("학과", YEAR, closing, {})

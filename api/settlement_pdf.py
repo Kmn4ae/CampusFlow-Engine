@@ -87,7 +87,7 @@ async def _report(rest: _Rest, user: CurrentUser, year: dict[str, Any], body: Se
 
 
 async def _handover(rest: _Rest, year: dict[str, Any]) -> dict[str, Any]:
-    cols = "id,status,closing_balance_krw,closing_note,missing_evidence_count,duplicate_suspect_count,unlinked_bank_row_count,bank_ending_balance_krw,balance_diff_krw,reported_bank_balance_krw,requested_by,requested_at,approved_by,approved_at"
+    cols = "id,status,closing_balance_krw,closing_note,missing_evidence_count,duplicate_suspect_count,unlinked_bank_row_count,bank_ending_balance_krw,reported_bank_balance_krw,requested_by,requested_at,approved_by,approved_at"
     closings = await rest.get("fiscal_year_closings", fiscal_year_id=f"eq.{year['id']}", status="in.(closed,requested)", select=cols)
     if not closings:
         raise HTTPException(404, "No closing request for this fiscal year.")
