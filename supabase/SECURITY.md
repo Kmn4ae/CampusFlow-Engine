@@ -284,6 +284,8 @@
 
 증빙 올리기·옛 영수증 표 PR(`20261233`·`20261234`)의 변이 38개는 모두 `evidence`·`security_baseline`·`live_check`가 잡았다(마이그레이션과 `schema.sql`을 따로 망가뜨림). 정책의 명령·대상 역할을 넓힌 것과 `schema.sql`에서 표 권한을 남긴 것 8개는 `live_check`만 잡았다. 대상: 자리 조건(제거·마감 연도 포함·다른 헬퍼·부정·or), 폴더·버킷 조건, 정책의 명령·대상 역할, 옛 정책을 남긴 채 추가·지우기만 함, 표 2개의 쓰기 권한 3종, 읽기 권한과 secret key 쓰기의 유지, 표 유무 확인.
 
+이미 짝이 있는 은행 내역 PR(`20261235`)의 변이 16개 중 15개를 `bank_rows`·`concurrency`가 잡았다. 남은 1개는 결과가 같다: `r.transaction_id is not null`을 뺀 것(빈 값과의 비교는 참이 되지 않는다). 대상: 거절을 뺌·뒤집음·같은 짝까지 거절·말없이 넘어감, 은행 행의 잠금·잠근 뒤 다시 읽기·검사 순서, 오류 문구, 연결 해제, 자리를 옮긴 방향·금액·상태·취소 요청 검사, 거래당 1행 오류.
+
 `live_check.sql` 변이(로컬, 모두 해당 행이 false): anon 권한 부여, PUBLIC 권한 부여, ACL NULL인 새 함수, 기본 권한으로 생긴 새 public 함수, definer의 search_path 변경·제거, authenticated 권한 회수, 오버로드 추가, 인자 기본값 변경, 테이블 권한 PUBLIC 경유 부여(TRUNCATE)·뷰 anon 조회, 열 하나만 anon 조회 부여, Storage 정책 식 NULL·조건 부정 뒤집기·대상 역할에 anon 추가, 목록 밖 Storage 정책 추가, 한 표의 정책을 지우고 다른 표에 정책 추가, 업무 테이블에 쓰기 정책 추가, authenticated의 SELECT 회수, storage.objects RLS 끄기, 학생회비 항목 숨김·표시 해제. 확장 함수는 `ext=<이름>`으로 분류되어 나온다.
 
 ## 새 RPC를 추가할 때
