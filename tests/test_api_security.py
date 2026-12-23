@@ -1,5 +1,5 @@
 """IMP-04: security headers, a narrower CORS method list, and an .env.example without a real project reference.
-Also: how much of a body the API takes from a caller who is not logged in."""
+Also: how much of a body the API takes from a caller who is not logged in, or who is no officer."""
 
 import asyncio
 import importlib
@@ -7,6 +7,7 @@ import os
 import re
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 try:
@@ -14,6 +15,7 @@ try:
 except ImportError:
     raise unittest.SkipTest("needs the [api] extra")
 
+import httpx
 from fastapi.testclient import TestClient
 
 from api.service import MAX_JSON_BYTES
@@ -115,8 +117,8 @@ class TestSecurityHeaders(unittest.TestCase):
 class TestBodyBeforeLogin(unittest.TestCase):
     CHUNK, SENT = 64 * 1024, 2 * 1024 * 1024
 
-    def send(self, app, path: str, content_type: str) -> tuple[int, int]:
-        """(status, bytes the app took) for a 2 MB body with no token and no Content-Length."""
+    def send(self, app, path: str, content_type: str, *headers: tuple[bytes, bytes]) -> tuple[int, int]:
+        """(status, bytes the app took) for a 2 MB body with no Content-Length, and no token unless it is in headers."""
         taken = status = 0
         head = b'--b\r\nContent-Disposition: form-data; name="file"; filename="a.jpg"\r\n\r\n' if "multipart" in content_type else b""
 
@@ -130,8 +132,8 @@ class TestBodyBeforeLogin(unittest.TestCase):
             nonlocal status
             status = message.get("status", status)
 
-        headers = [(b"host", b"x"), (b"content-type", content_type.encode())]
-        asyncio.run(app({"type": "http", "http_version": "1.1", "method": "POST", "scheme": "http", "path": path, "query_string": b"", "headers": headers}, receive, send))
+        sent = [(b"host", b"x"), (b"content-type", content_type.encode()), *headers]
+        asyncio.run(app({"type": "http", "http_version": "1.1", "method": "POST", "scheme": "http", "path": path, "query_string": b"", "headers": sent}, receive, send))
         return status, taken
 
     def test_no_post_route_reads_a_large_body_from_a_caller_without_a_token(self) -> None:
@@ -146,6 +148,32 @@ class TestBodyBeforeLogin(unittest.TestCase):
                     status, taken = self.send(client.app, path, content_type)
                     self.assertIn(status, (401, 413))
                     self.assertLessEqual(taken, MAX_JSON_BYTES + self.CHUNK)
+
+    def test_the_three_upload_routes_read_nothing_from_a_signed_in_caller_who_is_no_officer(self) -> None:
+        client, stop = _client()
+        self.addCleanup(stop)
+        app: Any = client.app
+        uploads = ("/api/v1/receipts/ocr", "/api/v1/images/to-jpeg", "/api/v1/bank/parse-kb-pdf")
+        year = {"doc_type": "handover", "fiscal_year_id": 1, "date_from": "2026-01-01", "date_to": "2026-12-31"}
+        seats: list[dict[str, int]] = []
+        asked: list[str] = []
+
+        def supabase(request: httpx.Request) -> httpx.Response:
+            asked.append(request.url.path)
+            return httpx.Response(200, json={"id": "u"} if request.url.path == "/auth/v1/user" else seats)
+
+        def send(path: str) -> tuple[int, int]:
+            return self.send(app, path, "multipart/form-data; boundary=b", (b"authorization", b"Bearer t"))
+
+        with mock.patch.object(app.state, "http", httpx.AsyncClient(transport=httpx.MockTransport(supabase))):
+            for path in uploads:
+                self.assertEqual(send(path), (403, 0), path)
+            for path in ("/api/v1/settlement/export-excel", "/api/v1/settlement/export-pdf"):  # no gate: RLS shows this caller no year
+                self.assertEqual(client.post(path, json=year, headers={"Authorization": "Bearer t"}).status_code, 404, path)
+            seats.append({"id": 1})
+            for path in uploads:  # an officer's body is read to the end, and only then found broken
+                self.assertEqual(send(path), (400, self.SENT), path)
+        self.assertEqual(asked.count("/rest/v1/memberships"), 3 + 1)  # each refusal, then the officer once: the app keeps its own cache
 
 
 class TestCors(unittest.TestCase):
