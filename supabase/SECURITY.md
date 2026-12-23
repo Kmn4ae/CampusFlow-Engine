@@ -273,7 +273,7 @@
 
 7-3 PR(인수인계 확인)의 변이 68개 중 66개를 `handover_acknowledgements`·`concurrency`·`officer_invites`·`live_check`가 잡았다(처음에는 "바로 다음 연도" 대신 이후 연도 아무거나 받는 변이가 살아남아, 중간 연도가 비어 있는 조직을 테스트에 넣었다). 남은 2개는 결과가 같다: 연도 잠금을 더 센 `for update`로 바꾼 것과, 읽기 정책에서 차기 연도 조건을 뺀 것(직전 연도 조건에 포함됨). 대상: 잠금 앞뒤 확인, 연도·마감 상태, 다음 연도 찾기, 메모, 중복, 이름 헬퍼, 트리거, 정책, grant, 제약, 감사 분기.
 
-초대 관리자 조회 PR(`20261232`)의 변이 16개 중 15개를 `officer_invites`·`membership_governance`·`security_baseline`·`live_check`가 잡았다. 남은 1개는 결과가 같다: "그 연도를 읽는 사람" 대신 "그 조직의 open·pending 연도 임원"에게 알리는 것으로, 열린 연도보다 앞선 연도가 `pending`일 때만 달라지는데 RPC로는 그 상태가 되지 않는다(`open_next_fiscal_year`는 앞 연도의 마감을 요구). 대상: 알리는 범위(모두에게·둘 중 하나만·둘 다 만족할 때·조직 전체·그 연도 임원만·본인일 때만), 답(학회장 자리·부른 사람), `security definer`, `search_path`, anon·PUBLIC·authenticated 실행 권한.
+초대 관리자 조회 PR(`20261232`)의 변이 17개 중 16개를 `officer_invites`·`membership_governance`·`security_baseline`·`live_check`가 잡았다. 남은 1개는 결과가 같다: "그 연도를 읽는 사람" 대신 "그 조직의 open·pending 연도 임원"에게 알리는 것으로, 열린 연도보다 앞선 연도가 `pending`일 때만 달라지는데 RPC로는 그 상태가 되지 않는다(`open_next_fiscal_year`는 앞 연도의 마감을 요구). 대상: 알리는 범위(모두에게·둘 중 하나만·둘 다 만족할 때·조직 전체·그 연도 임원만·본인일 때만·해임된 사람 제외), 답(학회장 자리·부른 사람), `security definer`, `search_path`, anon·PUBLIC·authenticated 실행 권한.
 
 `live_check.sql` 변이(로컬, 모두 해당 행이 false): anon 권한 부여, PUBLIC 권한 부여, ACL NULL인 새 함수, 기본 권한으로 생긴 새 public 함수, definer의 search_path 변경·제거, authenticated 권한 회수, 오버로드 추가, 인자 기본값 변경, 테이블 권한 PUBLIC 경유 부여(TRUNCATE)·뷰 anon 조회, 열 하나만 anon 조회 부여, Storage 정책 식 NULL·조건 부정 뒤집기·대상 역할에 anon 추가, 목록 밖 Storage 정책 추가, 한 표의 정책을 지우고 다른 표에 정책 추가, 업무 테이블에 쓰기 정책 추가, authenticated의 SELECT 회수, storage.objects RLS 끄기, 학생회비 항목 숨김·표시 해제. 확장 함수는 `ext=<이름>`으로 분류되어 나온다.
 

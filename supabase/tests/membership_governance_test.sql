@@ -578,7 +578,7 @@ begin
     perform pg_temp.check(pg_temp.told(5, 'dept-b', 2027) is null, 'and 2026 has no 부학회장: nobody manages 2027');
     perform pg_temp.add_member('dept-b', 2026, '부학회장', 12);
     -- told to the 부학회장 and to the removed 학회장 alike, and to the other officers of 2026 and 2027
-    perform pg_temp.check((select bool_and(pg_temp.told(n, 'dept-b', 2027) = pg_temp.u(12)) from unnest(array[12, 5, 6, 7, 9, 10]) n),
+    perform pg_temp.check((select bool_and(pg_temp.told(n, 'dept-b', 2027) is not distinct from pg_temp.u(12)) from unnest(array[12, 5, 6, 7, 9, 10]) n),
                           'the invites of 2027 passed to the 부학회장 of 2026');
     -- an officer of 2025 only, another organization, no seat, no user, anon
     perform pg_temp.check((select bool_and(pg_temp.told(n, 'dept-b', 2027) is null) from unnest(array[8, 1, 11, null]) n),
