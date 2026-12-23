@@ -1,5 +1,4 @@
--- Run on a scratch cluster after local_supabase_stubs.sql and the ledger migrations (helpers live in private since 20261212):
---   psql -v ON_ERROR_STOP=1 -f local_supabase_stubs.sql -f ../migrations/20261211_org_year_membership.sql -f ../migrations/20261212_ledger_approval.sql -f org_year_membership_test.sql
+-- Run on a fresh scratch database after the stubs and either schema.sql or every ledger migration (run.sh does both).
 -- u1 = 2026 president (org A), u2 = 2026 treasurer, u3 = 2027 incoming officer, u5 = 2025 officer, u4 = org B.
 \set ON_ERROR_STOP 1
 insert into auth.users (id) values
