@@ -256,8 +256,8 @@ class Cross(unittest.TestCase):
         finally:
             outside.unlink()
 
-    def test_handover_difference_is_ledger_minus_bank_like_the_database(self) -> None:
-        # fiscal_year_closings.balance_diff_krw = ledger - bank (20261223: v_balance - v_bank_end)
+    def test_handover_difference_is_bank_minus_ledger_as_in_the_bank_pdf(self) -> None:
+        # balance_diff_krw is ledger - bank until 20261231 is applied, so the PDF does not read it
         closing = {
             "id": 1, "status": "closed", "closing_balance_krw": 1000, "closing_note": "", "missing_evidence_count": 0, "duplicate_suspect_count": 0,
             "unlinked_bank_row_count": 0, "bank_ending_balance_krw": 700, "balance_diff_krw": 300, "reported_bank_balance_krw": 700,
@@ -265,11 +265,11 @@ class Cross(unittest.TestCase):
         }
         data = sp.handover_data("학과", YEAR, closing, {})
         items = {i["label"]: i["value"] for i in data["items"]}
-        self.assertEqual(items["장부 − 은행 원장 차이"], "300")  # ledger 1000 > bank 700: positive
-        self.assertNotIn("은행 원장 − 장부 차이", items)
+        self.assertEqual(items["은행 − 장부 차이"], "-300")  # bank 700 < ledger 1000: negative
+        self.assertNotIn("장부 − 은행 원장 차이", items)
         self.assertGreater(closing["closing_balance_krw"], closing["bank_ending_balance_krw"])
         text = squeeze(text_of(sp.render_pdf(data)))
-        self.assertIn(squeeze("장부 − 은행 원장 차이") + "300", text)
+        self.assertIn(squeeze("은행 − 장부 차이") + "-300", text)
 
     def test_memo_column_of_the_internal_report_is_left_aligned(self) -> None:
         r = build_settlement_report(

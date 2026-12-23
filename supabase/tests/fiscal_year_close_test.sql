@@ -350,9 +350,9 @@ begin
     perform pg_temp.check((r ->> 'chk04_duplicate_suspects')::int = 1, 'one duplicate suspect: ' || r::text);
     perform pg_temp.check((r ->> 'chk04_unlinked_bank_rows')::int = 2, 'two unlinked rows of the year (2025 and linked ones do not count)');
     -- CHK-05: the last row up to the end of the year; the pair of 2026-03-05 is a same-second +X / -X loop (no chain end),
-    -- so the later id decides; ledger minus bank
+    -- so the later id decides; bank minus ledger
     perform pg_temp.check((r ->> 'bank_row_count')::int = 4 and (r ->> 'bank_ending_balance_krw')::bigint = 400000
-                          and (r ->> 'balance_diff_krw')::bigint = -100000, 'bank end 400,000, difference -100,000: ' || r::text);
+                          and (r ->> 'balance_diff_krw')::bigint = 100000, 'bank end 400,000, difference +100,000: ' || r::text);
     -- a row of another organization or after the year does not move it
     insert into public.bank_rows (org_id, occurred_at, out_amount, in_amount, balance, imported_by) values
         (pg_temp.org_id('dept-b'), '2026-06-01 09:00:00+09', 0, 5, 5, pg_temp.u(5)),
@@ -444,7 +444,7 @@ begin
     perform pg_temp.check(c.closing_balance_krw = 300000 and c.closing_note = '증빙 1건 분실, 통장 차액은 수수료', 'balance and trimmed note');
     perform pg_temp.check(c.missing_evidence_count = 1 and c.duplicate_suspect_count = 1 and c.unlinked_bank_row_count = 2,
                           'warning snapshot');
-    perform pg_temp.check(c.bank_ending_balance_krw = 400000 and c.balance_diff_krw = -100000 and c.reported_bank_balance_krw = 400000,
+    perform pg_temp.check(c.bank_ending_balance_krw = 400000 and c.balance_diff_krw = 100000 and c.reported_bank_balance_krw = 400000,
                           'bank snapshot');
     perform pg_temp.check(c.requested_by = pg_temp.u(2) and c.approved_by is null and c.cancelled_by is null, 'who');
     perform pg_temp.check((select status from public.fiscal_years where id = y) = 'open', 'the year stays open (it only freezes)');
@@ -751,7 +751,7 @@ begin
         (o, '2027-01-01 00:00:00+09', 0, 111, 888, pg_temp.u(5));
     perform pg_temp.check((pg_temp.ready(5, 'dept-c') ->> 'bank_ending_balance_krw')::bigint = 777
                           and (pg_temp.ready(5, 'dept-c') ->> 'chk04_unlinked_bank_rows')::int = 1
-                          and (pg_temp.ready(5, 'dept-c') ->> 'balance_diff_krw')::bigint = -777, 'the year ends with the last second of the 31st');
+                          and (pg_temp.ready(5, 'dept-c') ->> 'balance_diff_krw')::bigint = 777, 'the year ends with the last second of the 31st');
     -- a balance of 0 (100 in, 100 out with a file) and the 31st's row linked: no counter is left, only the difference
     insert into public.transactions (org_id, fiscal_year_id, kind, category_id, occurred_on, amount, summary, author_id, status, evidence_path)
     values (o, y, 'income', pg_temp.cat('dept-c', 'income', '학생회비'), '2026-02-01', 100, '입금', pg_temp.u(5), 'approved', ''),
@@ -768,7 +768,7 @@ begin
     cl := public.request_fiscal_year_close(y, '통장에 입금 1건이 더 있음');
     reset role;
     select * into c from public.fiscal_year_closings where id = cl;
-    perform pg_temp.check(c.closing_balance_krw = 0 and c.balance_diff_krw = -777 and c.reported_bank_balance_krw is null
+    perform pg_temp.check(c.closing_balance_krw = 0 and c.balance_diff_krw = 777 and c.reported_bank_balance_krw is null
                           and c.unlinked_bank_row_count = 0, 'snapshot of dept-c');
     -- the requester leaves: no longer an officer, so cannot withdraw (the 학회장 seat still can)
     perform pg_temp.revoke_member(5, 'dept-c', '총무');

@@ -429,7 +429,7 @@ create table if not exists public.fiscal_year_closings (
     duplicate_suspect_count integer not null check (duplicate_suspect_count >= 0),
     unlinked_bank_row_count integer not null check (unlinked_bank_row_count >= 0),
     bank_ending_balance_krw bigint,
-    balance_diff_krw bigint,
+    balance_diff_krw bigint, -- bank minus ledger (20261231)
     reported_bank_balance_krw bigint check (reported_bank_balance_krw >= 0),
     requested_by uuid not null references auth.users(id),
     requested_at timestamptz not null default now(),
@@ -4268,7 +4268,7 @@ begin
                                 and f.balance - f.in_amount + f.out_amount = b.balance)) desc,
                  b.id desc
         limit 1;
-        v_diff := v_balance - v_bank_end;
+        v_diff := v_bank_end - v_balance; -- + means that the bank holds more than the ledger
     end if;
 
     return jsonb_build_object(
