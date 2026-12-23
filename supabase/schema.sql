@@ -2959,7 +2959,8 @@ $$;
 
 -- Pair a bank row with a ledger transaction: same direction (withdrawal = expense, deposit = income) and the same
 -- amount, a submitted or approved record (not a draft, a rejected, cancelled or replaced one, not a void request),
--- in the open year the caller works in. Pairing again replaces the old pair. The date gap is the screen's business.
+-- in the open year the caller works in. A row that is paired with another transaction is refused: unlink_bank_row first.
+-- The date gap is the screen's business.
 create or replace function public.link_bank_row(p_row bigint, p_tx bigint)
 returns void
 language plpgsql
@@ -2982,6 +2983,10 @@ begin
         raise exception '거래를 찾을 수 없습니다';
     end if;
     select * into r from public.bank_rows where id = p_row for update;
+    -- Read under the lock: of two officers pairing this row at once, the later one waits above and is refused here
+    if r.transaction_id is not null and r.transaction_id <> p_tx then
+        raise exception '이미 다른 거래와 연결된 은행 내역입니다';
+    end if;
     if t.action <> 'record' or t.status not in ('confirming', 'approving', 'approved') then
         raise exception '제출된 거래만 연결할 수 있습니다';
     end if;
