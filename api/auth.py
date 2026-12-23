@@ -85,7 +85,7 @@ async def get_current_user(request: Request) -> CurrentUser:
     return CurrentUser(user_id=str(user_id), access_token=token)
 
 
-OFFICER_TTL = 30.0  # seconds a confirmed officer is remembered
+OFFICER_TTL = 30.0  # seconds a confirmed officer is remembered, from the moment Supabase was asked
 MAX_OFFICERS = 1000  # a full cache drops its oldest entry: that person is asked about again, nothing more
 
 
@@ -95,19 +95,20 @@ class OfficerCache:
     endpoints until their entry expires."""
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
-        self._clock = clock
-        self._until: dict[str, float] = {}  # user id: when the entry expires, the oldest entry first
+        self.clock = clock
+        self._until: dict[str, float] = {}  # user id: when the entry expires
 
     def has(self, user_id: str) -> bool:
         until = self._until.get(user_id)
-        return until is not None and self._clock() < until
+        return until is not None and self.clock() < until
 
-    def add(self, user_id: str) -> None:
-        now = self._clock()
-        self._until.pop(user_id, None)  # back in at the end, so the order stays the order of expiry
-        self._until[user_id] = now + OFFICER_TTL
-        while len(self._until) > MAX_OFFICERS or next(iter(self._until.values())) <= now:
+    def add(self, user_id: str, asked_at: float) -> None:
+        """asked_at: clock() before Supabase was asked, so a slow answer does not let anyone stay longer."""
+        now = self.clock()
+        self._until = {user: until for user, until in self._until.items() if now < until}
+        if len(self._until) >= MAX_OFFICERS:
             del self._until[next(iter(self._until))]
+        self._until[user_id] = asked_at + OFFICER_TTL
 
 
 async def require_active_officer(request: Request, user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
@@ -121,6 +122,7 @@ async def require_active_officer(request: Request, user: CurrentUser = Depends(g
         return user
 
     settings: ApiSettings = request.app.state.settings
+    asked_at = cache.clock()
     resp = await request.app.state.http.get(
         f"{settings.supabase_url}/rest/v1/memberships",
         params={"user_id": f"eq.{user.user_id}", "status": "eq.active", "select": "id", "limit": "1"},
@@ -135,5 +137,5 @@ async def require_active_officer(request: Request, user: CurrentUser = Depends(g
         raise HTTPException(502, "Upstream Supabase request failed.")
     if not seats:
         raise HTTPException(403, "Active officer membership required")
-    cache.add(user.user_id)
+    cache.add(user.user_id, asked_at)
     return user

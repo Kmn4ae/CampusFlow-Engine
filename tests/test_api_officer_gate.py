@@ -107,7 +107,7 @@ class TestOfficerGate(unittest.TestCase):
             env.post(path)
         env.clock.now += OFFICER_TTL - 0.1
         self.assertEqual((env.post().status_code, len(env.supabase.asked)), (200, 1))
-        env.clock.now += 0.1  # exactly 30 seconds after the answer; the calls in between did not prolong it
+        env.clock.now += 0.1  # exactly 30 seconds after the question; the calls in between did not prolong it
         self.assertEqual((env.post().status_code, len(env.supabase.asked)), (200, 2))
         self.assertEqual(OFFICER_TTL, 30)
 
@@ -118,6 +118,20 @@ class TestOfficerGate(unittest.TestCase):
         self.assertEqual(env.post().status_code, 200)  # the price of the cache
         env.clock.now += OFFICER_TTL
         self.assertEqual([env.post().status_code for _ in range(2)], [403, 403])
+
+    def test_a_slow_answer_does_not_prolong_the_30_seconds(self) -> None:
+        env = Env()
+
+        def slow(_request: httpx.Request) -> httpx.Response:
+            env.clock.now += 9
+            return httpx.Response(200, json=[{"id": 1}])
+
+        asked_at, env.supabase.instead = env.clock.now, slow
+        self.assertEqual(env.post().status_code, 200)
+        env.supabase.instead = None  # the seat is gone by the time the answer arrives
+        for seconds, expected in ((29.9, 200), (30, 403)):
+            env.clock.now = asked_at + seconds
+            self.assertEqual(env.post().status_code, expected, seconds)
 
     def test_someone_who_just_accepted_an_invitation_gets_in_with_the_next_call(self) -> None:
         env = Env()
@@ -175,26 +189,15 @@ class TestOfficerCache(unittest.TestCase):
 
     def test_it_never_holds_more_than_its_cap_and_drops_the_oldest(self) -> None:
         for i in range(MAX_OFFICERS + 5):
-            self.cache.add(str(i))
+            self.cache.add(str(i), self.clock.now)
         self.assertEqual(len(self.cache._until), MAX_OFFICERS)
         self.assertEqual([self.cache.has(str(i)) for i in (0, 4, 5, MAX_OFFICERS + 4)], [False, False, True, True])
 
     def test_expired_entries_go_when_someone_is_added(self) -> None:
-        self.cache.add("a")
-        self.clock.now += 10
-        self.cache.add("b")
-        self.clock.now += OFFICER_TTL - 10
-        self.cache.add("c")
+        for user, seconds in (("a", 10), ("b", OFFICER_TTL - 10), ("c", 0)):
+            self.cache.add(user, self.clock.now)
+            self.clock.now += seconds
         self.assertEqual(list(self.cache._until), ["b", "c"])
-
-    def test_confirming_someone_again_makes_them_the_newest(self) -> None:
-        for user in ("a", "b", "a"):
-            self.cache.add(user)
-            self.clock.now += 10  # a at 1000, b at 1010, a again at 1020
-        self.clock.now = 1040.0
-        self.cache.add("c")
-        self.assertEqual(list(self.cache._until), ["a", "c"])  # b expired behind a, whose first entry came before it
-        self.assertTrue(self.cache.has("a"))
 
 
 if __name__ == "__main__":

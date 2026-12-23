@@ -79,6 +79,27 @@ select pg_temp.check_years('00000000-0000-0000-0000-000000000005', 'dept-a:2025'
 select pg_temp.check_years('00000000-0000-0000-0000-000000000004', 'dept-b:2026');
 commit;
 
+-- What the API asks as the caller before it takes an upload (api/auth.py, require_active_officer): one active seat of any
+-- year is enough, so the officer of the closed 2025 is found too. ...6 has an account and no seat.
+create function pg_temp.check_gate(p_user text, p_expected bigint) returns void
+language plpgsql as $$
+declare got bigint;
+begin
+    perform set_config('request.jwt.claim.sub', p_user, true);
+    set local role authenticated;
+    select count(*) into got from (select id from public.memberships where user_id = p_user::uuid and status = 'active' limit 1) seat;
+    reset role;
+    if got <> p_expected then
+        raise exception 'FAIL: the officer gate finds % rows for %, expected %', got, p_user, p_expected;
+    end if;
+end $$;
+begin;
+select pg_temp.check_gate('00000000-0000-0000-0000-000000000001', 1);
+select pg_temp.check_gate('00000000-0000-0000-0000-000000000003', 1);
+select pg_temp.check_gate('00000000-0000-0000-0000-000000000005', 1);
+select pg_temp.check_gate('00000000-0000-0000-0000-000000000006', 0);
+commit;
+
 -- Memberships, roles, profiles and writes, seen as the 2026 president
 begin;
 select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-000000000001', true);
@@ -145,6 +166,7 @@ update public.memberships set status = 'revoked', revoked_at = now(), revoked_re
 where user_id = '00000000-0000-0000-0000-000000000002';
 begin;
 select pg_temp.check_years('00000000-0000-0000-0000-000000000002', '');
+select pg_temp.check_gate('00000000-0000-0000-0000-000000000002', 0);
 commit;
 
 -- A revoked officer's name stays readable for the history
