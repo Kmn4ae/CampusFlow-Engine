@@ -28,11 +28,15 @@ OCR, JPEG, BANK = "/api/v1/receipts/ocr", "/api/v1/images/to-jpeg", "/api/v1/ban
 FILES = {OCR: GOOD, JPEG: GOOD, BANK: b"%PDF-1.7 x"}
 
 
+def seat(user: str, status: str = "active", year: str = "open") -> dict[str, str]:
+    return {"user_id": user, "status": status, "year": year}
+
+
 class FakeSupabase:
     """GoTrue (a token is its user's id) and the memberships table, filtered as the request asks."""
 
     def __init__(self, *officers: str) -> None:
-        self.seats = [{"id": i, "user_id": user, "status": "active"} for i, user in enumerate(officers, 1)]
+        self.seats = [seat(user) for user in officers]
         self.instead: Callable[[httpx.Request], httpx.Response] | None = None  # what PostgREST does when it is in trouble
         self.asked: list[httpx.Request] = []  # calls to PostgREST
 
@@ -44,7 +48,9 @@ class FakeSupabase:
             return self.instead(request)
         wanted = request.url.params
         rows = [s for s in self.seats if (wanted["user_id"], wanted["status"]) == (f"eq.{s['user_id']}", f"eq.{s['status']}")]
-        return httpx.Response(200, json=[{"id": s["id"]} for s in rows])
+        if "fiscal_years!inner(" in wanted["select"]:  # without !inner PostgREST keeps the seat and only leaves its year out
+            rows = [s for s in rows if s["year"] in wanted.get("fiscal_years.status", s["year"])]
+        return httpx.Response(200, json=[{"id": i} for i, _ in enumerate(rows, 1)])
 
 
 class Env:
@@ -73,12 +79,16 @@ class Env:
 class TestOfficerGate(unittest.TestCase):
     def test_an_officer_can_use_all_three_endpoints(self) -> None:
         for path in FILES:
-            with self.subTest(path=path):
-                self.assertEqual(Env("kim").post(path).status_code, 200)
+            for years in (["open"], ["pending"], ["closed", "open"]):
+                with self.subTest(path=path, years=years):
+                    env = Env()
+                    env.supabase.seats = [seat("kim", year=year) for year in years]
+                    self.assertEqual(env.post(path).status_code, 200)
 
     def test_anyone_else_is_refused_and_nothing_runs(self) -> None:
         for path in FILES:
-            for seats in ([], [{"id": 1, "user_id": "kim", "status": "revoked"}], [{"id": 1, "user_id": "lee", "status": "active"}]):
+            # nobody, a removed officer, somebody else, an officer of a closed year only
+            for seats in ([], [seat("kim", "revoked")], [seat("lee")], [seat("kim", year="closed")]):
                 with self.subTest(path=path, seats=seats):
                     env = Env()
                     env.supabase.seats = seats
@@ -92,7 +102,10 @@ class TestOfficerGate(unittest.TestCase):
             env.post()
         (asked,) = env.supabase.asked
         self.assertEqual((asked.method, asked.url.copy_with(query=None)), ("GET", "https://sb.example/rest/v1/memberships"))
-        self.assertEqual(dict(asked.url.params), {"user_id": "eq.kim", "status": "eq.active", "select": "id", "limit": "1"})
+        self.assertEqual(dict(asked.url.params), {
+            "user_id": "eq.kim", "status": "eq.active", "limit": "1",
+            "select": "id,fiscal_years!inner(id)", "fiscal_years.status": "in.(open,pending)",
+        })
         self.assertEqual((asked.headers["apikey"], asked.headers["authorization"]), ("PUB-KEY", "Bearer kim"))
 
     def test_without_a_login_supabase_is_not_asked_about_a_seat(self) -> None:
@@ -136,7 +149,7 @@ class TestOfficerGate(unittest.TestCase):
     def test_someone_who_just_accepted_an_invitation_gets_in_with_the_next_call(self) -> None:
         env = Env()
         self.assertEqual(env.post().status_code, 403)
-        env.supabase.seats.append({"id": 1, "user_id": "kim", "status": "active"})
+        env.supabase.seats.append(seat("kim"))
         self.assertEqual(env.post().status_code, 200)  # the clock has not moved: the refusal was not remembered
 
     def test_one_officer_does_not_let_another_person_in(self) -> None:

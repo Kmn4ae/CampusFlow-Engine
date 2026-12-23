@@ -79,24 +79,29 @@ select pg_temp.check_years('00000000-0000-0000-0000-000000000005', 'dept-a:2025'
 select pg_temp.check_years('00000000-0000-0000-0000-000000000004', 'dept-b:2026');
 commit;
 
--- What the API asks as the caller before it takes an upload (api/auth.py, require_active_officer): one active seat of any
--- year is enough, so the officer of the closed 2025 is found too. ...6 has an account and no seat.
+-- What the API asks as the caller before it takes an upload (api/auth.py, require_active_officer): an active seat of an open
+-- or pending year, the same people my_roster_org_ids() finds. ...5 has a seat of the closed 2025 only, ...6 has none.
 create function pg_temp.check_gate(p_user text, p_expected bigint) returns void
 language plpgsql as $$
 declare got bigint;
 begin
     perform set_config('request.jwt.claim.sub', p_user, true);
     set local role authenticated;
-    select count(*) into got from (select id from public.memberships where user_id = p_user::uuid and status = 'active' limit 1) seat;
+    select count(*) into got
+    from (select m.id from public.memberships m join public.fiscal_years y on y.id = m.fiscal_year_id and y.org_id = m.org_id
+          where m.user_id = p_user::uuid and m.status = 'active' and y.status in ('open', 'pending') limit 1) seat;
     reset role;
     if got <> p_expected then
         raise exception 'FAIL: the officer gate finds % rows for %, expected %', got, p_user, p_expected;
+    end if;
+    if exists (select private.my_roster_org_ids()) <> (p_expected = 1) then
+        raise exception 'FAIL: my_roster_org_ids() disagrees with the officer gate about %', p_user;
     end if;
 end $$;
 begin;
 select pg_temp.check_gate('00000000-0000-0000-0000-000000000001', 1);
 select pg_temp.check_gate('00000000-0000-0000-0000-000000000003', 1);
-select pg_temp.check_gate('00000000-0000-0000-0000-000000000005', 1);
+select pg_temp.check_gate('00000000-0000-0000-0000-000000000005', 0);
 select pg_temp.check_gate('00000000-0000-0000-0000-000000000006', 0);
 commit;
 

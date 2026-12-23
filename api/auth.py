@@ -112,9 +112,10 @@ class OfficerCache:
 
 
 async def require_active_officer(request: Request, user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
-    """The caller, if they hold an active seat in any department; 403 if not. A seat of a closed year counts: closing a
-    year does not end its memberships. Asked with the caller's own token and the publishable key, so Row Level Security
-    applies. A call that fails is not a "no" and is not remembered: app.py answers 401 for an expired session, else 502."""
+    """The caller, if they hold an active seat in an open or pending year of any department; 403 if not. The year has to be
+    asked about: closing it leaves its memberships active. These are the people private.my_roster_org_ids() finds, which
+    PostgREST cannot call. Asked with the caller's own token and the publishable key, so Row Level Security applies. A call
+    that fails is not a "no" and is not remembered: app.py answers 401 for an expired session, else 502."""
     cache: OfficerCache | None = getattr(request.app.state, "officer_cache", None)
     if cache is None:
         cache = request.app.state.officer_cache = OfficerCache()
@@ -125,7 +126,13 @@ async def require_active_officer(request: Request, user: CurrentUser = Depends(g
     asked_at = cache.clock()
     resp = await request.app.state.http.get(
         f"{settings.supabase_url}/rest/v1/memberships",
-        params={"user_id": f"eq.{user.user_id}", "status": "eq.active", "select": "id", "limit": "1"},
+        params={
+            "user_id": f"eq.{user.user_id}",
+            "status": "eq.active",
+            "select": "id,fiscal_years!inner(id)",  # without !inner a seat of another year would still be a row
+            "fiscal_years.status": "in.(open,pending)",
+            "limit": "1",
+        },
         headers={"apikey": settings.publishable_key, "Authorization": f"Bearer {user.access_token}"},
     )
     resp.raise_for_status()
