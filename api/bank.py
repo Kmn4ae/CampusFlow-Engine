@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from api.auth import CurrentUser, get_current_user
+from api.auth import CurrentUser, require_active_officer
 from api.ratelimit import rate_limit
 from api.service import MAX_UPLOAD_BYTES
 from engine.bank_pdf import BankPdfError, parse_kb_pdf
@@ -83,7 +83,7 @@ read_form = _read_form  # also used by /receipts/ocr and /images/to-jpeg: one me
 async def parse_kb_statement(
     request: Request,
     response: Response,
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(require_active_officer),
 ) -> BankParseOut:
     """multipart: `file` (the PDF) and optional `password`, a body field, never the URL or a header.
     400 with detail {code, line}: password_required, password_wrong, bad_request, not_pdf, unreadable,

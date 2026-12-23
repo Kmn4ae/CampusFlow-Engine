@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from PIL import Image
 from fastapi.testclient import TestClient
 from api import routes
-from api.auth import ApiSettings, CurrentUser, get_current_user
+from api.auth import ApiSettings, CurrentUser, get_current_user, require_active_officer
 from tests.heic_fixture import heic_bytes
 from api.service import MAX_PARALLEL_JPEG, MAX_PDF_PAGES, MAX_UPLOAD_BYTES, get_catalog
 from engine.schemas import LineItem, ReceiptData, ReceiptValidation
@@ -85,6 +85,7 @@ class Env:
         app.state.jpeg_slots = asyncio.Semaphore(MAX_PARALLEL_JPEG)
         app.state.settings = settings or ApiSettings("http://supabase.test", "pk", rate_limit_enabled=False)
         app.dependency_overrides[get_current_user] = lambda: USER
+        app.dependency_overrides[require_active_officer] = lambda: USER
         app.dependency_overrides[get_catalog] = lambda: self.catalog
         self.client = TestClient(app)
 

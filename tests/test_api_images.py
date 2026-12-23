@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from api import routes, service
-from api.auth import ApiSettings, CurrentUser, get_current_user
+from api.auth import ApiSettings, CurrentUser, get_current_user, require_active_officer
 from engine.converter import is_heif, load_images, to_jpeg_bytes
 from tests.heic_fixture import XMP, heic_bytes
 
@@ -41,7 +41,7 @@ class ToJpegEndpoint(unittest.TestCase):
         app.include_router(routes.router)
         app.state.jpeg_slots = asyncio.Semaphore(service.MAX_PARALLEL_JPEG)
         app.state.settings = ApiSettings("http://supabase.test", "pk", rate_limit_enabled=False)
-        app.dependency_overrides[get_current_user] = lambda: CurrentUser("u", "t")
+        app.dependency_overrides[get_current_user] = app.dependency_overrides[require_active_officer] = lambda: CurrentUser("u", "t")
         self.client = TestClient(app)
 
     def test_heic_becomes_an_upright_jpeg_without_metadata(self) -> None:
@@ -154,9 +154,9 @@ class ToJpegEndpoint(unittest.TestCase):
              mock.patch("tempfile.TemporaryFile", side_effect=AssertionError("temp file")):
             self.assertEqual(_post(self.client, heic_bytes((64, 64))).status_code, 200)
 
-    def test_the_route_needs_a_logged_in_user(self) -> None:
+    def test_the_route_needs_an_officer(self) -> None:
         route = next(r for r in routes.router.routes if getattr(r, "path", "") == URL)
-        self.assertIn(get_current_user, [d.call for d in route.dependant.dependencies])  # type: ignore[attr-defined]
+        self.assertIn(require_active_officer, [d.call for d in route.dependant.dependencies])  # type: ignore[attr-defined]
 
 
 class ConversionSlots(unittest.TestCase):

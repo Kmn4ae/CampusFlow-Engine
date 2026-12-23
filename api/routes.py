@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
-from api.auth import CurrentUser, get_current_user
+from api.auth import CurrentUser, require_active_officer
 from api.schemas import ReceiptOut, receipt_to_out
 from api.bank import read_form
 from api.ratelimit import rate_limit
@@ -48,7 +48,7 @@ _FILE_FIELD = {"type": "object", "required": ["file"], "properties": {"file": {"
 async def ocr_receipt(
     request: Request,
     org_id: int | None = None,
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(require_active_officer),
     catalog: SupabaseCatalogStore = Depends(get_catalog),
 ) -> ReceiptOut:
     """multipart `file`: a receipt photo or PDF. Nothing is stored or learned."""
@@ -61,7 +61,7 @@ async def ocr_receipt(
 @router.post("/images/to-jpeg", dependencies=[rate_limit("images.to-jpeg", 30, concurrent=2)])
 async def image_to_jpeg(
     request: Request,
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(require_active_officer),
 ) -> Response:
     """multipart `file`: a photo (HEIC from an iPhone, say) as a JPEG a browser can show. Memory only: the body is
     read without Starlette's temp-file spool, and neither the file nor its name is stored or logged."""
