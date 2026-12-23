@@ -1,8 +1,4 @@
--- Run on a fresh scratch database after the stubs and the ledger migrations through 20261215 (both files):
---   psql -v ON_ERROR_STOP=1 -f local_supabase_stubs.sql -f ../migrations/20261211_org_year_membership.sql \
---        -f ../migrations/20261212_ledger_approval.sql -f ../migrations/20261213_change_requests.sql \
---        -f ../migrations/20261214_category_reorder.sql -f ../migrations/20261215_evidence.sql \
---        -f ../migrations/20261215_evidence_storage.sql -f evidence_test.sql
+-- Run on a fresh scratch database after the stubs and either schema.sql or every ledger migration (run.sh does both).
 -- Same fixture as change_requests_test.sql (dept-a 2026 open: 1 학회장, 2 총무, 3 부학회장; dept-b 2026 open: 4, 5, 7;
 -- 8 has no membership).
 \set ON_ERROR_STOP 1
@@ -110,10 +106,6 @@ $$ select public.reject_request(p_id, p_reason, (pg_temp.cr(p_id)).updated_at) $
 create function pg_temp.event(p_slug text, p_name text) returns bigint language sql security definer as
 $$ select e.id from public.events e where e.fiscal_year_id = pg_temp.year_id(p_slug, 2026) and e.name = p_name $$;
 
--- The live insert policy (unchanged by step 2), so files can be uploaded as a user
-drop policy if exists "receipt_images_owner_insert" on storage.objects;
-create policy "receipt_images_owner_insert" on storage.objects for insert to authenticated
-    with check (bucket_id = 'receipt-images' and (storage.foldername(name))[1] = (select auth.uid())::text);
 create function pg_temp.path(n int, f text) returns text language sql immutable as
 $$ select pg_temp.u(n)::text || '/evidence/' || f $$;
 create function pg_temp.upload(n int, f text) returns void language plpgsql as $$
@@ -367,6 +359,28 @@ begin
     perform pg_temp.as_user(2);
     perform pg_temp.fails(format('select pg_temp.attach(%s, %L, ''z'')', s, pg_temp.path(2, 'z.jpg')), '%권한이 없습니다%');
     perform pg_temp.fails(format('select public.clear_duplicate(%s, %L)', s, (pg_temp.tx(s)).updated_at), '%권한이 없습니다%');
+    reset role;
+end $$;
+
+-- 10. Who may upload (20261234): an active officer of an open or pending year, into the own folder of this bucket. Step 9
+--     closed dept-a 2026, so its officers now have a seat in a closed year only (still active)
+do $$
+declare n int;
+begin
+    perform pg_temp.upload(4, 'open.jpg');
+    perform pg_temp.upload(6, 'pending.jpg');
+    perform pg_temp.fails('select pg_temp.upload(2, ''closed.jpg'')', '42501%');
+    perform pg_temp.fails('select pg_temp.upload(8, ''no-seat.jpg'')', '42501%');
+    perform pg_temp.as_user(5);
+    perform pg_temp.fails(format('insert into storage.objects (bucket_id, name) values (''receipt-images'', %L)', pg_temp.path(7, 'x.jpg')), '42501%');
+    perform pg_temp.fails(format('insert into storage.objects (bucket_id, name) values (''other'', %L)', pg_temp.path(5, 'x.jpg')), '42501%');
+    reset role;
+    perform pg_temp.revoke_member(4, '학회장');
+    perform pg_temp.fails('select pg_temp.upload(4, ''revoked.jpg'')', '42501%');
+    perform pg_temp.as_user(4);
+    delete from storage.objects where name = pg_temp.path(4, 'open.jpg');
+    get diagnostics n = row_count;
+    perform pg_temp.check(n = 1, 'a former officer still reads and deletes an own file that no transaction uses');
     reset role;
 end $$;
 

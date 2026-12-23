@@ -332,14 +332,7 @@ set
     file_size_limit = excluded.file_size_limit,
     allowed_mime_types = excluded.allowed_mime_types;
 
-create policy "receipt_images_owner_insert"
-    on storage.objects
-    for insert
-    to authenticated
-    with check (
-        bucket_id = 'receipt-images'
-        and (storage.foldername(name))[1] = (select auth.uid())::text
-    );
+-- The policies of this bucket are in the evidence section below: they need the helpers defined there.
 
 -- Student-council ledger, step 0: organizations, fiscal years, per-year roles and memberships, profiles.
 -- Existing projects: run supabase/migrations/20261211_org_year_membership.sql once.
@@ -3821,7 +3814,18 @@ grant execute on function private.can_read_evidence(text) to authenticated, serv
 grant execute on function private.is_attached_evidence(text) to authenticated, service_role;
 
 
--- Storage: co-officers read attached evidence; attached files cannot be overwritten or deleted
+-- Storage: only current officers upload; co-officers read attached evidence; attached files cannot be overwritten or deleted
+drop policy if exists "receipt_images_owner_insert" on storage.objects;
+create policy "receipt_images_owner_insert"
+    on storage.objects
+    for insert
+    to authenticated
+    with check (
+        bucket_id = 'receipt-images'
+        and (storage.foldername(name))[1] = (select auth.uid())::text
+        and exists (select private.my_roster_org_ids())
+    );
+
 drop policy if exists "receipt_images_owner_select" on storage.objects;
 create policy "receipt_images_owner_select"
     on storage.objects
@@ -4141,14 +4145,11 @@ begin
         if to_regclass('public.' || t) is null then
             continue; -- a scratch chain without the receipt tables
         end if;
-        -- all privileges off, then only what the screens and the receipt API use: the owner tables read and write under their
-        -- RLS policies, the catalog's writes come from the 20261226 section below. No TRUNCATE (RLS does not stop it), no MAINTAIN
+        -- all privileges off, then reading only: nobody signed in writes the receipt tables any more (20261233), and the
+        -- catalog's writes come from the 20261226 section below. No TRUNCATE (RLS does not stop it), no MAINTAIN
         execute format('revoke all on public.%I from anon', t);
         execute format('revoke all on public.%I from authenticated', t);
         execute format('grant select on public.%I to authenticated', t);
-        if t in ('receipts', 'receipt_items') then
-            execute format('grant insert, update, delete on public.%I to authenticated', t);
-        end if;
     end loop;
 end $$;
 

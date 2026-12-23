@@ -9,6 +9,7 @@
 --      draft's history stays the author's until submitted, then the year's officers read all of it (intended)
 --   9. the set helpers behind the RLS policies (20261221) equal the scalar helpers for every user, and the guarded tables
 --      show the same rows as the old rules
+--   10. the old receipt tables (20261233): signed-in users read their own rows and write none, service_role still writes
 -- Run on a fresh scratch database after the stubs and the ledger migrations through 20261219, or after
 -- the stubs + schema.sql + 20261215_evidence_storage.sql:
 --   psql -v ON_ERROR_STOP=1 -f local_supabase_stubs.sql -f ../migrations/20261211_org_year_membership.sql \
@@ -22,6 +23,7 @@
 --        -f ../migrations/20261227_officer_invites.sql -f ../migrations/20261228_db_concurrency_and_freeze_messages.sql \
 --        -f ../migrations/20261229_membership_governance.sql -f ../migrations/20261230_handover_acknowledgements.sql \
 --        -f ../migrations/20261231_closing_diff_bank_minus_ledger.sql -f ../migrations/20261232_invite_manager_rpc.sql \
+--        -f ../migrations/20261233_receipts_read_only.sql -f ../migrations/20261234_storage_upload_officers.sql \
 --        -f security_baseline_test.sql
 -- Same fixture as evidence_test.sql (dept-a 2026 open: 1 학회장, 2 총무, 3 부학회장; dept-b 2026 open: 4, 5, 7;
 -- 8 has no membership).
@@ -794,5 +796,45 @@ begin
         reset role;
     end;
 end $$;
+
+-- 10. The old receipt tables (20261233): a signed-in user reads their own rows and writes none, neither directly nor through
+--     the two receipt functions; the desktop tool (service_role) still writes. Only schema.sql has these tables. The earlier
+--     grants come back first, so that the migration itself is tested and not only schema.sql
+select to_regclass('public.receipts') is not null as has_receipts \gset
+\if :has_receipts
+grant insert, update, delete on public.receipts, public.receipt_items to authenticated;
+\ir ../migrations/20261233_receipts_read_only.sql
+do $$
+declare
+    head jsonb := jsonb_build_object('user_id', pg_temp.u(2), 'source_filename', '', 'file_hash', '', 'receipt_fingerprint', '',
+        'image_path', '', 'merchant_name', '가게', 'business_number', '', 'representative', '', 'approval_number', '',
+        'transaction_date', '', 'items_sum', 0, 'is_balanced', false, 'warnings', '[]'::jsonb, 'updated_at', now());
+    items jsonb := '[{"line_order": 1, "name": "x", "barcode": "", "quantity": 1, "amount": 0, "confidence": 1, "raw_line": ""}]';
+    r bigint;
+    q text;
+begin
+    set local role service_role;
+    r := public.save_receipt_with_items(head, items);
+    perform public.update_receipt_with_items(r, '{"merchant_name": "새 이름"}', items);
+    perform pg_temp.as_user(3);
+    perform pg_temp.check(not exists (select 1 from public.receipts) and not exists (select 1 from public.receipt_items), 'another user reads neither');
+    perform pg_temp.as_user(2);
+    perform pg_temp.check((select merchant_name from public.receipts) = '새 이름' and (select count(*) from public.receipt_items) = 1,
+                          'the owner still reads the receipt service_role wrote');
+    foreach q in array array[
+        format('insert into public.receipts (user_id) values (%L)', pg_temp.u(2)),
+        'update public.receipts set merchant_name = ''x''',
+        'delete from public.receipts',
+        format('insert into public.receipt_items (receipt_id, name) values (%s, ''x'')', r),
+        'update public.receipt_items set name = ''x''',
+        'delete from public.receipt_items',
+        format('select public.save_receipt_with_items(%L, %L)', head, items),
+        format('select public.update_receipt_with_items(%s, ''{}'', %L)', r, items)
+    ] loop
+        perform pg_temp.fails(q, '42501%');
+    end loop;
+    reset role;
+end $$;
+\endif
 
 select 'security_baseline_test: all checks passed' as result;
