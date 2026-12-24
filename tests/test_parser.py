@@ -1547,8 +1547,15 @@ class TestGeneralLayoutRules(unittest.TestCase):
         self.assertFalse(self._balanced(self._parse("가상 우산 1 8,300T", "가상봉투 150T", "합계 9,000")))
 
     def test_a_product_name_that_ends_like_a_tax_flag(self) -> None:
-        receipt = self._parse("가상영양제 120T", "5,000 1 5,000", "합계 5,000")
+        receipt = self._parse("가상영양제 120T", "5,000 1개 5,000", "합계 5,000")
         self.assertEqual([(it.name, it.amount) for it in receipt.items], [("가상영양제 120T", 5000)])
+        # The same name on a receipt that prints the flag: its numbers are on the row below
+        for numbers in ("5,000 1 5,000", "2000000000008 1 5,000T"):
+            with self.subTest(numbers):
+                receipt = self._parse("가상영양제 120T", numbers, "가상 우산 1 8,300T", "합계 13,300")
+                self.assertEqual(
+                    [(it.name, it.amount) for it in receipt.items], [("가상영양제 120T", 5000), ("가상 우산", 8300)]
+                )
 
     def _approval(self, *rows: "str | list[OcrToken]") -> str:
         return self._parse("가상음료 5,000 1 5,000", "합계 5,000", *rows).approval_number
@@ -1575,8 +1582,11 @@ class TestGeneralLayoutRules(unittest.TestCase):
             ("no VAN name", ("가상전표 40012345", "5,000")),
             ("two numbers", ([*self.CARD_LABELS, _tok("40012345 50012345", 200, 40, 330, 64)], "5,000")),
             ("a date", (*card, "20261203", "5,000원")),
-            ("not alone under the card number", (*card, "가맹점 40012345", "5,000원")),
+            ("not alone under the card number", (*card, "가상전표 40012345", "5,000원")),
             ("not under the card number", ("[신용카드 승인]", "가상카드", "40012345", "5,000원")),
+            ("far below the card number", (*card, [_tok("40012345", 20, 30, 120, 54)], "5,000원")),
+            ("another number's label", ("단말기번호: KIS 40012345", "승인금액 5,000")),
+            ("a terminal id", ("TID KICC 40012345", "승인금액 5,000")),
             ("no approval block", ("카드번호: 1234-56**-****-****", "40012345", "5,000원")),
             ("label columns of other fields", (other_labels, "5,000")),
         ):

@@ -1051,10 +1051,13 @@ def _unlabelled_approval(lines: list[OcrLine], idx: int) -> str:
     if len(numbers) != 1 or _COMPACT_DATE_RE.fullmatch(numbers[0].group(0)):
         return ""
     before, after = line.text[: numbers[0].start()], line.text[numbers[0].end() :]
+    if re.search(r"번\s*호|단말|가맹|ID", before):  # "단말기번호: KIS 40012345" is labelled, as another number
+        return ""
     labels = "".join(t.text for t in getattr(line, "tokens", None) or [] if _is_label_column(t))
     is_under_card = (
         idx > 0
         and re.search(r"\d[*＊#Xx]{2,}", lines[idx - 1].text) is not None
+        and _is_next_row(lines[idx - 1], line)
         and not re.search(r"\w", before + after)
         and any("승인" in _compact(prev.text) for prev in lines[max(0, idx - 4) : idx])
     )
@@ -1214,10 +1217,14 @@ def _split_line_parts(line: OcrLine) -> list[str]:
     return parts
 
 
-def _detach_tax_flag(line: OcrLine) -> OcrLine:
-    """'5,900T' -> '5,900 T' at the end of a line: _split_line_parts then drops the flag."""
+def _detach_tax_flag(line: OcrLine, below: str) -> OcrLine:
+    """'5,900T' -> '5,900 T' at the end of a line: _split_line_parts then drops the flag. An amount without a comma
+    keeps it when the line below is a row of numbers: then "영양제 120T" is the name of that row."""
+    if not line.tokens:
+        return line
+    amount = r"\d{1,3}(?:,\d{3})+" + ("" if re.fullmatch(r"\d[\d,]*(?:\s+\d[\d,]*)+T?", below) else r"|\d{3}")
     last = line.tokens[-1]
-    text = re.sub(r"(?<!\S)(\d{1,3}(?:,\d{3})+|\d{3})T$", r"\1 T", last.text)
+    text = re.sub(rf"(?<!\S)({amount})T$", r"\1 T", last.text)
     return OcrLine([*line.tokens[:-1], replace(last, text=text)], line.page)
 
 
@@ -1654,7 +1661,8 @@ class ReceiptParser:
         lines = list(lines)  # merged rows are split here only: raw_lines stays as read
         # A comma amount with the flag shows that this shop prints it; without one, "120T" ends a product name
         if any(re.search(r"\d,\d{3}T$", line.text) for line in lines):
-            lines = [_detach_tax_flag(line) if line.tokens else line for line in lines]
+            texts = [line.text for line in lines] + [""]
+            lines = [_detach_tax_flag(line, below) for line, below in zip(lines, texts[1:])]
         i = 0
         while i < len(lines):
             line = lines[i]
