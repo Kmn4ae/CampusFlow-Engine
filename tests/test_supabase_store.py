@@ -517,16 +517,16 @@ class TestSupabaseStore(unittest.TestCase):
             self.assertEqual(compute_file_hash(p), h_bytes)
 
         self.assertEqual(
-            compute_receipt_fingerprint("220-81-62517", "2026-11-27 오후 02:15:30", 18100),
-            "2208162517|202611271415|18100",
+            compute_receipt_fingerprint("220-81-62517", "2026-11-14 오후 02:15:30", 18100),
+            "2208162517|202611141415|18100",
         )
         self.assertEqual(
-            compute_receipt_fingerprint("220-81-62517", "2026.11.27 오전 12:05", 18100),
-            "2208162517|202611270005|18100",
+            compute_receipt_fingerprint("220-81-62517", "2026.11.14 오전 12:05", 18100),
+            "2208162517|202611140005|18100",
         )
-        self.assertEqual(compute_receipt_fingerprint("", "2026-11-27 10:00", 5000), "")
+        self.assertEqual(compute_receipt_fingerprint("", "2026-11-14 10:00", 5000), "")
         self.assertEqual(compute_receipt_fingerprint("220-81-62517", "", 5000), "")
-        self.assertEqual(compute_receipt_fingerprint("220-81-62517", "2026-11-27", None), "")
+        self.assertEqual(compute_receipt_fingerprint("220-81-62517", "2026-11-14", None), "")
 
     def test_duplicate_detection_and_storage_upload(self) -> None:
         fake = _FakeHttpClient()

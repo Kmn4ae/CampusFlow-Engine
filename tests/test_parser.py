@@ -296,7 +296,7 @@ class TestReceiptParser(unittest.TestCase):
         tokens = [
             _tok("샘플스토어", 20, 10, 160, 30),
             _tok("사업자번호: 220-81-62517", 20, 36, 260, 56),
-            _tok("20326-12-10 12:34(목)", 20, 62, 260, 82),
+            _tok("20326-10-15 12:34(목)", 20, 62, 260, 82),
             _tok("메뉴 단가 수량 금액", 20, 90, 340, 110),
             _tok("음료A 2,500 2 5,000", 20, 120, 340, 140),
             _tok("공급가액 4,545", 20, 155, 340, 175),
@@ -306,7 +306,7 @@ class TestReceiptParser(unittest.TestCase):
         receipt = ReceiptParser().parse(group_tokens_into_lines(tokens))
 
         self.assertEqual(receipt.business_number, "220-81-62517")
-        self.assertEqual(receipt.transaction_date, "2026-12-10 12:34")
+        self.assertEqual(receipt.transaction_date, "2026-10-15 12:34")
         assert receipt.validation is not None
         self.assertTrue(receipt.validation.business_number_valid)
         self.assertTrue(receipt.validation.tax_consistent)
@@ -671,7 +671,7 @@ class TestReceiptFormatGate(unittest.TestCase):
             # A misread label after another 승인 label on the same line is not swallowed by it
             ("승인금액 59,200 증인번호 67892345",): "67892345",
             ("승인금액 14,000 [ 인 번호] 78903456",): "78903456",
-            ("승인일시 2026-12-03 송인번호 67892345",): "67892345",
+            ("승인일시 2026-11-06 송인번호 67892345",): "67892345",
             ("승인번호 30012345 00 개월",): "30012345",  # a trailing value with a unit
             ("승인번호 30012345 일시불",): "30012345",
             ("승인번호 30012345 14 : 22",): "30012345",  # a time OCR split apart
@@ -696,12 +696,12 @@ class TestReceiptFormatGate(unittest.TestCase):
             ("승인번호 540912 -****** 3456",): "",  # mask attached to a hyphen
             ("승인번호", "5409-12**-****-3456"): "",  # masked card number
             ("승인번호", "540912 ****** 3456"): "",
-            ("승인번호", "승인일시 20261203"): "",  # another labelled row
+            ("승인번호", "승인일시 20261106"): "",  # another labelled row
             ("승인번호 5409 1234 **** 3456",): "",
             ("승인번호", "BILL:000005 2026-12-05"): "",
             ("승인금액 59,200",): "",
-            ("승인일시 20261203",): "",
-            ("승인일시", "20261203"): "",
+            ("승인일시 20261106",): "",
+            ("승인일시", "20261106"): "",
             ("승인번호", "59,200"): "",
         }
         for lines, expected in cases.items():
@@ -752,12 +752,12 @@ class TestReceiptFormatGate(unittest.TestCase):
             ([row(0, ("승인번호", 0), ("할부", 300)),
               row(30, ("540912", 0), ("******", 130), ("일시불", 300))], ""),
             ([row(0, ("할부", 0), ("승인번호", 200)),
-              row(30, ("일시불", 0), ("2026-12-03", 200))], ""),
+              row(30, ("일시불", 0), ("2026-11-06", 200))], ""),
             # A long date/time under 승인일시 spills into the approval column (left-aligned thermal print)
             ([row(0, ("승인일시", 0), ("승인번호", 252)),
-              row(30, ("2026/12/03", 0), ("14:22:01", 132), ("30012345", 252))], "30012345"),
+              row(30, ("2026/11/06", 0), ("14:22:01", 132), ("30012345", 252))], "30012345"),
             ([row(0, ("승인일시", 0), ("승인번호", 252)),
-              row(30, ("2026/12/03 14:22:01", 0), ("30012345", 252))], "30012345"),
+              row(30, ("2026/11/06 14:22:01", 0), ("30012345", 252))], "30012345"),
             # Trailing values on the same line are never glued onto the number
             ([row(0, ("승인번호", 0), ("30012345", 200), ("12/03", 400), ("14:22", 520))], "30012345"),
             ([row(0, ("승인번호", 0), ("30012345", 200), ("59,200원", 400))], "30012345"),
@@ -1078,7 +1078,7 @@ class TestReceiptFormatGate(unittest.TestCase):
         self.assertEqual(r.discount_amount, 0)
 
     def test_loyalty_point_lines_do_not_hijack_total(self) -> None:
-        H = ["샘플서점", "220-81-62517", "2026-12-07 15:20:00", "상품명 수량 금액"]
+        H = ["샘플서점", "220-81-62517", "2026-11-08 15:20:00", "상품명 수량 금액"]
         tail = ["승인번호 30012345"]
 
         # Point summary line containing "합계" must not override the real payment total;

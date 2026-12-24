@@ -340,7 +340,7 @@ def _extract_date(text: str) -> str | None:
             result = f"{result} {time_part}"
         return result
 
-    # Fallback: recover 5-digit OCR-inserted year (e.g., "20326-12-10 12:34")
+    # Fallback: recover 5-digit OCR-inserted year (e.g., "20326-10-15 12:34")
     m5 = _FIVE_DIGIT_YEAR_RE.search(normalized)
     if m5:
         repaired_y = _repair_five_digit_year(m5.group("y"))
