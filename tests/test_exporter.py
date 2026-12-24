@@ -38,7 +38,7 @@ class TestExcelExporter(unittest.TestCase):
             merchant_name="샘플카페",
             business_number="220-81-62517",
             representative="홍길동",
-            approval_number="00501694",
+            approval_number="00672345",
             transaction_date="2026-12-06 14:30:00",
             subtotal=4545,
             tax=455,
@@ -61,8 +61,8 @@ class TestExcelExporter(unittest.TestCase):
             summary_rows[0],
             ["번호", "가맹점명", "사업자번호", "대표자", "승인번호", "거래일시", "공급가액", "부가세", "할인금액", "총합계", "품목합계", "검산일치", "차액"],
         )
-        # Leading zero on approval_number ("00501694") must survive as text, not become 501694
-        self.assertEqual(summary_rows[1][1:6], ["샘플카페", "220-81-62517", "홍길동", "00501694", "2026-12-06 14:30:00"])
+        # Leading zero on approval_number ("00672345") must survive as text, not become 672345
+        self.assertEqual(summary_rows[1][1:6], ["샘플카페", "220-81-62517", "홍길동", "00672345", "2026-12-06 14:30:00"])
         self.assertEqual(summary_rows[1][6:10], ["4545", "455", "1000", "5000"])
         self.assertEqual(item_rows[1][2], "아메리카노")
 
@@ -81,7 +81,7 @@ class TestExcelExporter(unittest.TestCase):
             merchant_name='=HYPERLINK("http://example.com","상호")',
             business_number="220-81-62517",
             representative="=1+2",
-            approval_number="00501694",
+            approval_number="00672345",
             total_amount=5000,
             items=[LineItem(name="=SUM(1,2)", quantity=1, unit_price=5000, amount=5000, barcode="0880100000001")],
         )
@@ -92,7 +92,7 @@ class TestExcelExporter(unittest.TestCase):
         summary_rows = _read_sheet_rows(xlsx, "xl/worksheets/sheet1.xml")
         item_rows = _read_sheet_rows(xlsx, "xl/worksheets/sheet2.xml")
         self.assertEqual(summary_rows[1][1], '=HYPERLINK("http://example.com","상호")')
-        self.assertEqual(summary_rows[1][3:5], ["=1+2", "00501694"])
+        self.assertEqual(summary_rows[1][3:5], ["=1+2", "00672345"])
         self.assertEqual(item_rows[1][2:4], ["=SUM(1,2)", "0880100000001"])
         self.assertIn("5000", summary_rows[1])  # numbers stay numbers
 

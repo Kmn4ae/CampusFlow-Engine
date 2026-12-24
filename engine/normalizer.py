@@ -314,10 +314,10 @@ class ReceiptNormalizer:
     ) -> None:
         """Keep the store name as read; a catalog name is a suggestion, never a substitute.
 
-        One business number covers many branches (e.g. 이마트), so a confidently read name that is not
+        One business number covers many branches (e.g. a supermarket chain), so a confidently read name that is not
         in the catalog is a new branch, not a misread of a known one. Only a poorly read line
         (confidence < merchant_keep_confidence) whose spelling is near-identical to a known store
-        (an OCR typo such as 이마트충주잠) is corrected. Otherwise a similar known name is offered in
+        (an OCR typo such as 가나다중부잠) is corrected. Otherwise a similar known name is offered in
         suggested_merchant_name, and a very different one is ignored. A missing name is never filled."""
         name = receipt.merchant_name
         if not name:

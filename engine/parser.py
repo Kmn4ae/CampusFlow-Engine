@@ -27,7 +27,7 @@ _FIVE_DIGIT_YEAR_RE = re.compile(
     re.IGNORECASE,
 )
 _DATE_TIME_PATTERNS = (
-    # 2026.11.28 17:11:37, 2026-11-27 오전 10:05:10, 2026–12-03 21 :34 (목)
+    # 2026.12.23 12:34:56, 2026-12-23 오전 10:12:34, 2026–11-05 12 :34 (목)
     re.compile(
         r"(?P<date>(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2})"
         r"(?P<dow>\s*\([월화수목금토일]\))?"
@@ -35,7 +35,7 @@ _DATE_TIME_PATTERNS = (
         r"(?:[\s_]*(?P<time>\d{1,2}\s*:\s*\d{2}(?:\s*:\s*\d{2})?))?",
         re.IGNORECASE,
     ),
-    # 2026년 12월 03일 오전 10:05
+    # 2026년 11월 02일 오전 10:12
     re.compile(
         r"(?P<date>(?:19|20)\d{2}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일)"
         r"(?P<dow>\s*\([월화수목금토일]\))?"
@@ -43,7 +43,7 @@ _DATE_TIME_PATTERNS = (
         r"(?:[\s_]*(?P<time>\d{1,2}\s*:\s*\d{2}(?:\s*:\s*\d{2})?))?",
         re.IGNORECASE,
     ),
-    # Compact 8-digit YYYYMMDD followed by time (e.g., 20250922 10:50:53 or 2025092210:50:53)
+    # Compact 8-digit YYYYMMDD followed by time (e.g., 20250123 12:34:56 or 2025012312:34:56)
     re.compile(
         r"(?<!\d)(?P<y>(?:19|20)\d{2})(?P<m>0[1-9]|1[0-2])(?P<d>0[1-9]|[12]\d|3[01])"
         r"(?P<dow>\s*\([월화수목금토일]\))?"
@@ -340,7 +340,7 @@ def _extract_date(text: str) -> str | None:
             result = f"{result} {time_part}"
         return result
 
-    # Fallback: recover 5-digit OCR-inserted year (e.g., "20326-11-26 21:33")
+    # Fallback: recover 5-digit OCR-inserted year (e.g., "20326-12-10 12:34")
     m5 = _FIVE_DIGIT_YEAR_RE.search(normalized)
     if m5:
         repaired_y = _repair_five_digit_year(m5.group("y"))
@@ -407,7 +407,7 @@ def _is_meta_line(text: str) -> bool:
 
 
 def _matches_exempt_subtotal(comp: str) -> bool:
-    # Bare "면세" only at line start (not "(면세)" inside an item name like "*해인꽃농원(면세)")
+    # Bare "면세" only at line start (not "(면세)" inside an item name like "*샘플꽃농원(면세)")
     return any(k in comp for k in _EXEMPT_SUBTOTAL_KEYS) or bool(
         re.match(r"^[\(\)\[\]（）]*면세", comp)
     )
@@ -557,7 +557,7 @@ def _label_amount_re(label: str) -> re.Pattern[str]:
 
 
 def _strip_trailing_phone(text: str) -> str:
-    """Remove a trailing phone number or TID glued to a store name (e.g. 'OO점 T.02-1588-1234')."""
+    """Remove a trailing phone number or TID glued to a store name (e.g. 'OO점 T.02-1500-5678')."""
     cleaned = re.sub(r"\s+TID(?:\s*[:：]\s*|\s+)\S+\s*$", "", text, flags=re.IGNORECASE)
     return re.sub(
         r"\s+(?:(?:T\.?|TEL\.?|전화|☎)\s*[:：]?\s*)?(?:0\d{8,10}|0\d{1,2}[-).]\d{3,4}-\d{4}|1[568]\d{2}-\d{4})\s*$",
@@ -757,7 +757,7 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
         if any(k in comp for k in ("대표", "전화", "tel", "주소", "본사", "매장:", "유형:")):
             continue
         if "사업자" in comp:
-            # Keep a store name printed before a trailing label ("S마트 사업자")
+            # Keep a store name printed before a trailing label ("샘플마트 사업자")
             stripped = re.sub(r"\s+사업자(?:등록)?(?:번호)?.*$", "", text).strip()
             if not stripped or "사업자" in _compact(stripped):
                 continue
@@ -783,7 +783,7 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
         return candidates[0]
 
     # 3. Last resort: compact single-line header containing store name + business number + phone
-    #    (e.g., "emart 208-86-50913 홍길동 이마트 충주점 (043)841-1234")
+    #    (e.g., "samplemart 123-45-67890 홍길동 샘플마트 중앙점 (043)123-4567")
     for line in top_lines[:3]:
         text = line.text.strip()
         bm = _BIZ_NO_RE.search(text)
@@ -895,12 +895,12 @@ def _approval_digits(
         number_like = bool(run) and (
             not rest
             or re.match(r"[가-힣]", rest) is not None and rest[0] not in "원개"
-            or rest[0] in "/.()]" and len(digits) >= 6  # 41272214(0): a bracketed suffix ends it
+            or rest[0] in "/.()]" and len(digits) >= 6  # 56781234(0): a bracketed suffix ends it
         )
         if not number_like:
             if groups:
                 break
-            # Some VAN slips print a short VAN code between the label and number ("[승인번호] [KICC] 70152251")
+            # Some VAN slips print a short VAN code between the label and number ("[승인번호] [KICC] 89014567")
             if (
                 allow_van_prefix
                 and word.strip("[]()【】>").upper() in _VAN_PREFIXES
@@ -1093,9 +1093,9 @@ def _extract_approval_number(lines: list[OcrLine]) -> str:
                 return digits
 
     # Fallback for severely thermal-clipped approval lines (only when no standard label matched):
-    # 1) VAN-prefixed approval ("인 [kicc] 00942425", "호 KOVAN 71544525 235,000")
-    # 2) Same-line clipped timestamp + number ("인시:2026-12-06 00:09:12 번:07211200")
-    # 3) Clipped installment + number header with value on next row ("개월: 번호: [일시불]" / "[270079401")
+    # 1) VAN-prefixed approval ("인 [kicc] 00892345", "호 KOVAN 65671234 235,000")
+    # 2) Same-line clipped timestamp + number ("인시:2026-11-04 00:23:45 번:08151230")
+    # 3) Clipped installment + number header with value on next row ("개월: 번호: [일시불]" / "[356789012")
     # 4) Vertically merged mobile-card + approval row ("모바일카드 123456789 95000000****1234 일시불")
     # 5) Left-clipped standalone "번호: 12345678" inside a card/approval footer section
     # 6) No label at all, but eight digits placed like an approval number (see _unlabelled_approval)
@@ -1171,7 +1171,7 @@ def _extract_representative(lines: list[OcrLine]) -> str:
 def classify_receipt_format(receipt: ReceiptData, *, image_quality_poor: bool = False) -> None:
     """Accept only card/cash-receipt slips: approval number, store name and business number must
     all be present. Fills validation.format_* in place. The representative name is extracted but
-    not required: large chains (e.g. 이마트) often print it small or not at all.
+    not required: large chains (e.g. supermarkets) often print it small or not at all.
 
     reject: 간이영수증, or a required field is absent (order bills and plain cash slips have no
             approval number). If the image itself is poor, an absent field may be an OCR miss,
@@ -1211,7 +1211,7 @@ def classify_receipt_format(receipt: ReceiptData, *, image_quality_poor: bool = 
 def _split_line_parts(line: OcrLine) -> list[str]:
     joined = _normalize_number_spacing(" ".join(tok.text.strip() for tok in line.tokens if tok.text.strip()))
     parts = [piece for piece in joined.split() if piece]
-    # Retail receipts (e.g. Uniqlo) append a standalone 'T' taxable marker after the item amount
+    # Retail receipts (e.g. clothing stores) append a standalone 'T' taxable marker after the item amount
     if len(parts) >= 2 and parts[-1] == "T" and _parse_int_token(parts[-2]) is not None:
         parts.pop()
     return parts
@@ -1392,7 +1392,7 @@ def _parse_single_item_line(
         return None
 
     # Drop a lone stray Hangul character at the far right edge after 3 consistent numeric columns
-    # (e.g. Daiso receipt fold noise: "25포켓 섹션파일(B6) 3,000 1 3,000 운")
+    # (e.g. receipt fold noise: "10포켓 가상파일(B6) 3,000 1 3,000 운")
     # or after the same amount twice: the quantity between unit price and amount was not read
     if len(parts) >= 4 and re.fullmatch(r"[가-힣]", parts[-1]) and parts[-1] not in _UNIT_SUFFIX_CHARS:
         n_a, n_b, n_c = (_parse_int_token(p) for p in parts[-4:-1])
@@ -2146,7 +2146,7 @@ class ReceiptParser:
                     i += 1
                     continue
 
-                # Bracketed POS product codes like [1065598] belong to the item right above
+                # Bracketed POS product codes like [2345678] belong to the item right above
                 m_code = re.fullmatch(r"\[(\d{4,14})\]", text)
                 if m_code:
                     if data.items and not data.items[-1].barcode:
