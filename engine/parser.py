@@ -1051,8 +1051,8 @@ def _unlabelled_approval(lines: list[OcrLine], idx: int) -> str:
     if len(numbers) != 1 or _COMPACT_DATE_RE.fullmatch(numbers[0].group(0)):
         return ""
     before, after = line.text[: numbers[0].start()], line.text[numbers[0].end() :]
-    if re.search(r"번\s*호|단말|가맹|ID", before):  # "단말기번호: KIS 40012345" is labelled, as another number
-        return ""
+    # "단말기번호: KIS 40012345" is labelled, as another number
+    is_behind_van = _ENDS_WITH_VAN_RE.search(before) and not re.search(r"번\s*호|단말|가맹|ID", before)
     labels = "".join(t.text for t in getattr(line, "tokens", None) or [] if _is_label_column(t))
     is_under_card = (
         idx > 0
@@ -1061,7 +1061,7 @@ def _unlabelled_approval(lines: list[OcrLine], idx: int) -> str:
         and not re.search(r"\w", before + after)
         and any("승인" in _compact(prev.text) for prev in lines[max(0, idx - 4) : idx])
     )
-    if not (is_under_card or _ENDS_WITH_VAN_RE.search(before) or ("번" in labels and re.search("[승인]", labels))):
+    if not (is_under_card or is_behind_van or ("번" in labels and re.search("[승인]", labels))):
         return ""
     if idx + 1 < len(lines) and _is_next_row(line, lines[idx + 1]):
         after += " " + lines[idx + 1].text
@@ -1881,7 +1881,7 @@ class ReceiptParser:
                 continue
 
             is_primary_total = any(k in comp_no_discount for k in _PRIMARY_TOTAL_KEYS) or bool(
-                re.fullmatch(r"총?계[:：]?[￦₩\\#]?[\d,]+원?", comp)
+                re.fullmatch(r"총?계[:：]?[￦₩\\#]?[\d,]{3,}원?", comp)  # "계 2" counts the items
             )
             if not is_title_like and not is_point_line and is_primary_total:
                 pending_name_line = None
@@ -2105,7 +2105,7 @@ class ReceiptParser:
                     data.items
                     and _columns_agree(data.items[-1])
                     and len(nums) == len(row_parts) == 3
-                    and nums[0] * nums[1] == nums[2] > 0
+                    and nums[0] * nums[1] == nums[2] >= 100
                     and (num_cols := _parse_numeric_columns(nums, unit_first=unit_first)) is not None
                 ):
                     qty, unit_price, amount = num_cols

@@ -1466,6 +1466,9 @@ class TestGeneralLayoutRules(unittest.TestCase):
                 receipt = self._parse("가상음료 5,000 1 5,000", "가상간식 700", f"{label} 5,700")
                 self.assertEqual((receipt.total_amount, self._amounts(receipt)), (5700, [5000, 700]))
                 self.assertTrue(self._balanced(receipt))
+        # A number of items is no total: the card line below gives it
+        receipt = self._parse("가상음료 5,000 1 5,000", "가상간식 700", "계 2", "신용카드 5,700")
+        self.assertEqual((receipt.total_amount, self._amounts(receipt)), (5700, [5000, 700]))
         # Only the label alone: a word that starts or ends with it is a product
         receipt = self._parse("계피 5,000 1 5,000", "가상저울계 700 1 700", "합계 9,900")
         self.assertEqual((receipt.total_amount, self._amounts(receipt)), (9900, [5000, 700]))
@@ -1534,6 +1537,7 @@ class TestGeneralLayoutRules(unittest.TestCase):
             ("the columns do not agree", ("가상음료 5,000 1 5,000", "3,000 2 7,000")),
             ("no unit price", ("가상음료 5,000 1 5,000", "2 6,000")),
             ("nothing was sold", ("가상음료 5,000 1 5,000", "0 1 0")),
+            ("a row of counts", ("가상음료 5,000 1 5,000", "1 2 2")),
             ("no item before it", ("3,000 2 6,000", "가상음료 5,000 1 5,000")),
             ("the detail line of the item above", ("가상음료 6,000", "3,000 2 6,000")),
         ):
@@ -1565,9 +1569,11 @@ class TestGeneralLayoutRules(unittest.TestCase):
 
     def test_approval_number_whose_label_was_lost(self) -> None:
         number = _tok("40012345", 200, 40, 300, 64)
+        two_rows = [_tok(text, 20 + n * 30, 0, 44 + n * 30, 80) for n, text in enumerate(("카승", "드인", "번번", "호호"))]
         for name, rows in (
             ("behind a VAN name", ("KIS 40012345", "5,000")),
             ("beside the label columns", ([*self.CARD_LABELS, number], "5,000")),
+            ("beside the label columns of two rows", ([*two_rows, number], "5,000")),
             ("amount on the same line", ([*self.CARD_LABELS, number, _tok("5,000", 310, 40, 360, 64)],)),
             ("under the card number", ("[신용카드 승인]", "카드번호: 1234-56**-****-****", "- 40012345", "5,000원")),
         ):
@@ -1629,7 +1635,3 @@ class TestGeneralLayoutRules(unittest.TestCase):
         receipt = self._parse(*(f"{name} 3,000 1 3,000" for name in names), "합계 30,000")
         self.assertEqual([it.name for it in receipt.items], list(names))
         self.assertTrue(self._balanced(receipt))
-
-
-if __name__ == "__main__":
-    unittest.main()
