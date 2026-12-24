@@ -6,7 +6,7 @@
 --   3. A file that does not continue the stored statement is refused unless allowed (adjacent files pass)
 --   4. Who imports and who reads (roster rules); direct writes refused; rows never deleted
 --   5. link_bank_row / unlink_bank_row: direction and amount, submitted records only, one row per transaction,
---      relinking, open-year officers only
+--      a paired row keeps its transaction until it is unpaired (20261235), open-year officers only
 --   6. The log of a pairing keeps neither the 보낸분/받는분 nor the 송금메모, and follows the roster
 --   (1b also: ids follow the file's order within one second, 20261222)
 -- Run on a fresh scratch database after the stubs and the ledger migrations through 20261217:
@@ -14,7 +14,7 @@
 --        -f ../migrations/20261212_ledger_approval.sql -f ../migrations/20261213_change_requests.sql \
 --        -f ../migrations/20261214_category_reorder.sql -f ../migrations/20261215_evidence.sql \
 --        -f ../migrations/20261215_evidence_storage.sql -f ../migrations/20261216_students_fees.sql \
---        -f ../migrations/20261217_bank_rows.sql [... through 20261222_bank_import_order.sql] -f bank_rows_test.sql
+--        -f ../migrations/20261217_bank_rows.sql [... through 20261235_bank_row_no_overwrite_link.sql] -f bank_rows_test.sql
 -- Same fixture as students_fees_test.sql (dept-a 2026 open: 1 학회장, 2 총무, 3 부학회장; 2027 pending: 6 총무;
 -- dept-b 2026 open: 4, 5, 7; 8 has no membership; 9: 총무 of dept-a's closed 2025 only). Names and memos are made up.
 \set ON_ERROR_STOP 1
@@ -355,33 +355,41 @@ begin
     tc := pg_temp.draft('dept-a', 'expense', 5500); perform pg_temp.sub(tc); perform public.cancel_transaction(tc);
     ti5 := pg_temp.draft('dept-a', 'income', 5500); perform pg_temp.sub(ti5);
 
-    perform pg_temp.lnk(row_out, te);
-    perform pg_temp.check(pg_temp.bt(row_out) = te, 'a withdrawal is paired with the same-amount expense');
+    -- while the row is free: what it does not match is refused for that reason
     perform pg_temp.fails(format('select pg_temp.lnk(%s, %s)', row_out, ti), '%방향과 금액이 같은 거래만%');
     perform pg_temp.fails(format('select pg_temp.lnk(%s, %s)', row_out, ti5), '%방향과 금액이 같은 거래만%');
     perform pg_temp.fails(format('select pg_temp.lnk(%s, %s)', row_out, tw), '%방향과 금액이 같은 거래만%');
     perform pg_temp.fails(format('select pg_temp.lnk(%s, %s)', row_in1, te2), '%방향과 금액이 같은 거래만%');
     perform pg_temp.fails(format('select pg_temp.lnk(%s, %s)', row_out, tc), '%제출된 거래만%');
+    perform pg_temp.lnk(row_out, te);
+    perform pg_temp.check(pg_temp.bt(row_out) = te, 'a withdrawal is paired with the same-amount expense');
     perform pg_temp.lnk(row_out2, te2);
     -- a deposit; the other 300,000 row cannot take the same transaction
     perform pg_temp.lnk(row_in1, ti);
     perform pg_temp.fails(format('select pg_temp.lnk(%s, %s)', row_in2, ti), '%이미 다른 은행 내역과 연결%');
-    -- pairing again replaces the old pair and frees the old transaction
+    -- a paired row keeps its transaction; unpaired, it takes another one and the freed transaction can be paired again
+    perform pg_temp.fails(format('select pg_temp.lnk(%s, %s)', row_out, te3), 'P0001: 이미 다른 거래와 연결된 은행 내역입니다');
+    perform pg_temp.check(pg_temp.bt(row_out) = te, 'a paired row keeps its transaction');
+    perform public.unlink_bank_row(row_out);
     perform pg_temp.lnk(row_out, te3);
-    perform pg_temp.check(pg_temp.bt(row_out) = te3, 'pairing again replaces the pair');
+    perform pg_temp.check(pg_temp.bt(row_out) = te3, 'an unpaired row takes another transaction');
+    perform public.unlink_bank_row(row_out);
     perform pg_temp.lnk(row_out, te);
     perform pg_temp.check(pg_temp.bt(row_out) = te, 'the freed transaction can be paired again');
     -- repeating the same pairing is not a change: no new log row
     n0 := pg_temp.nlog(row_out);
     perform pg_temp.lnk(row_out, te);
-    perform pg_temp.check(pg_temp.nlog(row_out) = n0, 'pairing the same pair again logs nothing');
+    perform pg_temp.check(pg_temp.bt(row_out) = te and pg_temp.nlog(row_out) = n0, 'pairing the same pair again logs nothing');
     -- an approved transaction can be paired too; a void request cannot
     perform pg_temp.as_user(1);
     perform pg_temp.sign(te);
     perform pg_temp.as_user(2);
     perform pg_temp.check((pg_temp.tx(te)).status = 'approved', 'setup: te approved');
     tv := public.request_void(te, '취소 사유');
+    perform public.unlink_bank_row(row_out);
     perform pg_temp.fails(format('select pg_temp.lnk(%s, %s)', row_out, tv), '%제출된 거래만%');
+    perform pg_temp.lnk(row_out, te);
+    perform pg_temp.check(pg_temp.bt(row_out) = te, 'an approved transaction can be paired');
     -- another organization's transaction
     perform pg_temp.as_user(5);
     tb := pg_temp.draft('dept-b', 'expense', 5500); perform pg_temp.sub(tb);

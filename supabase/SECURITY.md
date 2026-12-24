@@ -79,7 +79,7 @@
 | `link_bank_row` (Web 4-1 PR) | 명단을 읽을 수 있는 임원이 본 은행 행, 그 거래의 연도에 쓸 수 있는 임원(`can_write_year`), 같은 조직 | bank_rows §5: 은행 내역을 찾을 수 없습니다, 거래를 찾을 수 없습니다. 잠금 순서는 거래(`for share`) → 은행 행(`for update`): 거래 상태·금액 변경 트리거 `release_bank_links`도 같은 순서 |
 | 거래 반려·취소·대체·무효·금액·종류 변경 (트리거 `release_bank_links`) | 그 거래와 짝이던 은행 행의 `transaction_id`를 비움(수정본이 승인돼 원본이 대체돼도 옮기지 않고 풀기만, 임원이 새 거래와 다시 짝지음) | bank_rows §7: 반려·취소·무효·대체 각각, 변이: 트리거 제거·상태 하나씩 제거 |
 | | 제출된 기록 행만(초안·반려·취소·대체·취소 요청 행 거부), 출금 = 지출·입금 = 수입, 금액 같음 | bank_rows §5: 제출된 거래만, 방향과 금액이 같은 거래만 |
-| | 거래 하나에 은행 행 하나(unique), 다시 연결하면 앞의 짝을 바꿈 | bank_rows §5: 이미 다른 은행 내역과 연결 |
+| | 거래 하나에 은행 행 하나(unique). 이미 다른 거래와 짝인 은행 행은 거부(`20261235`, 먼저 `unlink_bank_row`), 같은 짝을 다시 부르면 그대로이고 기록도 남지 않음 | bank_rows §5: 이미 다른 은행 내역과 연결, 이미 다른 거래와 연결된 / concurrency §6: 두 임원이 동시에 |
 | `unlink_bank_row` (Web 4-1 PR) | 은행 행을 읽을 수 있고 그 조직의 열린 연도 임원, 이미 비어 있으면 그대로 | bank_rows §5: 고칠 권한이 없습니다 / 찾을 수 없습니다 |
 | `add_event_participants` (Web 5-1 PR) | 행사 연도의 열린 연도 active 임원(`can_write_year`, 없는 행사도 같은 오류), 숨긴 행사 거부 | event_fees §2: 참가자를 고칠 권한이 없습니다, 숨긴 행사 |
 | | 1~500명, 구분 3종, 학생은 같은 조직 명단에서·그 밖은 1~50자 이름, 오류는 줄 번호만, 이미 있는 사람(같은 학생, 같은 구분·이름)은 건너뜀 | event_fees §2: 1~500명, 번째 줄 |
@@ -283,6 +283,8 @@
 초대 관리자 조회 PR(`20261232`)의 변이 17개 중 16개를 `officer_invites`·`membership_governance`·`security_baseline`·`live_check`가 잡았다. 남은 1개는 결과가 같다: "그 연도를 읽는 사람" 대신 "그 조직의 open·pending 연도 임원"에게 알리는 것으로, 열린 연도보다 앞선 연도가 `pending`일 때만 달라지는데 RPC로는 그 상태가 되지 않는다(`open_next_fiscal_year`는 앞 연도의 마감을 요구). 대상: 알리는 범위(모두에게·둘 중 하나만·둘 다 만족할 때·조직 전체·그 연도 임원만·본인일 때만·해임된 사람 제외), 답(학회장 자리·부른 사람), `security definer`, `search_path`, anon·PUBLIC·authenticated 실행 권한.
 
 증빙 올리기·옛 영수증 표 PR(`20261233`·`20261234`)의 변이 38개는 모두 `evidence`·`security_baseline`·`live_check`가 잡았다(마이그레이션과 `schema.sql`을 따로 망가뜨림). 정책의 명령·대상 역할을 넓힌 것과 `schema.sql`에서 표 권한을 남긴 것 8개는 `live_check`만 잡았다. 대상: 자리 조건(제거·마감 연도 포함·다른 헬퍼·부정·or), 폴더·버킷 조건, 정책의 명령·대상 역할, 옛 정책을 남긴 채 추가·지우기만 함, 표 2개의 쓰기 권한 3종, 읽기 권한과 secret key 쓰기의 유지, 표 유무 확인.
+
+이미 짝이 있는 은행 내역 PR(`20261235`)의 변이 16개 중 15개를 `bank_rows`·`concurrency`가 잡았다. 남은 1개는 결과가 같다: `r.transaction_id is not null`을 뺀 것(빈 값과의 비교는 참이 되지 않는다). 대상: 거절을 뺌·뒤집음·같은 짝까지 거절·말없이 넘어감, 은행 행의 잠금·잠근 뒤 다시 읽기·검사 순서, 오류 문구, 연결 해제, 자리를 옮긴 방향·금액·상태·취소 요청 검사, 거래당 1행 오류.
 
 `live_check.sql` 변이(로컬, 모두 해당 행이 false): anon 권한 부여, PUBLIC 권한 부여, ACL NULL인 새 함수, 기본 권한으로 생긴 새 public 함수, definer의 search_path 변경·제거, authenticated 권한 회수, 오버로드 추가, 인자 기본값 변경, 테이블 권한 PUBLIC 경유 부여(TRUNCATE)·뷰 anon 조회, 열 하나만 anon 조회 부여, Storage 정책 식 NULL·조건 부정 뒤집기·대상 역할에 anon 추가, 목록 밖 Storage 정책 추가, 한 표의 정책을 지우고 다른 표에 정책 추가, 업무 테이블에 쓰기 정책 추가, authenticated의 SELECT 회수, storage.objects RLS 끄기, 학생회비 항목 숨김·표시 해제. 확장 함수는 `ext=<이름>`으로 분류되어 나온다.
 

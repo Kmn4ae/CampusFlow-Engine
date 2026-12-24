@@ -1,4 +1,4 @@
--- Two sessions at once (20261228..20261230): what a call does while another session's call is not committed yet.
+-- Two sessions at once (20261228..20261235): what a call does while another session's call is not committed yet.
 --   1. Reordering categories and saving a budget do not wait for each other, so they cannot deadlock
 --   2. Two reorders still queue
 --   3. A budget approval that waited for an invite to be accepted looks at the seat again; anyone who has no seat to begin
@@ -6,7 +6,8 @@
 --   4. Officers who leave while another call about the same year is under way: the later call waits for the year row and
 --      then goes by what the earlier one changed
 --   5. A handover confirmation waits for a change of the next year's officers or status in the same way
--- Run on a fresh scratch database as a superuser, after local_supabase_stubs.sql and the migrations 20261211..20261230
+--   6. Two officers pair one bank row with two transactions: the first pairing stays
+-- Run on a fresh scratch database as a superuser, after local_supabase_stubs.sql and the migrations 20261211..20261235
 -- (or schema.sql):  psql -v ON_ERROR_STOP=1 -f concurrency_test.sql
 -- The other sessions are dblink connections to this server. They see committed rows only, so this file commits its rows.
 -- dept-a 2026 open: 2 총무, 3 부학회장, nobody in the 학회장 seat until 4 accepts the invite.
@@ -289,6 +290,23 @@ select dblink_exec('first', 'commit');
 select * from dblink_get_result('second') t(r text);
 select pg_temp.check(pg_temp.confirmed(:y) = 1 and pg_temp.officers(:y) = '567', 'both went through');
 select dblink_disconnect('first'), dblink_disconnect('second');
+
+-- 6. Two expenses of the same amount, both submitted, and one withdrawal that nobody has paired yet
+begin;
+select pg_temp.as_user(2);
+select id as food from public.categories where org_id = :org and name = '식비' \gset
+select public.save_draft(null, :year, null, 'expense', :food, '2026-03-02', 5500, '첫째') as tx1,
+       public.save_draft(null, :year, null, 'expense', :food, '2026-03-02', 5500, '둘째') as tx2 \gset
+select public.submit_transaction(:tx1), public.submit_transaction(:tx2);
+select public.import_bank_rows(:org, '[{"occurred_at": "2026-03-02 09:00:00", "type_label": "체크카드", "counterparty": "",
+                                        "remit_memo": "", "out_amount": 5500, "in_amount": 0, "balance": 94500}]');
+commit;
+select id as bank_row from public.bank_rows where org_id = :org \gset
+select pg_temp.too_late(2, format('select public.link_bank_row(%s, %s)', :bank_row, :tx1),
+                        3, format('select public.link_bank_row(%s, %s)', :bank_row, :tx2), '이미 다른 거래와 연결된 은행 내역입니다');
+select pg_temp.check((select transaction_id from public.bank_rows where id = :bank_row) = :tx1
+                     and (select count(*) from public.audit_log where table_name = 'bank_rows' and row_id = :bank_row) = 1,
+                     'only the first pairing took effect');
 
 select dblink_disconnect(c) from unnest(dblink_get_connections()) c;
 select 'concurrency: all checks passed' as result;
