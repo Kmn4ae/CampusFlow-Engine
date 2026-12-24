@@ -124,7 +124,7 @@ _DISCOUNT_NAME_WORDS = ("할인", "할긴", "말인", "dc", "에누리", "쿠폰
 _FUZZY_DISCOUNT_RE = re.compile(r"(?:총\s*)?할\s*[인긴]\s*(?:[금글]\s*)?액")
 # Thermal OCR variants of summary labels (판매금액/판매글액, 받을금액/받물금액, 할인금액/할긴금액, 주문금액)
 _FUZZY_FOOTER_RE = re.compile(r"(?:판매|주문|받[을물은]|할[인긴]|결제|청구|영수|합계).{0,2}[금글]액")
-# A spaced 시/군/구 word followed by a road/dong word ("강남구 테헤란로"), never item names like 고구마라면 / 콜라제로 1
+# A spaced 시/군/구 word followed by a road/dong word ("샘플구 가나산로"), never item names like 고구마라면 / 콜라제로 1
 _ADDRESS_LINE_RE = re.compile(r"(?:^|\s)[가-힣]{1,3}[시군구]\s+[가-힣]{2,}(?:로|길|동|읍|면)")
 
 _PRIMARY_TOTAL_KEYS = (

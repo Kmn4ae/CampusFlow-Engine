@@ -211,7 +211,7 @@ class TestReceiptParser(unittest.TestCase):
         # Case 2: receipt with no store name + OCR misread qty ('1' -> '7') repaired by amount/unit
         no_merchant_tokens = [
             _tok("[영수증]", 120, 10, 220, 30),
-            _tok("서울 영등포구 은행로 17", 20, 40, 260, 60),
+            _tok("서울 견본시구 샘플로 12", 20, 40, 260, 60),
             _tok("2026-02-12 12:34:56", 20, 68, 220, 88),
             _tok("상 품 명 단가 수량 금액", 20, 98, 340, 118),
             _tok("에스프레소 2,500 7 2,500", 20, 128, 340, 148),
@@ -698,7 +698,7 @@ class TestReceiptFormatGate(unittest.TestCase):
             ("승인번호", "540912 ****** 3456"): "",
             ("승인번호", "승인일시 20261106"): "",  # another labelled row
             ("승인번호 5409 1234 **** 3456",): "",
-            ("승인번호", "BILL:000005 2026-12-05"): "",
+            ("승인번호", "BILL:000008 2026-12-05"): "",
             ("승인금액 59,200",): "",
             ("승인일시 20261106",): "",
             ("승인일시", "20261106"): "",
@@ -829,7 +829,7 @@ class TestReceiptFormatGate(unittest.TestCase):
         r1 = self._parse(
             [
                 "샘플패션 강남점",
-                "서울 강남구 테헤란로 517",
+                "서울 샘플구 가나산로 345",
                 "220-81-62517",
                 "니트 135,000",
                 "할인30% 30% -40,500 94,500",
@@ -846,7 +846,7 @@ class TestReceiptFormatGate(unittest.TestCase):
         r2 = self._parse(
             [
                 "샘플리테일",
-                "서울특별시 강남구 선릉로 431 306",
+                "서울특별시 샘플구 견본로 123 456",
                 "220-81-62517",
                 "상품명 수량 금액",
                 "가디건",
@@ -868,7 +868,7 @@ class TestReceiptFormatGate(unittest.TestCase):
                 "신고안내(포상금 10만원 지급)",
                 "여신금융협회 02-1999-0500",
                 "신용매출 12:34:56(L)",
-                "샘플의원 TID:***2506093",
+                "샘플의원 TID:***7654321",
                 "220-81-62517",
                 "합계 17,300",
                 "승인No: 83459012",
@@ -966,7 +966,7 @@ class TestReceiptFormatGate(unittest.TestCase):
         # "TID" only counts as a terminal-ID label when a separator follows it
         r = self._parse(["카페 TIDY", "220-81-62517", "아메리카노 4,500", "합계 4,500"])
         self.assertEqual(r.merchant_name, "카페 TIDY")
-        r = self._parse(["샘플의원 TID 2506093", "220-81-62517", "아메리카노 4,500", "합계 4,500"])
+        r = self._parse(["샘플의원 TID 7654321", "220-81-62517", "아메리카노 4,500", "합계 4,500"])
         self.assertEqual(r.merchant_name, "샘플의원")
 
     def test_discount_amount_counterexamples(self) -> None:
@@ -1182,7 +1182,7 @@ class TestReceiptFormatGate(unittest.TestCase):
         )
         # Delivery receipt with "주문매장:" below the item table
         r_deliv = self._parse(
-            ["2B25EX", "[수저포크X]", "메뉴 수량 금액", "분식세트 1 14,000", "결제금액 14,000", "주문매장:샘플분식강남점"]
+            ["1A23BC", "[수저포크X]", "메뉴 수량 금액", "분식세트 1 14,000", "결제금액 14,000", "주문매장:샘플분식강남점"]
         )
         self.assertEqual(r_deliv.merchant_name, "샘플분식강남점")
         # Single-line compact header combining brand, biz_no, CEO, store name, and phone
