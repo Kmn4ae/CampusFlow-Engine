@@ -1,8 +1,15 @@
 import unittest
 
 from engine.ocr_paddle import group_tokens_into_lines
-from engine.parser import ReceiptParser, _parse_numeric_columns, _repair_confused_digits, is_valid_korean_biz_number
-from engine.schemas import BoundingBox, LineItem, OcrToken, compute_balance, refresh_balance
+from engine.parser import (
+    ReceiptParser,
+    _normalize_number_spacing,
+    _parse_numeric_columns,
+    _repair_confused_digits,
+    _split_merged_rows,
+    is_valid_korean_biz_number,
+)
+from engine.schemas import BoundingBox, LineItem, OcrLine, OcrToken, ReceiptData, compute_balance, refresh_balance
 
 
 def _tok(text: str, x1: float, y1: float, x2: float, y2: float, conf: float = 0.96) -> OcrToken:
@@ -1350,3 +1357,281 @@ class TestTwoNumberColumns(unittest.TestCase):
         self.assertEqual(_parse_numeric_columns([2, 4000], unit_first=True), (2, 2000, 4000))
         self.assertEqual(_parse_numeric_columns([4500, 3], unit_first=True), (3, 4500, 13500))
         self.assertEqual(_parse_numeric_columns([1500, 4500], unit_first=True), (1, 1500, 4500))
+
+
+class TestGeneralLayoutRules(unittest.TestCase):
+    """Rules for layouts and misreads seen on many kinds of slips. Every receipt here is made up."""
+
+    HEADER = ("테스트상점", "사업자번호: 123-45-67890", "2026-12-03 14:22:10", "상품명 단가 수량 금액")
+
+    def _parse(self, *rows: "str | list[OcrToken]") -> ReceiptData:
+        """HEADER, then one printed row per argument: its text, or its tokens with y counted from the row's top."""
+        lines: list[OcrLine] = []
+        for n, row in enumerate((*self.HEADER, *rows)):
+            top = n * 60
+            tokens = [_tok(row, 20, 0, 330, 24)] if isinstance(row, str) else row
+            lines.append(
+                OcrLine([_tok(t.text, t.bbox.x1, top + t.bbox.y1, t.bbox.x2, top + t.bbox.y2) for t in tokens])
+            )
+        return ReceiptParser().parse(lines)
+
+    def _amounts(self, receipt: ReceiptData) -> list[int]:
+        return [item.amount for item in receipt.items]
+
+    def _balanced(self, receipt: ReceiptData) -> bool:
+        assert receipt.validation is not None
+        return receipt.validation.is_balanced
+
+    def test_thousands_dot_followed_by_a_space(self) -> None:
+        receipt = self._parse("가상음료 7,000 5 35,000", "합 계 35. 000")
+        self.assertEqual(receipt.total_amount, 35000)
+        self.assertTrue(self._balanced(receipt))
+        self.assertEqual(_normalize_number_spacing("합계 35. 000원"), "합계 35,000원")
+
+    def test_a_list_number_is_not_a_thousands_dot(self) -> None:
+        for text in ("1. 500", "1. 500ml 가상생수 700 1 700", "가상생수 1. 500ml", "2026. 12. 03"):
+            self.assertEqual(_normalize_number_spacing(text), text)
+        receipt = self._parse("1. 500ml 가상생수 700 1 700", "합계 700")
+        self.assertEqual([(it.name, it.amount) for it in receipt.items], [("500ml 가상생수", 700)])
+
+    def test_a_misread_summary_label_ends_the_items(self) -> None:
+        for label in ("함 계", "공금가액", "부거세:"):
+            with self.subTest(label):
+                receipt = self._parse("가상음료 5,000 1 5,000", f"{label} 5,000", "신용카드 5,000")
+                self.assertEqual(self._amounts(receipt), [5000])
+                self.assertTrue(self._balanced(receipt))
+
+    def test_the_amount_of_a_misread_total_label_is_not_taken_for_the_total(self) -> None:
+        # "5,000" read as "5 000" under a doubtful label: the card line is the only total
+        receipt = self._parse("가상음료 5,000 1 5,000", "가상간식 700", "함계 5 900", "신용카드 5,900")
+        self.assertEqual(receipt.total_amount, 5900)
+        self.assertEqual(self._amounts(receipt), [5000, 700])
+        self.assertFalse(self._balanced(receipt))
+
+    def test_total_without_a_readable_label_comes_from_the_vat_block(self) -> None:
+        rows = ("가상음료 8,000 1 8,000", "함계 11,000", "ㅋㄷ 11,000", "ㄱㄱ 10,000", "ㅂㄱ 1,000")
+        receipt = self._parse(*rows)
+        self.assertEqual((receipt.subtotal, receipt.tax, receipt.total_amount), (10000, 1000, 11000))
+        self.assertFalse(self._balanced(receipt))  # an item was missed: the total is not bent to the items
+
+        for name, case in (
+            ("printed once", rows[:2] + rows[3:]),
+            ("no 10% VAT", (*rows[:3], "ㄱㄱ 9,000", "ㅂㄱ 2,000")),
+            ("two totals fit", (*rows, "ㅋㄷ 22,000", "ㅋㄷ 22,000", "ㄱㄱ 20,000", "ㅂㄱ 2,000")),
+        ):
+            with self.subTest(name):
+                self.assertIsNone(self._parse(*case).total_amount)
+
+    def test_labelled_amounts_win_over_an_unlabelled_vat_block(self) -> None:
+        block = ("ㅋㄷ 22,000", "ㅋㄷ 22,000", "ㄱㄱ 20,000", "ㅂㄱ 2,000")
+        receipt = self._parse("가상음료 8,000 1 8,000", "합계 8,000", *block)
+        self.assertEqual((receipt.subtotal, receipt.tax, receipt.total_amount), (None, None, 8000))
+        receipt = self._parse("가상음료 8,000 1 8,000", "공급가액 7,273", "부가세 727", *block)
+        self.assertEqual((receipt.subtotal, receipt.tax, receipt.total_amount), (7273, 727, 8000))
+
+    def test_label_columns_of_several_rows_end_the_items(self) -> None:
+        stacked = [
+            _tok("합부신", 20, 0, 44, 110),  # 합계 / 부가세 / 신용카드, read from top to bottom
+            _tok("계가용", 60, 0, 84, 110),
+            _tok("8,800", 260, 4, 330, 28),
+            _tok("800", 290, 40, 330, 64),
+        ]
+        receipt = self._parse("가상음료 5,000 1 5,000", "가상간식 3,800 1 3,800", stacked, "승인금액 8,800")
+        self.assertEqual(self._amounts(receipt), [5000, 3800])
+        self.assertTrue(self._balanced(receipt))
+        # The rule only drops the block: a missed item still shows as a difference
+        self.assertFalse(self._balanced(self._parse("가상음료 5,000 1 5,000", stacked, "승인금액 8,800")))
+
+    def test_what_is_not_a_block_of_label_columns(self) -> None:
+        columns = [_tok("가나", 20, 0, 40, 60), _tok("다라", 60, 0, 80, 60)]
+        digits = [_tok("11", 210, 0, 225, 50), _tok("00", 235, 0, 250, 50)]
+        name_and_amount = [_tok("가상간식", 90, 0, 200, 24), _tok("2,000", 270, 0, 330, 24)]
+        for name, row in (
+            ("no amount beside the columns", [*columns, _tok("12", 300, 0, 330, 24)]),
+            ("one tall word", [columns[0], *name_and_amount]),
+            ("tall digits", [*digits, *name_and_amount]),
+        ):
+            with self.subTest(name):
+                receipt = self._parse("가상음료 5,000 1 5,000", row, "가상과일 3,000 1 3,000")
+                self.assertEqual((receipt.items[0].amount, receipt.items[-1].amount), (5000, 3000))
+
+    def test_a_number_label_is_not_an_item(self) -> None:
+        receipt = self._parse("알림벨번호:: 482", "번호키 5,000 1 5,000", "합계 5,000")
+        self.assertEqual([(it.name, it.amount) for it in receipt.items], [("번호키", 5000)])
+        self.assertTrue(self._balanced(receipt))
+
+    def test_total_labelled_with_one_syllable(self) -> None:
+        for label in ("계", "총 계:"):
+            with self.subTest(label):
+                receipt = self._parse("가상음료 5,000 1 5,000", "가상간식 700", f"{label} 5,700")
+                self.assertEqual((receipt.total_amount, self._amounts(receipt)), (5700, [5000, 700]))
+                self.assertTrue(self._balanced(receipt))
+        # A number of items is no total: the card line below gives it
+        receipt = self._parse("가상음료 5,000 1 5,000", "가상간식 700", "계 2", "신용카드 5,700")
+        self.assertEqual((receipt.total_amount, self._amounts(receipt)), (5700, [5000, 700]))
+        # Only the label alone: a word that starts or ends with it is a product
+        receipt = self._parse("계피 5,000 1 5,000", "가상저울계 700 1 700", "합계 9,900")
+        self.assertEqual((receipt.total_amount, self._amounts(receipt)), (9900, [5000, 700]))
+
+    # Two rows 24 px apart on a slightly tilted photo; the quantities "1" over "1" were read as one tall "11"
+    MERGED = (
+        _tok("가상음료", 20, 0, 120, 26),
+        _tok("가상간식", 22, 24, 118, 48),
+        _tok("11", 200, 2, 212, 50),
+        _tok("4,700", 270, 2, 330, 26),
+        _tok("1,900", 272, 26, 330, 50),
+    )
+
+    def test_two_rows_read_as_one_line_are_split(self) -> None:
+        receipt = self._parse("가상과일 1,200 1 1,200", list(self.MERGED), "합계 7,800")
+        self.assertEqual(
+            [(it.name, it.amount) for it in receipt.items],
+            [("가상과일", 1200), ("가상음료", 4700), ("가상간식", 1900)],
+        )
+        self.assertTrue(self._balanced(receipt))
+        self.assertEqual(len(receipt.raw_lines), len(self.HEADER) + 3)  # the lines are kept as read
+        # A row that was not read at all still shows as a difference
+        self.assertFalse(self._balanced(self._parse(list(self.MERGED), "합계 7,800")))
+
+    def test_a_lower_row_without_a_name_keeps_only_its_amount(self) -> None:
+        # The name of the upper row was printed on the line above it
+        receipt = self._parse("가상과일", list(self.MERGED[1:]), "합계 6,600")
+        self.assertEqual([(it.name, it.amount) for it in receipt.items], [("가상과일", 4700), ("가상간식", 1900)])
+
+    def test_rows_that_cannot_be_told_apart_are_not_split(self) -> None:
+        name, name2, qty, amount, amount2 = self.MERGED
+        for case, row in (
+            ("side by side", [name, _tok("4,700", 200, 0, 250, 24), amount]),
+            ("a name level with neither row", [_tok("가상음료", 20, 18, 120, 34), amount, amount2]),
+            ("a name over both rows", [_tok("가상음료간식", 20, 0, 160, 50), _tok("얼음", 165, 0, 195, 24), amount, amount2]),
+            ("three amounts", [name, name2, amount, amount2, _tok("1,000", 271, 50, 330, 74)]),
+            ("only numbers", [qty, amount, amount2]),
+            (
+                "one amount read twice",
+                [_tok("가상음료", 20, 0, 120, 17), _tok("4,700", 270, 6, 330, 30), _tok("4,700", 275, 10, 330, 34)],
+            ),
+        ):
+            with self.subTest(case):
+                self.assertEqual(_split_merged_rows(OcrLine(row)), [])
+
+    def test_stray_character_after_two_equal_amounts(self) -> None:
+        receipt = self._parse("가상 컵 4,200 4,200 곰", "합계 4,200")
+        self.assertEqual([(it.name, it.quantity, it.amount) for it in receipt.items], [("가상 컵", 1, 4200)])
+        self.assertTrue(self._balanced(receipt))
+        # Two different numbers, or a unit instead of a stray character, prove nothing: the row is left out as before
+        for row in ("가상 컵 4,200 2,600 곰", "가상 컵 4 4 곰", "가상 컵 4,200 4,200 개"):
+            with self.subTest(row):
+                self.assertEqual(self._parse(row, "합계 4,200").items, [])
+
+    def test_table_row_without_a_readable_name(self) -> None:
+        receipt = self._parse("가상음료 5,000 1 5,000", "3,000 2 6,000", "합계 11,000")
+        self.assertEqual(
+            [(it.name, it.quantity, it.unit_price, it.amount) for it in receipt.items],
+            [("가상음료", 1, 5000, 5000), ("", 2, 3000, 6000)],
+        )
+        self.assertTrue(self._balanced(receipt))
+        self.assertFalse(self._balanced(self._parse("가상음료 5,000 1 5,000", "3,000 2 6,000", "합계 11,100")))
+
+    def test_numbers_that_are_not_a_nameless_table_row(self) -> None:
+        for name, rows in (
+            ("the columns do not agree", ("가상음료 5,000 1 5,000", "3,000 2 7,000")),
+            ("no unit price", ("가상음료 5,000 1 5,000", "2 6,000")),
+            ("nothing was sold", ("가상음료 5,000 1 5,000", "0 1 0")),
+            ("a row of counts", ("가상음료 5,000 1 5,000", "1 2 2")),
+            ("no item before it", ("3,000 2 6,000", "가상음료 5,000 1 5,000")),
+            ("the detail line of the item above", ("가상음료 6,000", "3,000 2 6,000")),
+        ):
+            with self.subTest(name):
+                self.assertEqual([it.name for it in self._parse(*rows, "합계 11,000").items], ["가상음료"])
+
+    def test_tax_flag_glued_to_the_amounts(self) -> None:
+        receipt = self._parse("가상 우산", "2000000000008 1 8,300T", "가상봉투 150T", "합계 8,450")
+        self.assertEqual([(it.name, it.amount) for it in receipt.items], [("가상 우산", 8300), ("가상봉투", 150)])
+        self.assertTrue(self._balanced(receipt))
+        self.assertFalse(self._balanced(self._parse("가상 우산 1 8,300T", "가상봉투 150T", "합계 9,000")))
+
+    def test_a_product_name_that_ends_like_a_tax_flag(self) -> None:
+        receipt = self._parse("가상영양제 120T", "5,000 1개 5,000", "합계 5,000")
+        self.assertEqual([(it.name, it.amount) for it in receipt.items], [("가상영양제 120T", 5000)])
+        # The same name on a receipt that prints the flag: its numbers are on the row below
+        for numbers in ("5,000 1 5,000", "2000000000008 1 5,000T"):
+            with self.subTest(numbers):
+                receipt = self._parse("가상영양제 120T", numbers, "가상 우산 1 8,300T", "합계 13,300")
+                self.assertEqual(
+                    [(it.name, it.amount) for it in receipt.items], [("가상영양제 120T", 5000), ("가상 우산", 8300)]
+                )
+
+    def _approval(self, *rows: "str | list[OcrToken]") -> str:
+        return self._parse("가상음료 5,000 1 5,000", "합계 5,000", *rows).approval_number
+
+    # 카드번호 / 승인번호 / 승인금액, read from top to bottom
+    CARD_LABELS = (_tok("카승승", 20, 0, 44, 110), _tok("드인인", 50, 0, 74, 110), _tok("번번금", 80, 0, 104, 110))
+
+    def test_approval_number_whose_label_was_lost(self) -> None:
+        number = _tok("40012345", 200, 40, 300, 64)
+        two_rows = [_tok(text, 20 + n * 30, 0, 44 + n * 30, 80) for n, text in enumerate(("카승", "드인", "번번", "호호"))]
+        for name, rows in (
+            ("behind a VAN name", ("KIS 40012345", "5,000")),
+            ("beside the label columns", ([*self.CARD_LABELS, number], "5,000")),
+            ("beside the label columns of two rows", ([*two_rows, number], "5,000")),
+            ("amount on the same line", ([*self.CARD_LABELS, number, _tok("5,000", 310, 40, 360, 64)],)),
+            ("under the card number", ("[신용카드 승인]", "카드번호: 1234-56**-****-****", "- 40012345", "5,000원")),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self._approval(*rows), "40012345")
+
+    def test_eight_digits_that_may_be_another_number(self) -> None:
+        card = ("[신용카드 승인]", "카드번호: 1234-56**-****-****")
+        other_labels = [_tok("카매", 20, 0, 44, 80), _tok("드입", 50, 0, 74, 80), _tok("40012345", 200, 40, 300, 64)]
+        for name, rows in (
+            ("a terminal number: no amount follows", ("KIS 40012345", "감사합니다")),
+            ("no VAN name", ("가상전표 40012345", "5,000")),
+            ("two numbers", ([*self.CARD_LABELS, _tok("40012345 50012345", 200, 40, 330, 64)], "5,000")),
+            ("a date", (*card, "20261203", "5,000원")),
+            ("not alone under the card number", (*card, "가상전표 40012345", "5,000원")),
+            ("not under the card number", ("[신용카드 승인]", "가상카드", "40012345", "5,000원")),
+            ("far below the card number", (*card, [_tok("40012345", 20, 30, 120, 54)], "5,000원")),
+            ("another number's label", ("단말기번호: KIS 40012345", "승인금액 5,000")),
+            ("a terminal id", ("TID KICC 40012345", "승인금액 5,000")),
+            ("no approval block", ("카드번호: 1234-56**-****-****", "40012345", "5,000원")),
+            ("label columns of other fields", (other_labels, "5,000")),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self._approval(*rows), "")
+
+    def test_closing_bracket_of_the_approval_label_read_as_digits(self) -> None:
+        self.assertEqual(self._approval("[승인번호 11 40012345"), "40012345")
+        # Digits that belong to the number stay: a closed bracket, no bracket, or no complete number behind them
+        self.assertEqual(self._approval("[승인번호]1 40012345"), "140012345")
+        self.assertEqual(self._approval("승인번호 1 40012345"), "140012345")
+        self.assertEqual(self._approval("[승인번호 40 012345"), "40012345")
+
+    def test_store_name_is_not_a_notice_and_loses_a_clipped_label(self) -> None:
+        def name(*header: str) -> str:
+            lines = [OcrLine([_tok(text, 20, n * 40, 330, n * 40 + 24)]) for n, text in enumerate(header)]
+            return ReceiptParser().parse(lines).merchant_name
+
+        self.assertEqual(name("※행사상품은 매장점검일 제외", "테스트상점 본점", "123-45-67890"), "테스트상점 본점")
+        self.assertEqual(name("영수증", "명:테스트상점 본점", "123-45-67890"), "테스트상점 본점")
+        self.assertEqual(name("명가상점", "123-45-67890"), "명가상점")
+
+    def test_a_row_that_agrees_with_its_discount_column_is_not_repaired(self) -> None:
+        # The second amount was misread; 9,800 + 8,200 would hit the total but bend the first row, which is right
+        for discount in ("0", "500"):
+            with self.subTest(discount):
+                first = 9000 - int(discount)
+                total = f"{first + 9000:,}"
+                receipt = self._parse(
+                    f"가상음료 9,000 1 {discount} {first:,}",
+                    "가상간식 9,000 1 0 9,200",
+                    f"합계 {total}",
+                    f"신용카드 {total}",
+                )
+                self.assertEqual(self._amounts(receipt), [first, 9200])
+                self.assertFalse(self._balanced(receipt))
+
+    def test_products_that_sound_like_summary_labels_stay_items(self) -> None:
+        names = ("시계", "계란", "조개", "공기밥", "부각세트", "부추전", "합성세제", "총각김치", "공갈빵", "결명자차")
+        receipt = self._parse(*(f"{name} 3,000 1 3,000" for name in names), "합계 30,000")
+        self.assertEqual([it.name for it in receipt.items], list(names))
+        self.assertTrue(self._balanced(receipt))

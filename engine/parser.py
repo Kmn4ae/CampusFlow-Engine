@@ -1,11 +1,15 @@
+from collections import Counter
+from dataclasses import replace
 from datetime import date
 from functools import lru_cache
 import re
 
+from .normalizer import jamo_similarity
 from .schemas import (
     BoundingBox,
     LineItem,
     OcrLine,
+    OcrToken,
     ReceiptData,
     ReceiptValidation,
     balance_warnings,
@@ -180,6 +184,19 @@ _FOOTER_STOP_KEYS = (
         "멤버십",
     )
 )
+# Compared as whole labels with a line that matches no key above: one misread jamo ("함계", "공금가액") still counts
+_SUMMARY_LABELS = (
+    "합계",
+    "총합계",
+    "합계금액",
+    "결제금액",
+    "받을금액",
+    "공급가액",
+    "과세물품가액",
+    "면세물품가액",
+    "과세매출",
+    "부가세",
+)
 _POLICY_SKIP_KEYWORDS = (
     "취소",
     "교환",
@@ -233,7 +250,8 @@ def _normalize_number_spacing(text: str) -> str:
     """Rejoin OCR-split thousand separators like '53, 817' -> '53,817' or '59.200' -> '59,200'."""
     fixed = re.sub(r"(\d),\s+(\d{3})\b", r"\1,\2", text)
     fixed = re.sub(r"(?<!\d)(\d{1,3})\.(\d{3})(?!\d)", r"\1,\2", fixed)
-    return fixed
+    # "합계 35. 000": only at the end of a line that starts with something else, so "1. 500ml" stays a list number
+    return re.sub(r"(?<=\S\s)(\d{1,3})\.\s+(\d{3})(?=\s*원?\s*$)", r"\1,\2", fixed)
 
 
 def _parse_int_token(token: str) -> int | None:
@@ -384,7 +402,8 @@ def _is_meta_line(text: str) -> bool:
         return True
     if _BIZ_NO_RE.search(text) or _extract_date(text) or _is_address_line(text):
         return True
-    return any(k in comp for k in _META_SKIP_KEYS)
+    # "OO번호: 12" is a label and its number whatever the first word is; "번호키 35,000" is a product
+    return any(k in comp for k in _META_SKIP_KEYS) or re.search(r"번호[:：\])]*[\d-]*$", comp) is not None
 
 
 def _matches_exempt_subtotal(comp: str) -> bool:
@@ -402,6 +421,66 @@ def _is_footer_line(text: str) -> bool:
         or bool(_FUZZY_TAX_RE.search(comp))
         or bool(_FUZZY_FOOTER_RE.search(comp))
     )
+
+
+def _is_misread_summary_label(text: str) -> bool:
+    """The text before the first number is a summary label with about one jamo misread."""
+    m = re.match(r"([^\d-]+?)[\s:：]*-?\d", text)
+    return m is not None and any(jamo_similarity(_compact(m.group(1)), label) >= 0.79 for label in _SUMMARY_LABELS)
+
+
+def _is_label_column(token: OcrToken) -> bool:
+    """Taller than wide with two or more syllables: the spaced-out labels of several rows ("합 계" over "부 가 세")
+    read from top to bottom as one word."""
+    box = token.bbox
+    return box.height >= 1.5 * box.width > 0 and len(re.findall(r"[가-힣]", token.text)) >= 2
+
+
+def _is_stacked_summary(line: OcrLine) -> bool:
+    """A summary block read as one line: two or more label columns next to an amount."""
+    return sum(map(_is_label_column, line.tokens)) >= 2 and re.search(r"\d,\s?\d{3}", line.text) is not None
+
+
+def _split_merged_rows(line: OcrLine) -> list[OcrLine]:
+    """[upper, lower] when two item rows were read as one line: two amounts stand one above the other.
+
+    Two tokens in one column go top to top, any other token goes to the amount it is level with, and a number that
+    covers both rows (their quantities read as one) goes to neither. [] when a word could belong to either row."""
+
+    def stacked(a: OcrToken) -> list[OcrToken]:
+        """The tokens in the column of a, itself included, from top to bottom."""
+        column = [
+            b
+            for b in line.tokens
+            if min(a.bbox.x2, b.bbox.x2) - max(a.bbox.x1, b.bbox.x1) >= 0.5 * min(a.bbox.width, b.bbox.width)
+        ]
+        return sorted(column, key=lambda b: b.bbox.center_y)
+
+    amounts = [t for t in line.tokens if re.fullmatch(r"\d{1,3}(?:,\d{3})+", t.text)]
+    if len(amounts) < 2:
+        return []
+    last = stacked(max(amounts, key=lambda t: t.bbox.x2))
+    if len(last) != 2 or not all(t in amounts for t in last):
+        return []
+    top, bottom = (t.bbox.center_y for t in last)
+    if bottom - top <= 0.5 * min(t.bbox.height for t in last):
+        return []
+
+    rows: tuple[list[OcrToken], list[OcrToken]] = ([], [])
+    for token in line.tokens:
+        column, box = stacked(token), token.bbox
+        if len(column) == 2:
+            rows[column.index(token)].append(token)
+        elif box.y1 <= top and box.y2 >= bottom:
+            if re.search(r"[가-힣A-Za-z]{2}", token.text):
+                return []
+        elif abs(abs(box.center_y - top) - abs(box.center_y - bottom)) < (bottom - top) / 2:
+            return []
+        else:
+            rows[abs(box.center_y - top) > abs(box.center_y - bottom)].append(token)
+    if not any(re.search(r"[가-힣A-Za-z]{2}", t.text) for row in rows for t in row):
+        return []
+    return [OcrLine(row, line.page) for row in rows]
 
 
 def _extract_barcode(text: str) -> str:
@@ -524,9 +603,14 @@ def _fixes_line_arithmetic(item: LineItem, new_amount: int) -> bool:
 
 
 def _columns_agree(item: LineItem) -> bool:
-    """True if the printed line confirms its own amount: unit price x quantity, or the same number twice."""
+    """True if the printed line confirms its own amount: unit price x quantity (less a discount column), or the same
+    number twice."""
     nums = [v for p in _normalize_number_spacing(item.raw_line).split() if (v := _parse_int_token(p)) is not None]
-    return (len(nums) >= 3 and nums[-3] * nums[-2] == nums[-1]) or (len(nums) >= 2 and nums[-2] == nums[-1])
+    return (
+        (len(nums) >= 3 and nums[-3] * nums[-2] == nums[-1])
+        or (len(nums) >= 2 and nums[-2] == nums[-1])
+        or (len(nums) >= 4 and nums[-4] * nums[-3] - abs(nums[-2]) == nums[-1])
+    )
 
 
 def _repair_confused_digits(
@@ -668,7 +752,7 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
         # Card-sale slip headers name no store, but stay out of is_title_like so "신용카드 28,000" still totals
         if any(k in comp_alpha for k in _HEADER_SKIP_KEYWORDS + ("신용카드", "신용매출", "현금매출", "카드매출")):
             continue
-        if any(k in comp_alpha for k in _POLICY_SKIP_KEYWORDS):
+        if any(k in comp_alpha for k in _POLICY_SKIP_KEYWORDS) or text.startswith("※"):
             continue
         if any(k in comp for k in ("대표", "전화", "tel", "주소", "본사", "매장:", "유형:")):
             continue
@@ -682,6 +766,7 @@ def _extract_merchant_name(lines: list[OcrLine]) -> tuple[str, float]:
             continue
         if re.fullmatch(r"[\d\-./:\s()]+", text) or re.fullmatch(r"번\s*호\s*[:：]?\s*\d+", text):
             continue
+        text = re.sub(r"^명\s*[:：]\s*", "", text)  # the end of a clipped "매장명:" / "상호명:"
         candidates.append((text, line.avg_confidence))
 
     for cand, conf in candidates:
@@ -951,6 +1036,36 @@ _CARD_APPROVAL_CTX_KEYS = ("신용", "카드", "일시불", "할부", "승인", 
 _MASKED_CARD_TOKEN_RE = re.compile(r"\d{4,10}[- ]?[*＊#Xx]{3,}[\d*＊#Xx-]*")
 _INSTALLMENT_HINT_RE = re.compile(r"일\s*시\s*[불를블]|할\s*부")
 _STANDALONE_APPROVAL_NUM_RE = re.compile(r"(?<![\d\-:./,*＊#Xx])(\d{6,10})(?![\d\-:./,*＊#Xx])")
+_EIGHT_DIGITS_RE = re.compile(r"(?<![\d\-:./,*＊#Xx])\d{8}(?![\d\-:./,*＊#Xx])")
+_COMPACT_DATE_RE = re.compile(r"(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])")
+_ENDS_WITH_VAN_RE = re.compile(rf"(?:{'|'.join(_VAN_PREFIXES)})[\])】]?\s*$", re.IGNORECASE)
+
+
+def _unlabelled_approval(lines: list[OcrLine], idx: int) -> str:
+    """Approval number in a card block whose label was lost: the only eight digits on the line, with an amount after
+    them, that stand behind a VAN name, beside the label columns of 승인번호, or alone under the masked card number.
+
+    Terminal and merchant numbers look the same but have no amount after them, so without one the answer is ""."""
+    line = lines[idx]
+    numbers = list(_EIGHT_DIGITS_RE.finditer(line.text))
+    if len(numbers) != 1 or _COMPACT_DATE_RE.fullmatch(numbers[0].group(0)):
+        return ""
+    before, after = line.text[: numbers[0].start()], line.text[numbers[0].end() :]
+    # "단말기번호: KIS 40012345" is labelled, as another number
+    is_behind_van = _ENDS_WITH_VAN_RE.search(before) and not re.search(r"번\s*호|단말|가맹|ID", before)
+    labels = "".join(t.text for t in getattr(line, "tokens", None) or [] if _is_label_column(t))
+    is_under_card = (
+        idx > 0
+        and re.search(r"\d[*＊#Xx]{2,}", lines[idx - 1].text) is not None
+        and _is_next_row(lines[idx - 1], line)
+        and not re.search(r"\w", before + after)
+        and any("승인" in _compact(prev.text) for prev in lines[max(0, idx - 4) : idx])
+    )
+    if not (is_under_card or is_behind_van or ("번" in labels and re.search("[승인]", labels))):
+        return ""
+    if idx + 1 < len(lines) and _is_next_row(line, lines[idx + 1]):
+        after += " " + lines[idx + 1].text
+    return numbers[0].group(0) if re.search(r"\d,\s?\d", after) else ""
 
 
 def _extract_approval_number(lines: list[OcrLine]) -> str:
@@ -959,6 +1074,9 @@ def _extract_approval_number(lines: list[OcrLine]) -> str:
         # Every label on the line: "승인금액 59,200 승인번호 30012345" must reach the second one
         for m in _APPROVAL_RE.finditer(line.text):
             field = m.group("field")
+            # "[승인번호 11 40012345": the closing bracket was read as one or two digits before a complete number
+            if line.text[: m.start()].endswith("[") and "]" not in line.text[m.start() : m.start("field")]:
+                field = re.sub(r"^\d{1,2}\s+(?=\d{8}(?!\d))", "", field)
             has_num_label = bool(m.group("num") or m.group("num_misread") or m.group("num_dropped"))
             digits = _approval_digits(field, allow_van_prefix=has_num_label)
             # No number after the label: it is on the next line. A bare "승인" qualifies only when
@@ -980,6 +1098,7 @@ def _extract_approval_number(lines: list[OcrLine]) -> str:
     # 3) Clipped installment + number header with value on next row ("개월: 번호: [일시불]" / "[270079401")
     # 4) Vertically merged mobile-card + approval row ("모바일카드 123456789 95000000****1234 일시불")
     # 5) Left-clipped standalone "번호: 12345678" inside a card/approval footer section
+    # 6) No label at all, but eight digits placed like an approval number (see _unlabelled_approval)
     seen_card_ctx = False
     for idx, line in enumerate(lines):
         comp = _compact(line.text)
@@ -1007,6 +1126,8 @@ def _extract_approval_number(lines: list[OcrLine]) -> str:
             cands = _STANDALONE_APPROVAL_NUM_RE.findall(stripped)
             if len(cands) == 1:
                 return cands[0]
+        if digits := _unlabelled_approval(lines, idx):
+            return digits
         next_has_ctx = idx + 1 < len(lines) and any(k in _compact(lines[idx + 1].text) for k in ("승인", "일시불", "할부"))
         if seen_card_ctx or next_has_ctx:
             m_bare = _BARE_NUM_APPROVAL_FALLBACK_RE.match(line.text)
@@ -1094,6 +1215,17 @@ def _split_line_parts(line: OcrLine) -> list[str]:
     if len(parts) >= 2 and parts[-1] == "T" and _parse_int_token(parts[-2]) is not None:
         parts.pop()
     return parts
+
+
+def _detach_tax_flag(line: OcrLine, below: str) -> OcrLine:
+    """'5,900T' -> '5,900 T' at the end of a line: _split_line_parts then drops the flag. An amount without a comma
+    keeps it when the line below is a row of numbers: then "영양제 120T" is the name of that row."""
+    if not line.tokens:
+        return line
+    amount = r"\d{1,3}(?:,\d{3})+" + ("" if re.fullmatch(r"\d[\d,]*(?:\s+\d[\d,]*)+T?", below) else r"|\d{3}")
+    last = line.tokens[-1]
+    text = re.sub(rf"(?<!\S)({amount})T$", r"\1 T", last.text)
+    return OcrLine([*line.tokens[:-1], replace(last, text=text)], line.page)
 
 
 def _extract_amount_after_label(text: str, labels: tuple[str, ...]) -> int | None:
@@ -1261,9 +1393,10 @@ def _parse_single_item_line(
 
     # Drop a lone stray Hangul character at the far right edge after 3 consistent numeric columns
     # (e.g. Daiso receipt fold noise: "25포켓 섹션파일(B6) 3,000 1 3,000 운")
-    if len(parts) >= 5 and re.fullmatch(r"[가-힣]", parts[-1]) and parts[-1] not in _UNIT_SUFFIX_CHARS:
+    # or after the same amount twice: the quantity between unit price and amount was not read
+    if len(parts) >= 4 and re.fullmatch(r"[가-힣]", parts[-1]) and parts[-1] not in _UNIT_SUFFIX_CHARS:
         n_a, n_b, n_c = (_parse_int_token(p) for p in parts[-4:-1])
-        if n_a is not None and n_b is not None and n_c is not None and n_a * n_b == n_c:
+        if n_b is not None and n_c is not None and (n_b == n_c >= 100 or n_a is not None and n_a * n_b == n_c):
             parts = parts[:-1]
 
     max_cols = 4 if has_discount else 3
@@ -1322,11 +1455,24 @@ def _merge_bboxes(a: BoundingBox, b: BoundingBox) -> BoundingBox:
     )
 
 
+def _vat_block(footer_amounts: list[int]) -> tuple[int, int] | None:
+    """(supply, VAT) of the one amount that is printed twice and equals supply + 10% VAT, both printed as well: that
+    is the total, whatever became of its label. None when nothing fits, or more than one amount does."""
+    found = {
+        (total - vat, vat)
+        for total, times in Counter(footer_amounts).items()
+        for vat in footer_amounts
+        if times > 1 and total >= 1000 and total - vat in footer_amounts and abs(total - vat * 11) <= 10
+    }
+    return found.pop() if len(found) == 1 else None
+
+
 def _select_total_and_apply_discounts(
     data: ReceiptData,
     primary_totals: list[tuple[int, float]],
     secondary_totals: list[tuple[int, float]],
     pending_discounts: list[LineItem],
+    footer_amounts: list[int],
     field_confidences: list[float],
 ) -> tuple[int | None, bool]:
     """Pick total_amount, then apply deferred discount lines; returns (tax_sum, pending_applied)."""
@@ -1337,6 +1483,9 @@ def _select_total_and_apply_discounts(
         if (data.subtotal is not None and data.tax is not None)
         else None
     )
+    if tax_sum is None and not primary_totals and not secondary_totals and (block := _vat_block(footer_amounts)):
+        data.subtotal, data.tax = block
+        tax_sum = sum(block)
 
     net_items_sum = items_sum + sum(d.amount for d in pending_discounts)
 
@@ -1509,6 +1658,11 @@ class ReceiptParser:
         pending_name_line: OcrLine | None = None
         pending_num_line: tuple[OcrLine, tuple[int, int | None, int]] | None = None
 
+        lines = list(lines)  # merged rows are split here only: raw_lines stays as read
+        # A comma amount with the flag shows that this shop prints it; without one, "120T" ends a product name
+        if any(re.search(r"\d,\d{3}T$", line.text) for line in lines):
+            texts = [line.text for line in lines] + [""]
+            lines = [_detach_tax_flag(line, below) for line, below in zip(lines, texts[1:])]
         i = 0
         while i < len(lines):
             line = lines[i]
@@ -1726,7 +1880,10 @@ class ReceiptParser:
                 i += 1
                 continue
 
-            if not is_title_like and not is_point_line and any(k in comp_no_discount for k in _PRIMARY_TOTAL_KEYS):
+            is_primary_total = any(k in comp_no_discount for k in _PRIMARY_TOTAL_KEYS) or bool(
+                re.fullmatch(r"총?계[:：]?[￦₩\\#]?[\d,]{3,}원?", comp)  # "계 2" counts the items
+            )
+            if not is_title_like and not is_point_line and is_primary_total:
                 pending_name_line = None
                 amt, conf, i = _grab_total_amount(_PRIMARY_TOTAL_KEYS)
                 if amt is not None:
@@ -1762,6 +1919,8 @@ class ReceiptParser:
                 not is_title_like
                 and (
                     _is_footer_line(text)
+                    or _is_misread_summary_label(text)
+                    or _is_stacked_summary(line)
                     or is_discount_label
                     or bool(re.fullmatch(r"수\s*량\s*[:：]?\s*\d+", text.strip()))
                 )
@@ -1828,6 +1987,10 @@ class ReceiptParser:
 
             # 4. Line-item parsing (only before footer starts)
             if not _is_meta_line(text):
+                if rows := _split_merged_rows(line):
+                    lines[i : i + 1] = rows
+                    continue
+
                 # 4a. Name-first 2-line item: previous line was name, current line is numbers
                 if pending_name_line is not None:
                     num_cols = _parse_numbers_only_line(
@@ -1934,7 +2097,33 @@ class ReceiptParser:
                         i += 1
                         continue
 
-                # 4d. Standard single-line item
+                # 4d. A row whose name was not read: only if unit price x quantity = amount, and the name stays empty.
+                # The row before it must print its own columns, or this is that item's detail line ("가상음료 6,000")
+                row_parts = _split_line_parts(line)
+                nums = [v for part in row_parts if (v := _parse_int_token(part)) is not None]
+                if (
+                    data.items
+                    and _columns_agree(data.items[-1])
+                    and len(nums) == len(row_parts) == 3
+                    and nums[0] * nums[1] == nums[2] >= 100
+                    and (num_cols := _parse_numeric_columns(nums, unit_first=unit_first)) is not None
+                ):
+                    qty, unit_price, amount = num_cols
+                    data.items.append(
+                        LineItem(
+                            name="",
+                            quantity=qty,
+                            unit_price=unit_price,
+                            amount=amount,
+                            confidence=line.avg_confidence,
+                            raw_line=text,
+                            bbox=line.bbox,
+                        )
+                    )
+                    i += 1
+                    continue
+
+                # 4e. Standard single-line item
                 item = _parse_single_item_line(
                     line,
                     unit_first=unit_first,
@@ -1974,7 +2163,7 @@ class ReceiptParser:
 
             i += 1
 
-        # 4e. Unlabeled business number: checksum-valid 10-digit number in header (phones start with 0)
+        # 4f. Unlabeled business number: checksum-valid 10-digit number in header (phones start with 0)
         if not data.business_number:
             for hdr_line in lines[:8]:
                 for m_c in _BIZ_NO_COMPACT_RE.finditer(hdr_line.text):
@@ -1987,7 +2176,7 @@ class ReceiptParser:
                     break
 
         tax_sum, pending_applied = _select_total_and_apply_discounts(
-            data, primary_totals, secondary_totals, pending_discounts, field_confidences
+            data, primary_totals, secondary_totals, pending_discounts, footer_amounts, field_confidences
         )
         _finalize_discount_amount(
             data, discount_candidates, deferred_discount_candidates, field_confidences,
@@ -1998,7 +2187,7 @@ class ReceiptParser:
         )
         _recover_tax_and_subtotal(data, footer_amounts)
 
-        data.validation = self._validate(data, lines, field_confidences)
+        data.validation = self._validate(data, data.raw_lines, field_confidences)
         if repair_notes:
             data.validation.warnings.append(
                 "Auto-repaired OCR digit confusion using total arithmetic: " + "; ".join(repair_notes)
