@@ -100,7 +100,7 @@ class SQLiteCatalogStore:
 
     def _init_schema(self) -> None:
         with self._conn:
-            # One business number covers many branches (e.g. 이마트), so a store is keyed by both
+            # One business number covers many branches (e.g. a supermarket chain), so a store is keyed by both
             self._conn.execute(_MERCHANTS_DDL.format(if_not_exists="IF NOT EXISTS "))
             pk_cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(catalog_merchants)") if r["pk"]]
             if pk_cols == ["business_number"]:

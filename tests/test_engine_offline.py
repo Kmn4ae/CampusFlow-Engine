@@ -176,7 +176,7 @@ class TestEngineOffline(unittest.TestCase):
         )
 
     def test_lighting_retry_recovers_missing_approval_on_raw_pages(self) -> None:
-        base_texts = ["샘플식당", "220-81-62517", "2026-12-20 01:01:32", "상품명 수량 금액", "음료 1 5,000", "합계 5,000"]
+        base_texts = ["샘플식당", "220-81-62517", "2026-11-23 01:12:34", "상품명 수량 금액", "음료 1 5,000", "합계 5,000"]
         pass1_lines = [self._make_line(t, i) for i, t in enumerate(base_texts)]
         pass2_lines = [self._make_line(t, i) for i, t in enumerate(base_texts + ["승인번호: 00112233"])]
 
@@ -203,7 +203,7 @@ class TestEngineOffline(unittest.TestCase):
         ok_texts = [
             "샘플식당",
             "220-81-62517",
-            "2026-12-20 01:01:32",
+            "2026-11-23 01:12:34",
             "상품명 수량 금액",
             "음료 1 5,000",
             "합계 5,000",

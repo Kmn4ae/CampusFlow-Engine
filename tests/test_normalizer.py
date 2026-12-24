@@ -15,11 +15,11 @@ class TestReceiptNormalizer(unittest.TestCase):
         self.store.close()
 
     def test_jamo_similarity_rewards_thermal_ocr_confusion_pairs(self) -> None:
-        self.assertGreater(jamo_similarity("모카짐", "포카칩"), 0.85)
-        self.assertGreater(jamo_similarity("나죠", "나쵸"), 0.90)
-        self.assertGreater(jamo_similarity("곤큰", "콘큰"), 0.90)
-        self.assertGreater(jamo_similarity("쥬려스", "츄러스"), 0.85)
-        self.assertLess(jamo_similarity("아메리카노", "포카칩"), 0.40)
+        self.assertGreater(jamo_similarity("무가짐", "푸가칩"), 0.85)
+        self.assertGreater(jamo_similarity("누죠", "누쵸"), 0.90)
+        self.assertGreater(jamo_similarity("곤빵", "콘빵"), 0.90)
+        self.assertGreater(jamo_similarity("져트니", "처트니"), 0.85)
+        self.assertLess(jamo_similarity("아메리카노", "푸가칩"), 0.40)
 
     def test_tier1_barcode_and_merchant_auto_correction(self) -> None:
         verified = ReceiptData(
@@ -27,7 +27,7 @@ class TestReceiptNormalizer(unittest.TestCase):
             business_number="220-81-62517",
             items=[
                 LineItem(
-                    name="바베큐소시지",
+                    name="모의큐브과자",
                     quantity=1,
                     unit_price=10200,
                     amount=10200,
@@ -43,7 +43,7 @@ class TestReceiptNormalizer(unittest.TestCase):
             business_number="220-81-62517",
             items=[
                 LineItem(
-                    name="바베구소시시",
+                    name="모의구브과사",
                     quantity=1,
                     unit_price=10200,
                     amount=10200,
@@ -54,13 +54,13 @@ class TestReceiptNormalizer(unittest.TestCase):
         self.normalizer.normalize(noisy)
 
         self.assertEqual(noisy.merchant_name, "샘플마트 본점")
-        self.assertEqual(noisy.items[0].name, "바베큐소시지")
+        self.assertEqual(noisy.items[0].name, "모의큐브과자")
         self.assertEqual(noisy.items[0].match_score, 1.0)
         self.assertEqual(noisy.items[0].suggested_name, "")
 
     def test_merchant_name_is_kept_as_read_and_catalog_names_are_suggestions(self) -> None:
-        biz = "206-86-50913"  # one corporate business number covers many branches (e.g. 이마트)
-        self.store.upsert_merchant(biz, "이마트 충주점")
+        biz = "312-00-45671"  # one corporate business number covers many branches (e.g. a supermarket chain)
+        self.store.upsert_merchant(biz, "가나다 중부점")
 
         def normalized(name: str, conf: float | None) -> tuple[str, str]:
             r = ReceiptData(merchant_name=name, merchant_confidence=conf, business_number=biz)
@@ -68,27 +68,27 @@ class TestReceiptNormalizer(unittest.TestCase):
             return r.merchant_name, r.suggested_merchant_name
 
         # Read confidently: always kept. A similar known store is only suggested, even one syllable apart
-        self.assertEqual(normalized("이마트 청주점", 0.97), ("이마트 청주점", "이마트 충주점"))
-        self.assertEqual(normalized("이마트 서초점", 0.95), ("이마트 서초점", "이마트 충주점"))
-        self.assertEqual(normalized("이마트충주잠", 0.93), ("이마트충주잠", "이마트 충주점"))
+        self.assertEqual(normalized("가나다 정부점", 0.97), ("가나다 정부점", "가나다 중부점"))
+        self.assertEqual(normalized("가나다 서포점", 0.95), ("가나다 서포점", "가나다 중부점"))
+        self.assertEqual(normalized("가나다중부잠", 0.93), ("가나다중부잠", "가나다 중부점"))
         # Very different from every known store: no change and no suggestion
-        self.assertEqual(normalized("이마트에브리데이 서초내곡점", 0.98), ("이마트에브리데이 서초내곡점", ""))
-        self.assertEqual(normalized("이마트에브리데이 서초내곡점", 0.6), ("이마트에브리데이 서초내곡점", ""))
+        self.assertEqual(normalized("가나다나누리가게 서포새평점", 0.98), ("가나다나누리가게 서포새평점", ""))
+        self.assertEqual(normalized("가나다나누리가게 서포새평점", 0.6), ("가나다나누리가게 서포새평점", ""))
         # Poorly read and near-identical to a known store: an OCR typo, corrected
-        self.assertEqual(normalized("이마트충주잠", 0.71), ("이마트 충주점", ""))
+        self.assertEqual(normalized("가나다중부잠", 0.71), ("가나다 중부점", ""))
         # Poorly read but only loosely similar: suggestion only
-        self.assertEqual(normalized("이마트 서초점", 0.71), ("이마트 서초점", "이마트 충주점"))
+        self.assertEqual(normalized("가나다 서포점", 0.71), ("가나다 서포점", "가나다 중부점"))
         # Unknown confidence (not read by OCR): never replaced
-        self.assertEqual(normalized("이마트충주잠", None), ("이마트충주잠", "이마트 충주점"))
+        self.assertEqual(normalized("가나다중부잠", None), ("가나다중부잠", "가나다 중부점"))
         # A missing name is not filled in
         self.assertEqual(normalized("", 0.5), ("", ""))
 
     def test_confirming_a_new_branch_adds_it_without_replacing_others(self) -> None:
-        biz = "206-86-50913"
-        self.normalizer.learn(ReceiptData(merchant_name="이마트 충주점", business_number=biz))
-        self.normalizer.learn(ReceiptData(merchant_name="이마트에브리데이 서초내곡점", business_number=biz))
+        biz = "312-00-45671"
+        self.normalizer.learn(ReceiptData(merchant_name="가나다 중부점", business_number=biz))
+        self.normalizer.learn(ReceiptData(merchant_name="가나다나누리가게 서포새평점", business_number=biz))
         names = sorted(m.canonical_name for m in self.store.list_merchants(biz))
-        self.assertEqual(names, ["이마트 충주점", "이마트에브리데이 서초내곡점"])
+        self.assertEqual(names, ["가나다 중부점", "가나다나누리가게 서포새평점"])
         # Each branch read again stays itself
         for name in names:
             r = ReceiptData(merchant_name=name, merchant_confidence=0.95, business_number=biz)
@@ -107,12 +107,12 @@ class TestReceiptNormalizer(unittest.TestCase):
         # A name the old logic had swapped in must not become a replayed alias
         self.normalizer.learn(
             ReceiptData(
-                merchant_name="이마트 충주점",
-                raw_merchant_name="이마트에브리데이 서초내곡점",
-                business_number="206-86-50913",
+                merchant_name="가나다 중부점",
+                raw_merchant_name="가나다나누리가게 서포새평점",
+                business_number="312-00-45671",
             )
         )
-        self.assertIsNone(self.store.find_alias("206-86-50913", "이마트에브리데이 서초내곡점"))
+        self.assertIsNone(self.store.find_alias("312-00-45671", "가나다나누리가게 서포새평점"))
         self.normalizer.learn(
             ReceiptData(
                 merchant_name="샘플식당(강남점)",
@@ -123,15 +123,15 @@ class TestReceiptNormalizer(unittest.TestCase):
         self.assertIsNotNone(self.store.find_alias("220-81-62517", "샘플식딩(강남점)"))
 
     def test_stale_merchant_alias_does_not_override_an_exact_match(self) -> None:
-        biz = "206-86-50913"
-        # A typo-sized correction learned earlier, then the real 청주점 confirmed
+        biz = "312-00-45671"
+        # A typo-sized correction learned earlier, then the real 정부점 confirmed
         self.normalizer.learn(
-            ReceiptData(merchant_name="이마트 충주점", raw_merchant_name="이마트 청주점", business_number=biz)
+            ReceiptData(merchant_name="가나다 중부점", raw_merchant_name="가나다 정부점", business_number=biz)
         )
-        self.normalizer.learn(ReceiptData(merchant_name="이마트 청주점", business_number=biz))
-        r = ReceiptData(merchant_name="이마트 청주점", business_number=biz)
+        self.normalizer.learn(ReceiptData(merchant_name="가나다 정부점", business_number=biz))
+        r = ReceiptData(merchant_name="가나다 정부점", business_number=biz)
         self.normalizer.normalize(r)
-        self.assertEqual(r.merchant_name, "이마트 청주점")
+        self.assertEqual(r.merchant_name, "가나다 정부점")
 
     def test_correcting_a_saved_misread_retires_it_as_a_store(self) -> None:
         biz = "220-81-62517"
@@ -170,20 +170,20 @@ class TestReceiptNormalizer(unittest.TestCase):
         self.assertEqual(r.merchant_name, "Cafe123456789X")  # not the closer-spelled Cafe12345678900
 
     def test_one_correction_does_not_erase_a_branch_confirmed_more_often(self) -> None:
-        biz = "206-86-50913"
+        biz = "312-00-45671"
         for _ in range(2):
-            self.normalizer.learn(ReceiptData(merchant_name="이마트 청주점", business_number=biz))
-        self.normalizer.learn(ReceiptData(merchant_name="이마트 충주점", business_number=biz))
-        # A 충주점 receipt misread as 청주점, corrected once
+            self.normalizer.learn(ReceiptData(merchant_name="가나다 정부점", business_number=biz))
+        self.normalizer.learn(ReceiptData(merchant_name="가나다 중부점", business_number=biz))
+        # A 중부점 receipt misread as 정부점, corrected once
         self.normalizer.learn(
-            ReceiptData(merchant_name="이마트 충주점", raw_merchant_name="이마트 청주점", business_number=biz)
+            ReceiptData(merchant_name="가나다 중부점", raw_merchant_name="가나다 정부점", business_number=biz)
         )
         self.assertEqual(
-            sorted(m.canonical_name for m in self.store.list_merchants(biz)), ["이마트 청주점", "이마트 충주점"]
+            sorted(m.canonical_name for m in self.store.list_merchants(biz)), ["가나다 정부점", "가나다 중부점"]
         )
-        r = ReceiptData(merchant_name="이마트 청주점", merchant_confidence=0.7, business_number=biz)
+        r = ReceiptData(merchant_name="가나다 정부점", merchant_confidence=0.7, business_number=biz)
         self.normalizer.normalize(r)
-        self.assertEqual((r.merchant_name, r.suggested_merchant_name), ("이마트 청주점", ""))
+        self.assertEqual((r.merchant_name, r.suggested_merchant_name), ("가나다 정부점", ""))
 
     def test_legacy_merchant_table_migration_is_all_or_nothing(self) -> None:
         import os
@@ -197,7 +197,7 @@ class TestReceiptNormalizer(unittest.TestCase):
             "CREATE TABLE catalog_merchants (business_number TEXT PRIMARY KEY, canonical_name TEXT,"
             " confirm_count INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)"
         )
-        conn.execute("INSERT INTO catalog_merchants VALUES ('206-86-50913', NULL, 1, 'x')")
+        conn.execute("INSERT INTO catalog_merchants VALUES ('312-00-45671', NULL, 1, 'x')")
         conn.commit()
         conn.close()
         with self.assertRaises(sqlite3.IntegrityError):
@@ -209,7 +209,7 @@ class TestReceiptNormalizer(unittest.TestCase):
         conn.close()
         self.assertNotIn("catalog_merchants_v1", tables)  # rolled back, nothing stranded
         self.assertEqual(pk, ["business_number"])
-        self.assertEqual(rows, [("206-86-50913",)])
+        self.assertEqual(rows, [("312-00-45671",)])
 
     def test_tier2_merchant_price_auto_apply_vs_short_word_suggestion(self) -> None:
         # Learn verified items twice so confirm_count >= 2
@@ -217,8 +217,8 @@ class TestReceiptNormalizer(unittest.TestCase):
             merchant_name="샘플편의점",
             business_number="220-81-62517",
             items=[
-                LineItem(name="포카칩", quantity=1, unit_price=2800, amount=2800),
-                LineItem(name="나쵸", quantity=1, unit_price=2300, amount=2300),
+                LineItem(name="푸가칩", quantity=1, unit_price=2800, amount=2800),
+                LineItem(name="누쵸", quantity=1, unit_price=2300, amount=2300),
             ],
         )
         self.normalizer.learn(verified)
@@ -229,21 +229,21 @@ class TestReceiptNormalizer(unittest.TestCase):
             business_number="220-81-62517",
             items=[
                 # 3-char + exact price + high Jamo sim -> auto-apply
-                LineItem(name="모카짐", quantity=1, unit_price=2800, amount=2800),
+                LineItem(name="무가짐", quantity=1, unit_price=2800, amount=2800),
                 # 2-char + exact price + strong Jamo sim + confirm>=2 -> auto-apply
-                LineItem(name="나죠", quantity=1, unit_price=2300, amount=2300),
-                # 2-char heavily garbled ("아조") + exact price -> suggest only (do not overwrite!)
-                LineItem(name="아조", quantity=1, unit_price=2300, amount=2300),
+                LineItem(name="누죠", quantity=1, unit_price=2300, amount=2300),
+                # 2-char heavily garbled ("우조") + exact price -> suggest only (do not overwrite!)
+                LineItem(name="우조", quantity=1, unit_price=2300, amount=2300),
                 # Unrelated new product -> keep raw, no false match
                 LineItem(name="신상품음료", quantity=1, unit_price=4200, amount=4200),
             ],
         )
         self.normalizer.normalize(noisy)
 
-        self.assertEqual(noisy.items[0].name, "포카칩")
-        self.assertEqual(noisy.items[1].name, "나쵸")
-        self.assertEqual(noisy.items[2].name, "아조")
-        self.assertEqual(noisy.items[2].suggested_name, "나쵸")
+        self.assertEqual(noisy.items[0].name, "푸가칩")
+        self.assertEqual(noisy.items[1].name, "누쵸")
+        self.assertEqual(noisy.items[2].name, "우조")
+        self.assertEqual(noisy.items[2].suggested_name, "누쵸")
         self.assertEqual(noisy.items[3].name, "신상품음료")
         self.assertEqual(noisy.items[3].suggested_name, "")
 
@@ -259,7 +259,7 @@ class TestReceiptNormalizer(unittest.TestCase):
         # Completely new store without merchant history
         new_store = ReceiptData(
             merchant_name="매장B",
-            business_number="213-81-52063",
+            business_number="423-00-56783",
             items=[LineItem(name="아이스아메리키노", quantity=1, unit_price=4500, amount=4500)],
         )
         self.normalizer.normalize(new_store)
@@ -271,7 +271,7 @@ class TestReceiptNormalizer(unittest.TestCase):
             merchant_name="스토어A",
             business_number="220-81-62517",
             items=[
-                LineItem(name="수면양말(핑크)", quantity=1, unit_price=2000, amount=2000, barcode="1081579"),
+                LineItem(name="가상장갑(핑크)", quantity=1, unit_price=2000, amount=2000, barcode="3456789"),
                 LineItem(name="공통라면", quantity=1, unit_price=1200, amount=1200, barcode="8801000000099"),
             ],
         )
@@ -282,11 +282,11 @@ class TestReceiptNormalizer(unittest.TestCase):
             merchant_name="스토어A",
             business_number="220-81-62517",
             items=[
-                LineItem(name="수면양말(핑그", quantity=1, unit_price=2000, amount=2000, barcode="1081579"),
+                LineItem(name="가상장갑(핑그", quantity=1, unit_price=2000, amount=2000, barcode="3456789"),
             ],
         )
         self.normalizer.normalize(same_store)
-        self.assertEqual(same_store.items[0].name, "수면양말(핑크)")
+        self.assertEqual(same_store.items[0].name, "가상장갑(핑크)")
         self.assertEqual(same_store.items[0].match_score, 1.0)
 
         # Different store B: 7-digit POS code must NOT collide across stores, while 13-digit EAN still matches
@@ -294,7 +294,7 @@ class TestReceiptNormalizer(unittest.TestCase):
             merchant_name="스토어B",
             business_number="101-81-00016",
             items=[
-                LineItem(name="전혀다른물품", quantity=1, unit_price=9000, amount=9000, barcode="1081579"),
+                LineItem(name="전혀다른물품", quantity=1, unit_price=9000, amount=9000, barcode="3456789"),
                 LineItem(name="공통라먼", quantity=1, unit_price=1200, amount=1200, barcode="8801000000099"),
             ],
         )
@@ -307,19 +307,19 @@ class TestReceiptNormalizer(unittest.TestCase):
         bad_initial = ReceiptData(
             merchant_name="샘플식당",
             business_number="220-81-62517",
-            items=[LineItem(name="쪽비빔만두", quantity=1, unit_price=12000, amount=12000)],
+            items=[LineItem(name="쪽가상만두", quantity=1, unit_price=12000, amount=12000)],
         )
         self.normalizer.learn(bad_initial)
 
-        # 2. User edits raw_name ("쪽비빔만두") -> canonical ("쫄비빔만두") and confirms
+        # 2. User edits raw_name ("쪽가상만두") -> canonical ("쫄가상만두") and confirms
         corrected = ReceiptData(
             merchant_name="샘플식당",
             raw_merchant_name="샘플식딩",
             business_number="220-81-62517",
             items=[
                 LineItem(
-                    name="쫄비빔만두",
-                    raw_name="쪽비빔만두",
+                    name="쫄가상만두",
+                    raw_name="쪽가상만두",
                     quantity=1,
                     unit_price=12000,
                     amount=12000,
@@ -330,20 +330,20 @@ class TestReceiptNormalizer(unittest.TestCase):
 
         # Old typo must be deleted from catalog_items so it can never beat the corrected name
         remaining = [e.canonical_name for e in self.store.list_merchant_items("220-81-62517")]
-        self.assertEqual(remaining, ["쫄비빔만두"])
+        self.assertEqual(remaining, ["쫄가상만두"])
 
         # 3. Re-scanning the same noisy OCR output hits Tier 0 alias with 100% precision
         rescan = ReceiptData(
             merchant_name="샘플식딩",
             merchant_confidence=0.75,
             business_number="220-81-62517",
-            items=[LineItem(name="쪽비빔만두", quantity=1, unit_price=12000, amount=12000)],
+            items=[LineItem(name="쪽가상만두", quantity=1, unit_price=12000, amount=12000)],
         )
         self.normalizer.normalize(rescan)
         self.assertEqual(rescan.merchant_name, "샘플식당")
         self.assertEqual(rescan.raw_merchant_name, "샘플식딩")
-        self.assertEqual(rescan.items[0].name, "쫄비빔만두")
-        self.assertEqual(rescan.items[0].raw_name, "쪽비빔만두")
+        self.assertEqual(rescan.items[0].name, "쫄가상만두")
+        self.assertEqual(rescan.items[0].raw_name, "쪽가상만두")
         self.assertEqual(rescan.items[0].match_score, 1.0)
 
 
@@ -356,17 +356,17 @@ class TestMerchantOnly(unittest.TestCase):
         store = SQLiteCatalogStore(":memory:")
         self.addCleanup(store.close)
         biz, barcode = "220-81-62517", "8801000000001"
-        known = LineItem(name="바베큐소시지", unit_price=10200, amount=10200, barcode=barcode)
+        known = LineItem(name="모의큐브과자", unit_price=10200, amount=10200, barcode=barcode)
         ReceiptNormalizer(store).learn(ReceiptData(merchant_name="샘플마트 본점", business_number=biz, items=[known]))
-        misread = LineItem(name="바베구소시시", unit_price=10200, amount=10200, barcode=barcode)
+        misread = LineItem(name="모의구브과사", unit_price=10200, amount=10200, barcode=barcode)
         receipt = ReceiptData(
             merchant_name="샘플마드 본점", merchant_confidence=0.72, business_number=biz, items=[misread, LineItem(name="새 품목")]
         )
         lookups = mock.Mock(wraps=store)
         ReceiptNormalizer(lookups, merchant_only=True).normalize(receipt)
         self.assertEqual((receipt.merchant_name, receipt.raw_merchant_name), ("샘플마트 본점", "샘플마드 본점"))
-        self.assertEqual([i.name for i in receipt.items], ["바베구소시시", "새 품목"])
-        self.assertEqual([i.raw_name for i in receipt.items], ["바베구소시시", "새 품목"])
+        self.assertEqual([i.name for i in receipt.items], ["모의구브과사", "새 품목"])
+        self.assertEqual([i.raw_name for i in receipt.items], ["모의구브과사", "새 품목"])
         self.assertCountEqual([call[0] for call in lookups.method_calls], ["find_alias", "list_merchants"])
 
 
@@ -389,11 +389,11 @@ class TestLazyGlobalCatalog(unittest.TestCase):
 
     def test_not_loaded_when_alias_or_barcode_resolves_every_item(self) -> None:
         self.normalizer.learn(ReceiptData(business_number=self.biz, items=[
-            LineItem(name="바베큐소시지", quantity=1, unit_price=10200, amount=10200, barcode="8801000000001")]))
+            LineItem(name="모의큐브과자", quantity=1, unit_price=10200, amount=10200, barcode="8801000000001")]))
         noisy = ReceiptData(business_number=self.biz, items=[
-            LineItem(name="바베구소시시", quantity=1, unit_price=10200, amount=10200, barcode="8801000000001")])
+            LineItem(name="모의구브과사", quantity=1, unit_price=10200, amount=10200, barcode="8801000000001")])
         self.assertEqual(self.global_calls(noisy), 0)
-        self.assertEqual(noisy.items[0].name, "바베큐소시지")
+        self.assertEqual(noisy.items[0].name, "모의큐브과자")
 
     def test_loaded_once_for_many_items_that_reach_tier_three(self) -> None:
         receipt = ReceiptData(business_number=self.biz, items=[
@@ -403,11 +403,11 @@ class TestLazyGlobalCatalog(unittest.TestCase):
     def test_tier_three_still_suggests_from_the_global_catalog(self) -> None:
         for biz in ("111-11-11111", "222-22-22222"):  # confirmed at two stores: popular enough to be global
             self.normalizer.learn(ReceiptData(business_number=biz, items=[
-                LineItem(name="포카칩오리지널", quantity=1, unit_price=1700, amount=1700)]))
+                LineItem(name="푸가칩오리지널", quantity=1, unit_price=1700, amount=1700)]))
         r = ReceiptData(business_number=self.biz, items=[
-            LineItem(name="포카칩오리지날", quantity=1, unit_price=1700, amount=1700)])
+            LineItem(name="푸가칩오리지날", quantity=1, unit_price=1700, amount=1700)])
         self.normalizer.normalize(r)
-        self.assertIn("포카칩오리지널", (r.items[0].name, r.items[0].suggested_name))
+        self.assertIn("푸가칩오리지널", (r.items[0].name, r.items[0].suggested_name))
 
     def test_first_merchant_entry_wins_for_a_shared_barcode(self) -> None:
         entries = [mock.Mock(barcode="12345", canonical_name="처음", confirm_count=1),

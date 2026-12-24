@@ -462,7 +462,7 @@ class TestSupabaseStore(unittest.TestCase):
             merchant_name="샘플카페",
             business_number="220-81-62517",
             representative="홍길동",
-            approval_number="00501694",
+            approval_number="00672345",
             transaction_date="2026-12-04 02:30:00",
             subtotal=4545,
             tax=455,
@@ -489,9 +489,9 @@ class TestSupabaseStore(unittest.TestCase):
         self.assertEqual(len(fake.receipt_items), 1)
         self.assertEqual(fake.receipt_items[0]["receipt_id"], 1)
         self.assertEqual(fake.receipts[0]["representative"], "홍길동")
-        self.assertEqual(fake.receipts[0]["approval_number"], "00501694")
+        self.assertEqual(fake.receipts[0]["approval_number"], "00672345")
         self.assertEqual(fake.receipts[0]["discount_amount"], 500)
-        self.assertEqual(fake.receipts[0]["receipt_fingerprint"], "2208162517|202612040230|5000|00501694")
+        self.assertEqual(fake.receipts[0]["receipt_fingerprint"], "2208162517|202612040230|5000|00672345")
 
         # A rescan that missed the discount (None) keeps the stored one; 0 is a real value and updates
         fake.receipts[0]["discount_amount"] = 1200
@@ -517,16 +517,16 @@ class TestSupabaseStore(unittest.TestCase):
             self.assertEqual(compute_file_hash(p), h_bytes)
 
         self.assertEqual(
-            compute_receipt_fingerprint("220-81-62517", "2026-11-27 오후 02:15:30", 18100),
-            "2208162517|202611271415|18100",
+            compute_receipt_fingerprint("220-81-62517", "2026-11-14 오후 02:15:30", 18100),
+            "2208162517|202611141415|18100",
         )
         self.assertEqual(
-            compute_receipt_fingerprint("220-81-62517", "2026.11.27 오전 12:05", 18100),
-            "2208162517|202611270005|18100",
+            compute_receipt_fingerprint("220-81-62517", "2026.11.14 오전 12:05", 18100),
+            "2208162517|202611140005|18100",
         )
-        self.assertEqual(compute_receipt_fingerprint("", "2026-11-27 10:00", 5000), "")
+        self.assertEqual(compute_receipt_fingerprint("", "2026-11-14 10:00", 5000), "")
         self.assertEqual(compute_receipt_fingerprint("220-81-62517", "", 5000), "")
-        self.assertEqual(compute_receipt_fingerprint("220-81-62517", "2026-11-27", None), "")
+        self.assertEqual(compute_receipt_fingerprint("220-81-62517", "2026-11-14", None), "")
 
     def test_duplicate_detection_and_storage_upload(self) -> None:
         fake = _FakeHttpClient()
@@ -713,7 +713,7 @@ class TestSupabaseStore(unittest.TestCase):
             business_number="220-81-62517",
             transaction_date="2026-12-04 12:00",
             total_amount=12000,
-            items=[LineItem(name="쪽비빔만두", quantity=1, unit_price=12000, amount=12000)],
+            items=[LineItem(name="쪽가상만두", quantity=1, unit_price=12000, amount=12000)],
             file_hash=fhash,
         )
         r1 = eng.learn(noisy, source_filename="meal.jpg", upload_image=False)
@@ -732,8 +732,8 @@ class TestSupabaseStore(unittest.TestCase):
             total_amount=12000,
             items=[
                 LineItem(
-                    name="쫄비빔만두",
-                    raw_name="쪽비빔만두",
+                    name="쫄가상만두",
+                    raw_name="쪽가상만두",
                     quantity=1,
                     unit_price=12000,
                     amount=12000,
@@ -757,15 +757,15 @@ class TestSupabaseStore(unittest.TestCase):
         self.assertEqual(fake.receipts[0]["approval_number"], "30012345")
         self.assertEqual(fake.receipts[0]["discount_amount"], 1000)
         self.assertEqual(len(fake.receipt_items), 1)
-        self.assertEqual(fake.receipt_items[0]["name"], "쫄비빔만두")
+        self.assertEqual(fake.receipt_items[0]["name"], "쫄가상만두")
 
         # Alias recorded and stale typo removed from catalog_items
-        alias = c_store.find_alias("220-81-62517", "쪽비빔만두")
+        alias = c_store.find_alias("220-81-62517", "쪽가상만두")
         self.assertIsNotNone(alias)
         assert alias is not None
-        self.assertEqual(alias.canonical_name, "쫄비빔만두")
+        self.assertEqual(alias.canonical_name, "쫄가상만두")
         remaining_names = [e.canonical_name for e in c_store.list_merchant_items("220-81-62517")]
-        self.assertEqual(remaining_names, ["쫄비빔만두"])
+        self.assertEqual(remaining_names, ["쫄가상만두"])
 
         # Re-scanned without a representative (OCR missed it) and saved again: the confirmed value stays
         rescan = ReceiptData(
@@ -773,7 +773,7 @@ class TestSupabaseStore(unittest.TestCase):
             business_number="220-81-62517",
             transaction_date="2026-12-04 12:00",
             total_amount=12000,
-            items=[LineItem(name="쫄비빔만두", quantity=1, unit_price=12000, amount=12000)],
+            items=[LineItem(name="쫄가상만두", quantity=1, unit_price=12000, amount=12000)],
             file_hash=fhash,
         )
         eng.learn(rescan, source_filename="meal.jpg", update_if_duplicate=True)

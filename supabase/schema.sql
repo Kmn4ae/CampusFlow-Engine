@@ -3,7 +3,7 @@
 -- public.transactions, public.transaction_signoffs, public.officer_warnings, public.audit_log (view public.ledger_entries),
 -- public.events, public.change_requests, public.request_signoffs, public.bank_rows; storage.objects policies for receipt-images
 
--- One business number covers many branches (e.g. 이마트), so a store is keyed by both.
+-- One business number covers many branches (e.g. a supermarket chain), so a store is keyed by both.
 -- Existing projects: run supabase/migrations/20261206_catalog_merchants_branches.sql once.
 create table if not exists public.catalog_merchants (
     business_number text not null,
