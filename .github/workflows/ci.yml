@@ -24,9 +24,26 @@ jobs:
         with:
           python-version-file: .python-version
           cache: pip
-          cache-dependency-path: pyproject.toml
-      - run: pip install -e ".[api,dev]"
+          cache-dependency-path: requirements.lock
+      - run: pip install --require-hashes -r requirements.lock  # the versions the server image has
+      - run: pip install --no-deps -e . && pip install pytest
       - run: python -m pytest -q
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker build -t engine .
+      # No network: the OCR models have to be in the image. HOME: Cloud Run changes it
+      - run: >
+          docker run -d --name api --network none --memory 4g --cpus 2 -e HOME=/home -e PORT=8080
+          -e SUPABASE_URL=http://127.0.0.1:54321 -e SUPABASE_PUBLISHABLE_KEY=smoke engine
+      - run: docker exec -i api python - < scripts/smoke_ocr.py
+      - if: always()
+        run: docker logs api
 
   sql:
     runs-on: ubuntu-24.04

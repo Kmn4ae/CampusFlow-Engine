@@ -1,0 +1,7 @@
+# An allow list: this folder also holds settings with keys and text read from real receipts
+/*
+!/api
+!/engine
+!/requirements.lock
+!/models.sha256
+**/__pycache__
