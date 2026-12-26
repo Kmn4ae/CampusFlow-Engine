@@ -49,7 +49,7 @@ docker run -p 8000:8000 --env SUPABASE_URL --env SUPABASE_PUBLISHABLE_KEY --env 
 
 - API는 사용자의 로그인 토큰으로만 조회합니다. `SUPABASE_SECRET_KEY`는 서버에 넣지 않습니다.
 - 인스턴스와 워커는 하나만 둡니다. 요청 횟수 제한을 프로세스 메모리에서 셉니다.
-- 메모리 4GiB, vCPU 2개를 권합니다. 이 크기에서 품목 26개짜리 영수증 한 장에 약 7초, OCR과 큰 HEIC 사진 변환 2건이 겹칠 때 최대 약 1.6GB였습니다(GitHub Actions에서 잰 값).
+- 메모리 4GiB, vCPU 2개를 권합니다. GitHub Actions에서 재어 보니 품목 26개짜리 영수증 한 장에 약 7초, 사진 72장을 이어서 읽은 뒤 OCR과 큰 HEIC 사진 변환 2건이 겹칠 때 최대 약 1.9GB였습니다. 줄이 많은 결산 PDF를 함께 만들면 더 늘어납니다.
 - Google Cloud Run에서는 GitHub 저장소를 연결하고 빌드 유형을 Dockerfile로 고릅니다. 포트는 `PORT`를 따르고, 로그인은 API가 확인하므로 서비스는 공개 액세스로 엽니다. 최대 인스턴스는 1로 둡니다.
 
 패키지를 바꿀 때는 `pyproject.toml`을 고친 뒤 고정 목록을 다시 만듭니다. 다른 패키지의 버전은 그대로 남습니다.
