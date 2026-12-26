@@ -8,7 +8,7 @@ declare
     -- 여기부터 채운다
     v_name text := '';             -- 학과 이름. 화면과 결산 파일에 나온다
     v_slug text := '';             -- 영문 식별자(소문자, 숫자, 붙임표). 앱에서 바꿀 수 없다
-    v_year integer := null;        -- 첫 회계연도
+    v_year integer := null;        -- 첫 회계연도. 장부에는 이 연도 안의 날짜만 적을 수 있다
     v_start_month integer := 1;    -- 회계연도가 시작하는 달. 앱에서 바꿀 수 없다
     v_president_email text := '';  -- 학회장이 로그인한 이메일
     v_president_name text := '';   -- 학회장 실명
