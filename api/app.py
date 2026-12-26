@@ -24,6 +24,8 @@ from .settlement import router as settlement_router
 from .settlement_pdf import router as settlement_pdf_router
 
 logger = logging.getLogger(__name__)
+# Loading PaddlePaddle sets the root logger to INFO, and httpx's INFO lines carry whole URLs: shop names, business numbers
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 @asynccontextmanager
