@@ -298,7 +298,7 @@ begin;
 do $$
 declare
     seat bigint := pg_temp.seat('dept-a', 2026, '학회장');
-    nobody constant text := '사직하면 후임을 초대할 사람이 없습니다. 비어 있는 학회장·부학회장 자리를 먼저 채워 주세요';
+    nobody constant text := '사직하면 후임을 초대할 사람이 없습니다. 비어 있는 승인·대행 자리를 먼저 채워 주세요';
 begin
     perform pg_temp.does(2, pg_temp.q_resign(pg_temp.seat('dept-a', 2026, '부학회장')));
     perform pg_temp.refused(1, pg_temp.q_resign(seat), nobody);

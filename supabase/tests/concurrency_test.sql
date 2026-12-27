@@ -214,7 +214,7 @@ select pg_temp.too_late(7, pg_temp.resign(:y, 7), 6, pg_temp.resign(:y, 6),
 -- the 부학회장 and the 학회장 resign at once: one of them stays to invite
 select pg_temp.new_year('both-seats', array[5, 6, 7]) as y \gset
 select pg_temp.too_late(6, pg_temp.resign(:y, 6), 5, pg_temp.resign(:y, 5),
-                        '사직하면 후임을 초대할 사람이 없습니다. 비어 있는 학회장·부학회장 자리를 먼저 채워 주세요');
+                        '사직하면 후임을 초대할 사람이 없습니다. 비어 있는 승인·대행 자리를 먼저 채워 주세요');
 select pg_temp.check(pg_temp.officers(:y) = '57', 'the 학회장 stays');
 -- 7 is 총무 and 서기 and gives up the 총무 seat: still an officer, but the budget that waited is no longer theirs to save
 select pg_temp.new_year('budget-seat-lost', array[5, 6, 7, 7]) as y \gset
