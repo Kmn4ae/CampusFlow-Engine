@@ -1,7 +1,7 @@
 -- Security baseline (step 2.5): what the per-RPC tests leave implicit.
 --   1. anon cannot run any function in public or private (actually invoked, not only the catalog check), except the one
 --      published on purpose: get_public_settlement(text) (20261224), which is then called by anon and checked on its own
---   2. A signed-in role with no user (auth.uid() null) is refused by every write RPC (42), with arguments that would succeed
+--   2. A signed-in role with no user (auth.uid() null) is refused by every write RPC (43), with arguments that would succeed
 --      for the right officer, and nothing is written. 2b: a year with a requested close refuses the 27 ledger write RPCs
 --      (20261223 freeze; the invite, membership and handover RPCs have their own rules, officer_invites_test,
 --      membership_governance_test and handover_acknowledgements_test), and the same calls work again after the request is withdrawn
@@ -182,7 +182,9 @@ create function pg_temp.footprint() returns text language sql security definer a
         (select string_agg(x::text, ',' order by x.id) from public.memberships x),
         (select string_agg(x::text, ',' order by x.id) from public.membership_removals x),
         (select string_agg(x::text, ',' order by x.user_id) from public.profiles x),
-        (select string_agg(x::text, ',' order by x.id) from public.fiscal_years x)))
+        (select string_agg(x::text, ',' order by x.id) from public.fiscal_years x),
+        (select string_agg(x::text, ',' order by x.id) from public.organizations x),
+        (select string_agg(x::text, ',' order by x.id) from public.org_roles x)))
 $$;
 
 -- 1. anon: every function in public and private is refused by the privilege check (trigger functions cannot be
@@ -337,6 +339,8 @@ begin
     perform pg_temp.put('removal', public.request_membership_removal(pg_temp.seat_of(3), '사유'));
     reset role;
 end $$;
+-- User 9 is an operator (20261236). The new organization's approver is user 8, whose address is confirmed above
+insert into private.operators (user_id) values (pg_temp.u(9));
 create temp table calls (who int, sql text, refused text);
 insert into calls
 select v.who, v.sql, v.refused
@@ -422,7 +426,10 @@ cross join lateral (values
     (1, format('select public.approve_membership_removal(%s)', pg_temp.get('removal')), '이 연도의 임원만 할 수 있습니다'),
     -- 20261230: handover
     (12, format('select public.acknowledge_handover(%s)', (select x.id from public.fiscal_year_closings x where x.status = 'closed')),
-        '다음 연도의 임원만 인계를 확인할 수 있습니다')
+        '다음 연도의 임원만 인계를 확인할 수 있습니다'),
+    -- 20261236: operators (operator_organizations writes nothing and is not in this list)
+    (9, format('select public.create_organization(''조직'', ''org-new'', %s, 1, ''회장'', ''부회장'', ''회계'', ''u8@test.local'', ''이름'')',
+               extract(year from now() at time zone 'Asia/Seoul')), '조직을 추가할 권한이 없습니다')
 ) v(who, sql, refused);
 do $$
 declare
@@ -430,8 +437,8 @@ declare
     before text := pg_temp.footprint();
     y bigint := pg_temp.year_id('dept-a', 2027);
 begin
-    perform pg_temp.check((select count(distinct substring(sql from 'public\.([a-z_]+)\(')) from calls) = 42,
-                          'all 42 write RPCs are called');
+    perform pg_temp.check((select count(distinct substring(sql from 'public\.([a-z_]+)\(')) from calls) = 43,
+                          'all 43 write RPCs are called');
     for c in select * from calls loop
         perform pg_temp.no_session();
         perform pg_temp.fails(c.sql, 'P0001: ' || c.refused);
@@ -443,6 +450,12 @@ begin
     perform pg_temp.check(public.get_year_invite_manager(y) is null, 'no user: not told who manages the invites');
     perform pg_temp.as_user(1);
     perform pg_temp.check(public.get_year_invite_manager(y) = pg_temp.u(1), 'the 학회장 of the year before is told');
+    reset role;
+    -- 20261236 reads: without a user it answers NULL, and lists every organization to an operator
+    perform pg_temp.no_session();
+    perform pg_temp.check(public.operator_organizations() is null, 'no user: not told which organizations there are');
+    perform pg_temp.as_user(9);
+    perform pg_temp.check(jsonb_array_length(public.operator_organizations()) > 0, 'an operator is told');
     reset role;
     perform pg_temp.check(pg_temp.footprint() = before, 'refused and undone calls leave every table as it was');
 end $$;
@@ -468,7 +481,7 @@ begin
     select org_id, fiscal_year_id, role_id, pg_temp.u(9), 'operator', 'revoked', now(), '테스트' from public.memberships
     where fiscal_year_id = pg_temp.year_id('dept-a', 2026) and user_id = pg_temp.u(3);
     v_frozen := pg_temp.footprint();
-    for c in select * from calls where sql !~ 'fiscal_year|settlement_snapshot|officer_invite|membership|handover' loop
+    for c in select * from calls where sql !~ 'fiscal_year|settlement_snapshot|officer_invite|membership|handover|create_organization' loop
         perform pg_temp.as_user(c.who);
         perform pg_temp.fails(c.sql, case when c.sql ~ 'budget' then 'P0001: 이 연도 예산은 지금 %(열려 있고 마감 요청이 없는 연도만)'
                                           else 'P0001: 마감 요청 중에는 장부를 바꿀 수 없습니다' end);
@@ -478,7 +491,7 @@ begin
     perform pg_temp.check(n = 28, format('the freeze was tried on every ledger call: 27 RPCs, save_draft twice (%s)', n));
     -- another organization (4; 11: one that is frozen too), next year's officer (6), no membership (8), removed officer (9)
     for c in select k.sql, u.n as who from calls k, unnest(array[4, 6, 8, 9, 11]) u(n)
-             where k.sql !~ 'fiscal_year|settlement_snapshot|officer_invite|membership|handover' loop
+             where k.sql !~ 'fiscal_year|settlement_snapshot|officer_invite|membership|handover|create_organization' loop
         perform pg_temp.as_user(c.who);
         v_said := null;
         begin

@@ -14,10 +14,10 @@
 --   같은 뜻인데 표기만 다르면 storage_ok를 그 표기로 고치는 PR을, 뜻이 다르면 정책을 고치는 마이그레이션을 연다.
 --   라이브 보안 확인 완료 = 이 파일 통과, 또는 실패 행이 모두 위 절차로 분류·처리됨.
 --
--- 측정 기준(20261235 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
---   public·private 함수 112개(public 53, private 59), security definer 93개, authenticated 실행 69개, anon 실행 1개(get_public_settlement 하나, anon_ok),
+-- 측정 기준(20261236 반영, supabase/schema.sql + 20261215_evidence_storage.sql 로컬 적재):
+--   public·private 함수 114개(public 55, private 59), security definer 95개, authenticated 실행 71개, anon 실행 1개(get_public_settlement 하나, anon_ok),
 --   PUBLIC 실행 0개.
---   숫자는 function_counts 행이 매번 다시 센다. (20261231까지: 111개 = public 52, private 59, definer 92, authenticated 68; 20261229까지: 110개 = public 51, private 59, definer 91, authenticated 67; 20261228까지: 102개 = public 47, private 55, definer 84, authenticated 63; 20261227까지: 101개 = public 47, private 54, definer 83; 20261224까지: 87개 = public 40, private 47, definer 72, authenticated 55, anon 1; 20261223까지: 82개 = public 37, private 45, definer 68, authenticated 52, anon 0;
+--   숫자는 function_counts 행이 매번 다시 센다. (20261235까지: 112개 = public 53, private 59, definer 93, authenticated 69; 20261231까지: 111개 = public 52, private 59, definer 92, authenticated 68; 20261229까지: 110개 = public 51, private 59, definer 91, authenticated 67; 20261228까지: 102개 = public 47, private 55, definer 84, authenticated 63; 20261227까지: 101개 = public 47, private 54, definer 83; 20261224까지: 87개 = public 40, private 47, definer 72, authenticated 55, anon 1; 20261223까지: 82개 = public 37, private 45, definer 68, authenticated 52, anon 0;
 --   20261215까지: 42·35·30, 라이브 2026-12-13 일치)
 -- 새 함수를 추가하면 같은 PR에서 이 목록 + 실패 경로 테스트 + 변이 테스트를 함께 갱신한다(supabase/SECURITY.md).
 
@@ -34,7 +34,7 @@ with t(name) as (values ('organizations'),('org_roles'),('fiscal_years'),('membe
                         ('budgets'),('budget_lines'),
                         ('officer_invites'), ('membership_removals'), ('handover_acknowledgements')),
 -- authenticated가 실행해도 되는 함수 전체 = 호출 계약(인자 이름·기본값·반환형 포함).
--- public: 쓰기 RPC(definer) 42개 + 마감 준비 상태 조회(definer) 1개 + 초대 미리보기(definer) 1개 + 초대 관리자 조회(definer) 1개 + 공개 결산 읽기(definer, anon도 실행) 1개 + 예산 집행 조회(definer) 1개 + 읽기 RPC(invoker) 4개 + 영수증 RPC(invoker) 2개.
+-- public: 쓰기 RPC(definer) 43개 + 마감 준비 상태 조회(definer) 1개 + 초대 미리보기(definer) 1개 + 초대 관리자 조회(definer) 1개 + 운영자 조직 목록(definer) 1개 + 공개 결산 읽기(definer, anon도 실행) 1개 + 예산 집행 조회(definer) 1개 + 읽기 RPC(invoker) 4개 + 영수증 RPC(invoker) 2개.
 -- private: RLS·Storage 정책과 allowed_actions(invoker)가 호출자 권한으로 부르는 헬퍼 16개(Data API 비노출 스키마).
 --   그중 `my_*_ids()` 4개는 인자 없는 집합 헬퍼다(RLS가 `col in (select ...)`로 한 번만 평가).
 allow(sig) as (values
@@ -71,6 +71,7 @@ allow(sig) as (values
   ('public.check_fiscal_year_close_readiness(p_year bigint) returns jsonb'),
   ('public.clear_duplicate(p_id bigint, p_expected_updated_at timestamp with time zone) returns void'),
   ('public.create_officer_invite(p_year bigint, p_role_id bigint, p_target_email text) returns jsonb'),
+  ('public.create_organization(p_name text, p_slug text, p_year integer, p_start_month integer, p_approver_title text, p_deputy_title text, p_confirmer_title text, p_email text, p_full_name text) returns jsonb'),
   ('public.get_budget_execution(p_year bigint) returns jsonb'),
   ('public.get_public_settlement(p_share_slug text) returns jsonb'),
   ('public.get_year_invite_manager(p_year bigint) returns uuid'),
@@ -80,6 +81,7 @@ allow(sig) as (values
   ('public.my_inbox(p_fiscal_year_id bigint) returns SETOF public.transactions'),
   ('public.my_request_inbox(p_fiscal_year_id bigint) returns SETOF public.change_requests'),
   ('public.open_next_fiscal_year(p_next_year_id bigint) returns bigint'),
+  ('public.operator_organizations() returns jsonb'),
   ('public.prepare_next_fiscal_year(p_org bigint) returns bigint'),
   ('public.preview_officer_invite(p_token text) returns jsonb'),
   ('public.publish_settlement_snapshot(p_fiscal_year_id bigint, p_starts_on date, p_ends_on date, p_title text, p_expires_at timestamp with time zone DEFAULT NULL::timestamp with time zone) returns jsonb'),
@@ -224,6 +226,18 @@ from (select string_agg(format('%s: %s %s%s', r.tbl, g.role, k.priv,
                  when k.priv in ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES')
                  then pg_catalog.has_any_column_privilege(g.role, 'public.' || r.tbl, k.priv)
                  else pg_catalog.has_table_privilege(g.role, 'public.' || r.tbl, k.priv) end) a
+union all
+-- 8a. 운영자 명단(20261236) = 조직을 추가할 수 있는 사람. API 역할은 읽지도 쓰지도 못하고 RLS가 켜져 있으며 정책이 없다(표가 없으면 false).
+--     누가 들어 있는지는 이 파일이 보여 주지 않는다: select count(*) from private.operators;
+select 'operators_closed',
+       coalesce((select c.relrowsecurity
+                        and not exists (select 1 from pg_catalog.pg_policies p where p.schemaname = 'private' and p.tablename = 'operators')
+                        and not exists (select 1 from (values ('anon'), ('authenticated')) g(role)
+                                        cross join (values ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) k(priv)
+                                        where case when k.priv in ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES') -- a column-only grant counts as access too
+                                                   then pg_catalog.has_any_column_privilege(g.role, c.oid, k.priv)
+                                                   else pg_catalog.has_table_privilege(g.role, c.oid, k.priv) end)
+                 from pg_catalog.pg_class c where c.oid = pg_catalog.to_regclass('private.operators')), false), null
 union all
 -- 8b. 영수증·카탈로그 표 5개(20261220): RLS 켜짐, anon 권한 0, authenticated는 SELECT (영수증 두 표는 20261233부터 읽기만),
 --     TRUNCATE·REFERENCES·TRIGGER는 없음. 카탈로그 쓰기(20261226)는 호출자 JWT로 하고 행은 8c의 정책이 가른다. (MAINTAIN은 PG17에만 있어 여기서 묻지 않음)
