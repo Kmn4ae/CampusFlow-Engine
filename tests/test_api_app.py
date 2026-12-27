@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import unittest
 from unittest import mock
@@ -55,6 +56,17 @@ class TestApiApp(unittest.TestCase):
             engine.close.assert_called_once()  # the shared engine is closed on shutdown
             self.assertTrue(http.is_closed)  # and so is the shared auth client
             engine_cls.assert_called_once()
+
+    def test_supabase_urls_stay_out_of_the_log(self) -> None:
+        import api.app  # noqa: F401
+
+        root = logging.getLogger()
+        before = root.level
+        root.setLevel(logging.INFO)  # what importing paddle does
+        try:
+            self.assertFalse(logging.getLogger("httpx").isEnabledFor(logging.INFO))
+        finally:
+            root.setLevel(before)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,9 @@ dependencies = [
     "pillow-heif>=0.18.0",
     "pypdfium2>=4.0.0",
     "paddleocr>=3.0.0",
-    "paddlepaddle>=3.0.0",
+    # 3.3.0 and 3.3.1 cannot run the text detector on x86 processors (PaddlePaddle/Paddle#77340): every OCR would fail
+    "paddlepaddle>=3.0.0,<3.3; sys_platform != 'darwin'",
+    "paddlepaddle>=3.0.0; sys_platform == 'darwin'",
     "xlsxwriter>=3.1.0",
     "typst>=0.15.2",  # settlement PDFs: a compiler inside the wheel, no Chromium or other runtime
     "httpx>=0.24.0",
